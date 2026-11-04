@@ -1546,11 +1546,15 @@ impl Reedline {
                     events.push(crossterm::event::read()?);
                 }
 
-                // If we believe there's text pasting or resizing going on, batch
-                // more events at the cost of a slight delay.
-                if events.len() > EVENTS_THRESHOLD
-                    || events.iter().any(|e| matches!(e, Event::Resize(_, _)))
-                {
+                // Keep legacy unbracketed-paste batching, including when a
+                // resize happens during a paste. Resize events themselves do
+                // not count toward the paste threshold or trigger a wait.
+                let input_events = events
+                    .iter()
+                    .filter(|event| !matches!(event, Event::Resize(_, _)))
+                    .take(EVENTS_THRESHOLD + 1)
+                    .count();
+                if input_events > EVENTS_THRESHOLD {
                     while !Self::line_input_completed(&events) && event::poll(POLL_WAIT)? {
                         events.push(crossterm::event::read()?);
                     }
