@@ -7,7 +7,7 @@
 //! screen, and the cell the cursor rests on.
 
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Columns from one tab stop to the next, the terminal default.
 const TAB_STOP: u16 = 8;
@@ -274,6 +274,54 @@ fn escape_len(text: &str) -> Option<usize> {
     }
 }
 
+/// Whether every terminal agrees on the columns `row` takes, so that text can
+/// be erased right behind it.
+///
+/// A [`Layout`] measures by `unicode-width`, which is good enough to lay text
+/// out but not to erase behind it, where a column short takes the last glyph
+/// and a column long leaves one of the previous paint. So this answers yes
+/// only for what leaves no room to disagree: graphemes of a single character
+/// that is not a control, is not zero-width, and has the same width under both
+/// East Asian conventions. SGR and OSC take no columns anywhere; any other CSI
+/// may move the cursor and is refused.
+///
+/// One gap is known and accepted: `unicode-width` counts the letters of the
+/// East Asian Ambiguous class (accented Latin, Greek, Cyrillic) as narrow
+/// under both conventions, so they pass. On a terminal set to draw ambiguous
+/// characters wide, a row holding one is measured a column short and the
+/// erase takes the end of its text. Refusing them would need the East Asian
+/// Width table itself, and would send most non-English text back to erasing
+/// first.
+pub(crate) fn certain_width(row: &str) -> bool {
+    let mut rest = row;
+    while !rest.is_empty() {
+        if let Some(len) = escape_len(rest) {
+            let escape = &rest[..len];
+            if escape.starts_with("\x1b[") && !escape.ends_with('m') {
+                return false;
+            }
+            rest = &rest[len..];
+            continue;
+        }
+        let Some(grapheme) = rest.graphemes(true).next() else {
+            break;
+        };
+        let mut chars = grapheme.chars();
+        let (Some(char), None) = (chars.next(), chars.next()) else {
+            return false;
+        };
+        // `None` for a control, which covers a lone `ESC`.
+        let Some(width) = char.width().filter(|width| *width > 0) else {
+            return false;
+        };
+        if char.width_cjk() != Some(width) {
+            return false;
+        }
+        rest = &rest[grapheme.len()..];
+    }
+    true
+}
+
 /// Columns `text` takes on one row, styling and OSC left out.
 pub(crate) fn text_width(text: &str) -> u16 {
     let mut layout = Layout::new(u16::MAX);
@@ -369,6 +417,32 @@ mod tests {
         #[case] expected: (u16, u16),
     ) {
         assert_eq!(laid_out(width, text).cursor, expected);
+    }
+
+    #[rstest::rstest]
+    #[case::empty("", true)]
+    #[case::ascii("> hello", true)]
+    #[case::sgr_takes_no_columns("\x1b[31m> \x1b[0mhi", true)]
+    #[case::osc_takes_no_columns("\x1b]133;B\x07ls", true)]
+    #[case::hyperlink("\x1b]8;;http://x\x1b\\a\x1b]8;;\x1b\\", true)]
+    #[case::wide("日本", true)]
+    // Refused: terminals do not agree on these.
+    #[case::ambiguous_width("\u{a7} 1", false)]
+    #[case::private_use("\u{e0a0} main", false)]
+    #[case::combining_mark("e\u{301}", false)]
+    #[case::joined_emoji("\u{1f468}\u{200d}\u{1f469}", false)]
+    #[case::emoji_presentation("\u{2764}\u{fe0f}", false)]
+    #[case::zero_width("a\u{200b}b", false)]
+    // Accepted although ambiguous: the known gap, letters count as narrow.
+    #[case::accented_latin("caf\u{e9}", true)]
+    #[case::greek("\u{3bb}", true)]
+    #[case::cyrillic("\u{43f}\u{440}", true)]
+    // Refused: moves the cursor instead of taking columns.
+    #[case::carriage_return("a\rb", false)]
+    #[case::cursor_forward("a\x1b[5Cb", false)]
+    #[case::lone_escape("a\x1bb", false)]
+    fn certain_width_answers_only_when_terminals_agree(#[case] row: &str, #[case] certain: bool) {
+        assert_eq!(certain_width(row), certain);
     }
 
     proptest! {

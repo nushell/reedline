@@ -306,12 +306,14 @@ pub trait Prompt: Send {
     /// `screen_width` is the terminal's width in columns, for a footer that
     /// aligns or truncates its lines, as [`StatusLine::status`] gets it.
     ///
-    /// The footer takes the rows below the [`StatusLine`](crate::StatusLine),
-    /// above any menu, and is drawn the same way: lines wrap at the screen
-    /// width, control characters show escaped, SGR is kept while coloring is
-    /// on. When the screen cannot fit both, or a menu needs the rows, the
-    /// footer gives way first. Like the status line it is hidden in history
-    /// search, and with the hint once the line is submitted.
+    /// The footer takes the last rows of what reedline draws: below the
+    /// buffer, the [`StatusLine`](crate::StatusLine) and the completion panel.
+    /// It is drawn like the status line: each line is cut to leave the last
+    /// column free, an ellipsis standing for the rest, control characters show
+    /// escaped, and SGR is kept while coloring is on. When the screen cannot
+    /// fit it, or the panel needs its rows, the footer gives way first. Like
+    /// the status line it is hidden in history search, and with the hint once
+    /// the line is submitted.
     ///
     /// [`StatusLine::status`]: crate::StatusLine::status
     fn render_prompt_footer(&self, screen_width: u16) -> Cow<'_, str> {
