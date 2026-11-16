@@ -31,7 +31,7 @@ Roadmap:
 - `EditMode`: Emacs, Vi and Helix with configurable keybindings, switchable at runtime.
 - `Validator`: multiline editing.
 - `Highlighter`: syntax highlighting.
-- `Completer` and `Menu`: completions in a columnar, list, IDE-style or description menu.
+- `Completer` and `Panel`: completions in one panel under the word being completed, with descriptions and previews, shown as you type or opened by a named menu.
 - `History`: plain file or SQLite, shared between sessions, with interactive search.
 - `Hinter`: fish-style autosuggestions.
 - `Prompt`: custom and transient prompts, semantic prompt markers (OSC 133).

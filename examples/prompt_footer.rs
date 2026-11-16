@@ -3,15 +3,14 @@
 //
 // The footer is context that stays on screen while you edit: here, how many
 // lines were entered so far and how to leave. It sits on the rows below the
-// buffer, under a status line if there is one, and above any menu.
-// "a" [Tab] opens the completion menu below the footer.
+// buffer and a status line if there is one, on the last rows of the frame,
+// under the completion panel too: "a" [Tab] opens the panel above the footer.
 // [Enter] erases the footer before the line is submitted.
 
 use nu_ansi_term::{Color, Style};
 use reedline::{
-    default_emacs_keybindings, ColumnarMenu, DefaultCompleter, DefaultPrompt, Emacs, KeyCode,
-    KeyModifiers, MenuBuilder, Prompt, PromptEditMode, PromptHistorySearch, Reedline,
-    ReedlineEvent, ReedlineMenu, Signal,
+    default_emacs_keybindings, DefaultCompleter, DefaultPrompt, Emacs, KeyCode, KeyModifiers,
+    Prompt, PromptEditMode, PromptHistorySearch, Reedline, ReedlineEvent, ReedlineMenu, Signal,
 };
 use std::{borrow::Cow, io};
 
@@ -68,7 +67,6 @@ fn main() -> io::Result<()> {
         .map(String::from)
         .to_vec();
     let completer = Box::new(DefaultCompleter::new_with_wordlen(words, 1));
-    let completion_menu = Box::new(ColumnarMenu::default().with_name("completion_menu"));
 
     let mut keybindings = default_emacs_keybindings();
     keybindings.add_binding(
@@ -82,7 +80,7 @@ fn main() -> io::Result<()> {
 
     let mut line_editor = Reedline::create()
         .with_completer(completer)
-        .with_menu(ReedlineMenu::EngineCompleter(completion_menu))
+        .with_menu(ReedlineMenu::new("completion_menu"))
         .with_edit_mode(Box::new(Emacs::new(keybindings)));
     let mut prompt = FooterPrompt {
         prompt: DefaultPrompt::default(),
