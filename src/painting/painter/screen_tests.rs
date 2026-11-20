@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::painting::test_screen::TestScreen;
+use crate::terminal_extensions::semantic_prompt::{Osc133Markers, Osc633Markers};
 use crate::PromptHistorySearch;
 use pretty_assertions::assert_eq;
 use std::borrow::Cow;
@@ -162,6 +163,16 @@ impl Session {
             )
             .expect("repaint_buffer failed");
         self.screen.sync(self.painter.stdout.captured());
+    }
+
+    /// The bytes the painter has emitted so far, to measure one paint's worth.
+    fn emitted(&self) -> usize {
+        self.painter.stdout.captured().len()
+    }
+
+    /// The bytes emitted since `since`, lossily as text.
+    fn emitted_since(&self, since: usize) -> String {
+        String::from_utf8_lossy(&self.painter.stdout.captured()[since..]).into_owned()
     }
 
     /// The lines [`Session::paint`] paints for the same arguments.
@@ -920,4 +931,145 @@ fn a_paint_that_erases_first_leaves_nothing_behind(
     second(&mut session);
     let paint = String::from_utf8_lossy(&session.painter.stdout.captured()[start..]).into_owned();
     assert!(paint.contains("\x1b[2;1H\x1b[J"), "{paint:?}");
+}
+
+fn count(haystack: &str, needle: &str) -> usize {
+    haystack.matches(needle).count()
+}
+
+const OSC133_PROMPT_START: &str = "\x1b]133;A;k=i\x1b\\";
+const OSC133_PROMPT_REPAINT: &str = "\x1b]133;P;k=i\x1b\\";
+
+// `A` starts a fresh line, so it goes out once per prompt: through ConPTY it
+// can reach the terminal before the move to column 0, and on the bottom row
+// the fresh line scrolls, once per keystroke. A repaint marks the prompt with
+// `P`, which does not move the cursor. An idle callback that only leaves the
+// anchor to re-check is still a repaint.
+#[test]
+fn a_keystroke_repaint_sends_the_repaint_marker_and_no_second_prompt_start() {
+    let mut session = Session::new(20, 10, 3);
+    session
+        .painter
+        .set_semantic_markers(Some(Osc133Markers::boxed()));
+    let prompt = FixedPrompt::new("> ", "");
+
+    session.paint(&prompt, "a", "");
+    let first = session.emitted_since(0);
+    assert_eq!(count(&first, OSC133_PROMPT_START), 1, "{first:?}");
+    assert_eq!(count(&first, OSC133_PROMPT_REPAINT), 0, "{first:?}");
+
+    let before_keystroke = session.emitted();
+    session.paint(&prompt, "ab", "");
+    let keystroke = session.emitted_since(before_keystroke);
+    assert_eq!(count(&keystroke, OSC133_PROMPT_START), 0, "{keystroke:?}");
+    assert_eq!(count(&keystroke, OSC133_PROMPT_REPAINT), 1, "{keystroke:?}");
+    // The start of the input is marked on every paint, as before.
+    assert_eq!(count(&keystroke, "\x1b]133;B\x1b\\"), 1, "{keystroke:?}");
+
+    session.painter.invalidate_prompt_start_row();
+    let before_idle = session.emitted();
+    session.paint(&prompt, "abc", "");
+    let after_idle = session.emitted_since(before_idle);
+    assert_eq!(count(&after_idle, OSC133_PROMPT_START), 0, "{after_idle:?}");
+    assert_eq!(
+        count(&after_idle, OSC133_PROMPT_REPAINT),
+        1,
+        "{after_idle:?}"
+    );
+}
+
+// The row the terminal marked no longer holds the prompt, or was erased, so
+// the next paint sends `A` for the row the prompt is on now, and the one
+// after that is a repaint again. `clear_screen` and `clear_scrollback` anchor
+// the prompt the way the next `read_line` does, through
+// `initialize_prompt_position`, which reads the size from a tty and so cannot
+// run here.
+#[rstest::rstest]
+#[case::a_resize(|session: &mut Session| session.painter.handle_resize(20, 10))]
+#[case::an_external_message(|session: &mut Session| session.commit(&["message"]))]
+#[case::an_idle_callback_that_scrolled(|session: &mut Session| {
+    session.host_output(b"\x1b[2S\x1b[2;1H");
+    session.painter.invalidate_prompt_start_row();
+})]
+#[case::a_cleared_screen(|session: &mut Session| {
+    session.host_output(b"\x1b[2J\x1b[1;1H");
+    session
+        .painter
+        .initialize_prompt_position_with_size((20, 10), None)
+        .expect("anchoring after the clear failed");
+})]
+#[case::the_next_prompt(|session: &mut Session| {
+    session.host_output(b"\r\noutput\r\n");
+    session
+        .painter
+        .initialize_prompt_position_with_size((20, 10), None)
+        .expect("anchoring the next prompt failed");
+})]
+fn a_prompt_that_moved_gets_the_full_prompt_start_again(#[case] moved: fn(&mut Session)) {
+    let mut session = Session::new(20, 10, 3);
+    session
+        .painter
+        .set_semantic_markers(Some(Osc133Markers::boxed()));
+    let prompt = FixedPrompt::new("> ", "");
+    session.paint(&prompt, "a", "");
+    let before_keystroke = session.emitted();
+    session.paint(&prompt, "ab", "");
+    let keystroke = session.emitted_since(before_keystroke);
+    assert_eq!(count(&keystroke, OSC133_PROMPT_START), 0, "{keystroke:?}");
+
+    moved(&mut session);
+    let before_repaint = session.emitted();
+    session.paint(&prompt, "ab", "");
+    let repaint = session.emitted_since(before_repaint);
+    assert_eq!(count(&repaint, OSC133_PROMPT_START), 1, "{repaint:?}");
+    assert_eq!(count(&repaint, OSC133_PROMPT_REPAINT), 0, "{repaint:?}");
+
+    let before_keystroke = session.emitted();
+    session.paint(&prompt, "abc", "");
+    let keystroke = session.emitted_since(before_keystroke);
+    assert_eq!(count(&keystroke, OSC133_PROMPT_START), 0, "{keystroke:?}");
+    assert_eq!(count(&keystroke, OSC133_PROMPT_REPAINT), 1, "{keystroke:?}");
+}
+
+// Markers that do not say how to repaint get their prompt start on every
+// paint, as all of them did before there was a repaint marker.
+#[test]
+fn markers_without_a_repaint_marker_get_their_prompt_start_on_every_paint() {
+    let mut session = Session::new(20, 10, 3);
+    session
+        .painter
+        .set_semantic_markers(Some(Osc633Markers::boxed()));
+    let prompt = FixedPrompt::new("> ", "");
+
+    for buffer in ["a", "ab", "abc"] {
+        let before_paint = session.emitted();
+        session.paint(&prompt, buffer, "");
+        let paint = session.emitted_since(before_paint);
+        assert_eq!(count(&paint, "\x1b]633;A;k=i\x1b\\"), 1, "{paint:?}");
+        assert_eq!(count(&paint, "633;P;k=i"), 0, "{paint:?}");
+    }
+}
+
+// A buffer that fills the screen is drawn by `print_large_buffer`, which
+// marks the prompt while its first row is still showing.
+#[test]
+fn a_large_buffer_repaint_sends_the_repaint_marker_and_no_second_prompt_start() {
+    let mut session = Session::new(20, 5, 0);
+    session
+        .painter
+        .set_semantic_markers(Some(Osc133Markers::boxed()));
+    let prompt = FixedPrompt::new("> ", "");
+
+    session.paint(&prompt, "l1\nl2\nl3\nl4\nl", "");
+    assert!(session.painter.large_buffer);
+    let first = session.emitted_since(0);
+    assert_eq!(count(&first, OSC133_PROMPT_START), 1, "{first:?}");
+    assert_eq!(count(&first, OSC133_PROMPT_REPAINT), 0, "{first:?}");
+
+    let before_keystroke = session.emitted();
+    session.paint(&prompt, "l1\nl2\nl3\nl4\nl5", "");
+    assert!(session.painter.large_buffer);
+    let keystroke = session.emitted_since(before_keystroke);
+    assert_eq!(count(&keystroke, OSC133_PROMPT_START), 0, "{keystroke:?}");
+    assert_eq!(count(&keystroke, OSC133_PROMPT_REPAINT), 1, "{keystroke:?}");
 }
