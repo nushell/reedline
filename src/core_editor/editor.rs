@@ -2148,19 +2148,37 @@ fn insert_clipboard_content_before(line_buffer: &mut LineBuffer, clipboard: &mut
 
 /// Inserts `count` copies of the clipboard content at the selection edge in
 /// `direction` and selects what was inserted.
+///
+/// Helix has no linewise register and reads it off the text instead: content
+/// that ends in a line ending is pasted as whole lines, above the selection's
+/// first line or below its last. On an unterminated last line "below" is the
+/// buffer end, with no newline put in between, as upstream does.
 fn insert_clipboard_content_at_selection_edge(
     line_buffer: &mut LineBuffer,
     clipboard: &mut dyn Clipboard,
     direction: Direction,
     count: usize,
 ) {
-    let at = match direction {
-        Direction::Forward => line_buffer.cursor().end(),
-        Direction::Backward => line_buffer.cursor().start(),
-    };
-
     match clipboard.get() {
         (content, Granularity::CharWise) if !content.is_empty() => {
+            let buf = line_buffer.get_buffer();
+            let cursor = line_buffer.cursor();
+            let (start, end) = (cursor.start(), cursor.end().min(buf.len()));
+            let at = match (direction, content.ends_with('\n')) {
+                (Direction::Forward, false) => end,
+                (Direction::Backward, false) => start,
+                (Direction::Backward, true) => line::start_of_line(buf, start),
+                (Direction::Forward, true) => {
+                    // The last byte covered, since `end` is exclusive and may
+                    // already be the next line's first byte.
+                    let last = if end > start {
+                        prev_grapheme_boundary(buf, end)
+                    } else {
+                        start
+                    };
+                    line::start_of_next_line(buf, last).unwrap_or(buf.len())
+                }
+            };
             let to_paste = content.repeat(count);
             line_buffer.set_cursor(Cursor::point(at));
             line_buffer.insert_str(&to_paste);
@@ -5794,6 +5812,65 @@ mod test {
             assert_eq!(editor.get_buffer(), "cafééx");
             // 3 bytes of payload from the far edge of the first `é`
             assert_eq!(editor.get_selection(), Some((5, 8)));
+        }
+
+        /// Text ending in a line ending goes in as whole lines, wherever in the
+        /// line the caret rests. `foo\nbaz` with the caret on the first `o`.
+        #[rstest]
+        #[case::below(Direction::Forward, "foo\nbar\nbaz", (4, 8))]
+        #[case::above(Direction::Backward, "bar\nfoo\nbaz", (0, 4))]
+        fn helix_paste_of_a_terminated_line_lands_on_a_line_boundary(
+            #[case] direction: Direction,
+            #[case] buffer: &str,
+            #[case] selection: (usize, usize),
+        ) {
+            let mut editor = helix_editor("foo\nbaz");
+            editor.move_to_position(1, false);
+            editor.commit_cursor();
+            editor.cut_buffer.set("bar\n", Granularity::CharWise);
+
+            editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
+                direction,
+                count: 1,
+            });
+
+            assert_eq!(editor.get_buffer(), buffer);
+            assert_eq!(editor.get_selection(), Some(selection));
+        }
+
+        /// `x` `y` `p` duplicates the line below itself: the selection's `end`
+        /// is already the next line's first byte, and reading the last line off
+        /// it would skip a line.
+        #[test]
+        fn helix_paste_after_a_line_selection_lands_right_below_it() {
+            let mut editor = helix_editor("foo\nbaz\nqux");
+            editor.line_buffer.set_cursor(Cursor::new(0, 4));
+            editor.cut_buffer.set("foo\n", Granularity::CharWise);
+
+            editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
+                direction: Direction::Forward,
+                count: 1,
+            });
+
+            assert_eq!(editor.get_buffer(), "foo\nfoo\nbaz\nqux");
+            assert_eq!(editor.get_selection(), Some((4, 8)));
+        }
+
+        /// Below an unterminated last line is the buffer end. Upstream inserts
+        /// no newline of its own there either.
+        #[test]
+        fn helix_paste_below_an_unterminated_last_line_appends() {
+            let mut editor = helix_editor("foo");
+            editor.move_to_position(1, false);
+            editor.commit_cursor();
+            editor.cut_buffer.set("bar\n", Granularity::CharWise);
+
+            editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
+                direction: Direction::Forward,
+                count: 1,
+            });
+
+            assert_eq!(editor.get_buffer(), "foobar\n");
         }
 
         /// The `Space` commands of helix mode. A local clipboard stands in for
