@@ -254,17 +254,20 @@ where
     ParseResult::Valid(Register::Unnamed)
 }
 
-/// Prefix every edit command in `event` with [`EditCommand::UseSystemClipboard`].
+/// Wrap every edit command in `event` in [`EditCommand::OnSystemClipboard`].
 ///
-/// One command at a time, since the redirection is spent by the command after
-/// it and a multiplied or multi-step sequence holds several.
+/// A command that is wrapped already stays as it is: `".` replays a
+/// sequence that named the register itself.
 #[cfg(feature = "system_clipboard")]
 fn on_system_clipboard(event: ReedlineEvent) -> ReedlineEvent {
     match event {
         ReedlineEvent::Edit(commands) => ReedlineEvent::Edit(
             commands
                 .into_iter()
-                .flat_map(|command| [EditCommand::UseSystemClipboard, command])
+                .map(|command| match command {
+                    EditCommand::OnSystemClipboard(_) => command,
+                    command => EditCommand::OnSystemClipboard(Box::new(command)),
+                })
                 .collect(),
         ),
         ReedlineEvent::Multiple(events) => {
@@ -923,7 +926,7 @@ mod tests {
 
         /// One edit event running `command` against the system clipboard.
         fn on_system(command: EditCommand) -> ReedlineEvent {
-            ReedlineEvent::Edit(vec![EditCommand::UseSystemClipboard, command])
+            ReedlineEvent::Edit(vec![EditCommand::OnSystemClipboard(Box::new(command))])
         }
 
         fn yank_line() -> EditCommand {
@@ -990,6 +993,11 @@ mod tests {
             let first = vi_parse(&['"', '+', 'x']).to_reedline_event(&mut vi);
             assert_eq!(
                 vi_parse(&['.']).to_reedline_event(&mut vi),
+                ReedlineEvent::Multiple(vec![first.clone()])
+            );
+            // Naming the register again must not wrap the replay twice.
+            assert_eq!(
+                vi_parse(&['"', '+', '.']).to_reedline_event(&mut vi),
                 ReedlineEvent::Multiple(vec![first])
             );
         }

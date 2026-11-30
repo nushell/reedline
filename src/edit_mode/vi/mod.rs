@@ -928,8 +928,7 @@ mod test {
         assert_eq!(
             vi.parse_event(key(KeyCode::Char('p'), KeyModifiers::NONE)),
             ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![
-                EditCommand::UseSystemClipboard,
-                EditCommand::PasteCutBufferAfter,
+                EditCommand::OnSystemClipboard(Box::new(EditCommand::PasteCutBufferAfter)),
             ])]),
         );
         assert!(vi.cache.is_empty());

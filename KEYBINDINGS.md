@@ -292,7 +292,9 @@ feature `"` is rejected.
 
 The rules are vim's. A cut or copy into the clipboard fills the cut buffer too,
 so a plain `p` afterwards pastes the same text, while `"+p` leaves the cut
-buffer alone. A line yanked with `"+yy` pastes back as a line until something
+buffer alone. That holds in visual mode too, where vim would store the text
+the paste replaces: reedline's visual `p` drops it, with or without a
+register. A line yanked with `"+yy` pastes back as a line until something
 else changes the clipboard. A count goes on either side of the prefix, and
 `2"+3x` multiplies the two. `.` repeats into the same register.
 

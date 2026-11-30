@@ -25,10 +25,6 @@ pub struct Editor {
     cut_buffer: Box<dyn Clipboard>,
     #[cfg(feature = "system_clipboard")]
     system_clipboard: Box<dyn Clipboard>,
-    /// Set by [`EditCommand::UseSystemClipboard`] and spent by the command
-    /// after it, which then runs against the system clipboard.
-    #[cfg(feature = "system_clipboard")]
-    system_clipboard_armed: bool,
     edit_stack: EditStack<LineBuffer>,
     last_undo_behavior: UndoBehavior,
     edit_mode: PromptEditMode,
@@ -82,8 +78,6 @@ impl Default for Editor {
             cut_buffer: get_local_clipboard(),
             #[cfg(feature = "system_clipboard")]
             system_clipboard: get_system_clipboard(),
-            #[cfg(feature = "system_clipboard")]
-            system_clipboard_armed: false,
             edit_stack: EditStack::new(),
             last_undo_behavior: UndoBehavior::CreateUndoPoint,
             edit_mode: PromptEditMode::Default,
@@ -111,17 +105,11 @@ impl Editor {
     }
 
     pub(crate) fn run_edit_command(&mut self, command: &EditCommand) -> EditCommandStatus {
-        // Arming returns before the selection and undo bookkeeping below: it
-        // must leave the selection standing for the command it prefixes.
+        // The wrapped command comes back through here and does the selection
+        // and undo bookkeeping below itself.
         #[cfg(feature = "system_clipboard")]
-        {
-            if matches!(command, EditCommand::UseSystemClipboard) {
-                self.system_clipboard_armed = true;
-                return EditCommandStatus::Inapplicable;
-            }
-            if std::mem::take(&mut self.system_clipboard_armed) {
-                return self.run_on_system_clipboard(command);
-            }
+        if let EditCommand::OnSystemClipboard(command) = command {
+            return self.run_on_system_clipboard(command);
         }
 
         let initial_cursor = self.line_buffer.cursor();
@@ -431,7 +419,7 @@ impl Editor {
             EditCommand::PasteSystem => self.paste_from_system(),
             // Handled before the match, see the top of this function.
             #[cfg(feature = "system_clipboard")]
-            EditCommand::UseSystemClipboard => (),
+            EditCommand::OnSystemClipboard(_) => (),
             EditCommand::CutTextObject { text_object } => self.cut_text_object(*text_object),
             EditCommand::CopyTextObject { text_object } => self.copy_text_object(*text_object),
             EditCommand::AddTextObject { text_object } => self.add_text_object(*text_object),
@@ -445,18 +433,19 @@ impl Editor {
         #[cfg(not(feature = "system_clipboard"))]
         let system_copy = false;
         let leaves_selection = matches!(command.edit_type(), EditType::MoveCursor { select: true })
-            || (system_copy && self.edit_mode.retains_selection_after_edit())
             || matches!(
                 command,
                 EditCommand::PasteAtSelectionEdge { .. } | EditCommand::ReplaceSelection { .. }
             )
-            || (matches!(
-                command,
-                EditCommand::CopySelection
-                    | EditCommand::LowercaseSelection
-                    | EditCommand::UppercaseSelection
-                    | EditCommand::SwitchcaseSelection
-            ) && self.edit_mode.retains_selection_after_edit())
+            || ((system_copy
+                || matches!(
+                    command,
+                    EditCommand::CopySelection
+                        | EditCommand::LowercaseSelection
+                        | EditCommand::UppercaseSelection
+                        | EditCommand::SwitchcaseSelection
+                ))
+                && self.edit_mode.retains_selection_after_edit())
             || matches!(
                 command,
                 EditCommand::ReplaceTextObject { .. }
@@ -1174,13 +1163,48 @@ impl Editor {
         }
     }
 
+    /// Helix `p`/`P`: insert `count` copies of the cut buffer at the selection
+    /// edge in `direction` and select them.
+    ///
+    /// Helix has no linewise register and reads it off the text instead:
+    /// content that ends in a line ending is pasted as whole lines, above the
+    /// selection's first line or below its last. On an unterminated last line
+    /// "below" is the buffer end, with no newline put in between, as upstream
+    /// does. A `LineWise` cut buffer, which only vi fills, gets the terminator
+    /// it stands for and takes the same path.
     fn paste_at_selection_edge(&mut self, direction: Direction, count: usize) {
-        insert_clipboard_content_at_selection_edge(
-            &mut self.line_buffer,
-            self.cut_buffer.deref_mut(),
-            direction,
-            count,
-        );
+        let (mut content, granularity) = self.cut_buffer.get();
+        if content.is_empty() {
+            return;
+        }
+        if granularity == Granularity::LineWise && !content.ends_with('\n') {
+            content.push('\n');
+        }
+
+        let buf = self.line_buffer.get_buffer();
+        let cursor = self.line_buffer.cursor();
+        let (start, end) = (cursor.start(), cursor.end().min(buf.len()));
+        let at = match (direction, content.ends_with('\n')) {
+            (Direction::Forward, false) => end,
+            (Direction::Backward, false) => start,
+            (Direction::Backward, true) => line::start_of_line(buf, start),
+            (Direction::Forward, true) => {
+                // The last byte covered, since `end` is exclusive and may
+                // already be the next line's first byte.
+                let last = if end > start {
+                    prev_grapheme_boundary(buf, end)
+                } else {
+                    start
+                };
+                line::start_of_next_line(buf, last).unwrap_or(buf.len())
+            }
+        };
+
+        let to_paste = content.repeat(count);
+        self.line_buffer.set_cursor(Cursor::point(at));
+        self.line_buffer.insert_str(&to_paste);
+        self.line_buffer
+            .set_cursor(Cursor::new(at, at + to_paste.len()));
     }
 
     /// Helix `R`: swap the selection for `count` copies of the cut buffer and
@@ -1202,25 +1226,20 @@ impl Editor {
             .set_cursor(Cursor::new(start, start + replacement.len()));
     }
 
-    /// Run `command` with the system clipboard standing in for the cut buffer,
-    /// the way vim runs a command prefixed with `"+`.
+    /// Run `command` for [`EditCommand::OnSystemClipboard`], whose docs carry
+    /// the rules.
     ///
-    /// A paste reads the system clipboard and leaves the cut buffer alone. Any
-    /// other command runs on an empty scratch buffer, and whatever it leaves
-    /// there goes to the system clipboard and the cut buffer both, since vim's
-    /// unnamed register follows the register that was written. A command that
-    /// cuts nothing leaves the scratch buffer empty, thus both untouched.
+    /// A paste gets the two clipboards swapped for its duration. Any other
+    /// command runs on an empty scratch buffer, and what it leaves there goes
+    /// to both. A command that cuts nothing leaves the scratch buffer empty,
+    /// thus both untouched.
     #[cfg(feature = "system_clipboard")]
     fn run_on_system_clipboard(&mut self, command: &EditCommand) -> EditCommandStatus {
-        let pastes = matches!(
-            command,
-            EditCommand::Paste
-                | EditCommand::PasteCutBufferBefore
-                | EditCommand::PasteCutBufferAfter
-                | EditCommand::PasteAtSelectionEdge { .. }
-                | EditCommand::ReplaceSelection { .. }
-        );
-        if pastes {
+        // A doubled wrapper would swap the clipboards back.
+        if let EditCommand::OnSystemClipboard(command) = command {
+            return self.run_on_system_clipboard(command);
+        }
+        if command.reads_cut_buffer() {
             std::mem::swap(&mut self.cut_buffer, &mut self.system_clipboard);
             let status = self.run_edit_command(command);
             std::mem::swap(&mut self.cut_buffer, &mut self.system_clipboard);
@@ -2146,49 +2165,6 @@ fn insert_clipboard_content_before(line_buffer: &mut LineBuffer, clipboard: &mut
     }
 }
 
-/// Inserts `count` copies of the clipboard content at the selection edge in
-/// `direction` and selects what was inserted.
-///
-/// Helix has no linewise register and reads it off the text instead: content
-/// that ends in a line ending is pasted as whole lines, above the selection's
-/// first line or below its last. On an unterminated last line "below" is the
-/// buffer end, with no newline put in between, as upstream does.
-fn insert_clipboard_content_at_selection_edge(
-    line_buffer: &mut LineBuffer,
-    clipboard: &mut dyn Clipboard,
-    direction: Direction,
-    count: usize,
-) {
-    match clipboard.get() {
-        (content, Granularity::CharWise) if !content.is_empty() => {
-            let buf = line_buffer.get_buffer();
-            let cursor = line_buffer.cursor();
-            let (start, end) = (cursor.start(), cursor.end().min(buf.len()));
-            let at = match (direction, content.ends_with('\n')) {
-                (Direction::Forward, false) => end,
-                (Direction::Backward, false) => start,
-                (Direction::Backward, true) => line::start_of_line(buf, start),
-                (Direction::Forward, true) => {
-                    // The last byte covered, since `end` is exclusive and may
-                    // already be the next line's first byte.
-                    let last = if end > start {
-                        prev_grapheme_boundary(buf, end)
-                    } else {
-                        start
-                    };
-                    line::start_of_next_line(buf, last).unwrap_or(buf.len())
-                }
-            };
-            let to_paste = content.repeat(count);
-            line_buffer.set_cursor(Cursor::point(at));
-            line_buffer.insert_str(&to_paste);
-            line_buffer.set_cursor(Cursor::new(at, at + to_paste.len()));
-        }
-        // no consumer for linewise paste yet
-        _ => (),
-    }
-}
-
 /// Replaces the selection, if any, then inserts the clipboard content after
 /// the caret. Linewise content lands below the current line (vi `p`).
 fn insert_clipboard_content_after(line_buffer: &mut LineBuffer, clipboard: &mut dyn Clipboard) {
@@ -2254,6 +2230,22 @@ mod test {
         let mut editor = editor_with(buffer);
         editor.set_edit_mode(PromptEditMode::Vi(vi_mode));
         editor
+    }
+
+    /// Put a local clipboard holding `content` where the OS one sits, so a
+    /// test neither needs a display server nor clobbers the clipboard of
+    /// whoever runs it.
+    #[cfg(feature = "system_clipboard")]
+    fn with_local_system_clipboard(mut editor: Editor, content: &str) -> Editor {
+        editor.system_clipboard = get_local_clipboard();
+        editor.system_clipboard.set(content, Granularity::CharWise);
+        editor
+    }
+
+    /// Run `command` the way vi's `"+` and helix's `Space` lower it.
+    #[cfg(feature = "system_clipboard")]
+    fn run_on_system(editor: &mut Editor, command: EditCommand) {
+        editor.run_edit_command(&EditCommand::OnSystemClipboard(Box::new(command)));
     }
 
     // The Vi-normal cursor invariant ("cursor never rests past the last
@@ -3836,27 +3828,20 @@ mod test {
         }
     }
 
-    /// [`EditCommand::UseSystemClipboard`] as vi's `"+` lowers it, checked
-    /// against vim's register rules. A local clipboard stands in for the OS
-    /// one, so the tests neither need a display server nor clobber the
-    /// clipboard of whoever runs them.
+    /// [`EditCommand::OnSystemClipboard`] as vi's `"+` lowers it, checked
+    /// against vim's register rules.
     #[cfg(feature = "system_clipboard")]
     mod system_register {
         use super::*;
         use pretty_assertions::assert_eq;
 
+        /// Vi normal mode at the buffer start, with an empty clipboard.
         fn vi_editor(buffer: &str) -> Editor {
-            let mut editor = editor_with(buffer);
-            editor.set_edit_mode(PromptEditMode::Vi(crate::PromptViMode::Normal));
-            editor.system_clipboard = get_local_clipboard();
+            let editor = super::vi_editor(buffer, PromptViMode::Normal);
+            let mut editor = with_local_system_clipboard(editor, "");
             editor.move_to_position(0, false);
             editor.commit_cursor();
             editor
-        }
-
-        fn run_on_system(editor: &mut Editor, command: EditCommand) {
-            editor.run_edit_command(&EditCommand::UseSystemClipboard);
-            editor.run_edit_command(&command);
         }
 
         fn yank_line() -> EditCommand {
@@ -3922,9 +3907,9 @@ mod test {
             assert_eq!(editor.cut_buffer.get().0, "reg");
         }
 
-        /// Visual `"+y`: arming must leave the selection for the yank.
+        /// Visual `"+y`: the wrapper must leave the selection for the yank.
         #[test]
-        fn arming_keeps_the_selection_for_the_command() {
+        fn the_wrapped_command_still_sees_the_selection() {
             let mut editor = vi_editor("foo bar");
             editor.line_buffer.set_cursor(Cursor::new(4, 7));
 
@@ -3933,17 +3918,20 @@ mod test {
             assert_eq!(editor.system_clipboard.get().0, "bar");
         }
 
-        /// The redirection is spent by one command.
+        /// A doubled wrapper still reads the clipboard: swapping the two
+        /// buffers twice would hand the paste the cut buffer back.
         #[test]
-        fn the_command_after_the_redirected_one_is_plain_again() {
+        fn a_doubled_wrapper_reads_the_clipboard_once() {
             let mut editor = vi_editor("ab");
             editor.system_clipboard.set("XY", Granularity::CharWise);
             editor.cut_buffer.set("reg", Granularity::CharWise);
 
-            run_on_system(&mut editor, EditCommand::MoveRight { select: false });
-            editor.run_edit_command(&EditCommand::PasteCutBufferBefore);
+            run_on_system(
+                &mut editor,
+                EditCommand::OnSystemClipboard(Box::new(EditCommand::PasteCutBufferAfter)),
+            );
 
-            assert!(editor.get_buffer().contains("reg"));
+            assert_eq!(editor.get_buffer(), "aXYb");
         }
     }
 
@@ -5984,9 +5972,25 @@ mod test {
             assert_eq!(editor.get_buffer(), "foobar\n");
         }
 
-        /// The `Space` commands of helix mode. A local clipboard stands in for
-        /// the OS one, so the tests neither need a display server nor clobber
-        /// the clipboard of whoever runs them.
+        /// A `LineWise` cut buffer, which vi's `yy` leaves without its
+        /// terminator, pastes as the line it stands for. Reachable by
+        /// switching edit mode, and by `Space p` after vi's `"+yy`.
+        #[test]
+        fn helix_paste_of_a_linewise_cut_buffer_pastes_a_line() {
+            let mut editor = helix_editor("foo\nbaz");
+            editor.move_to_position(1, false);
+            editor.commit_cursor();
+            editor.cut_buffer.set("bar", Granularity::LineWise);
+
+            editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
+                direction: Direction::Forward,
+                count: 1,
+            });
+
+            assert_eq!(editor.get_buffer(), "foo\nbar\nbaz");
+        }
+
+        /// The `Space` commands of helix mode.
         #[cfg(feature = "system_clipboard")]
         mod system_clipboard {
             use super::*;
@@ -5995,17 +5999,9 @@ mod test {
             /// `foo bar` with `bar` selected and `content` on the system
             /// clipboard.
             fn editor_with_clipboard(content: &str) -> Editor {
-                let mut editor = helix_editor("foo bar");
-                editor.system_clipboard = get_local_clipboard();
-                editor.system_clipboard.set(content, Granularity::CharWise);
+                let mut editor = with_local_system_clipboard(helix_editor("foo bar"), content);
                 editor.line_buffer.set_cursor(Cursor::new(4, 7));
                 editor
-            }
-
-            /// Run `command` the way `Space` lowers it.
-            fn run_on_system(editor: &mut Editor, command: EditCommand) {
-                editor.run_edit_command(&EditCommand::UseSystemClipboard);
-                editor.run_edit_command(&command);
             }
 
             /// `Space y` fills the system clipboard, leaves the register alone
@@ -6047,23 +6043,17 @@ mod test {
                 assert_eq!(editor.cut_buffer.get().0, "reg");
             }
 
-            /// `Space R` swaps the selection for the clipboard content and
-            /// selects every copy of it.
-            #[rstest]
-            #[case::once(1, "foo XY", (4, 6))]
-            #[case::counted(2, "foo XYXY", (4, 8))]
-            fn replace_swaps_the_selection_and_selects_the_result(
-                #[case] count: usize,
-                #[case] buffer: &str,
-                #[case] selection: (usize, usize),
-            ) {
+            /// `Space R` reads the system clipboard, not the register.
+            #[test]
+            fn replace_reads_the_system_clipboard() {
                 let mut editor = editor_with_clipboard("XY");
                 editor.cut_buffer.set("reg", Granularity::CharWise);
 
-                run_on_system(&mut editor, EditCommand::ReplaceSelection { count });
+                run_on_system(&mut editor, EditCommand::ReplaceSelection { count: 1 });
 
-                assert_eq!(editor.get_buffer(), buffer);
-                assert_eq!(editor.get_selection(), Some(selection));
+                assert_eq!(editor.get_buffer(), "foo XY");
+                assert_eq!(editor.get_selection(), Some((4, 6)));
+                assert_eq!(editor.cut_buffer.get().0, "reg");
             }
 
             /// An empty clipboard must not turn `Space R` into a delete.
@@ -6075,19 +6065,6 @@ mod test {
 
                 assert_eq!(editor.get_buffer(), "foo bar");
                 assert_eq!(editor.get_selection(), Some((4, 7)));
-            }
-
-            /// The redirection is spent by one command: the paste after it
-            /// reads the cut buffer again.
-            #[test]
-            fn the_redirection_ends_with_one_command() {
-                let mut editor = editor_with_clipboard("XY");
-                editor.cut_buffer.set("reg", Granularity::CharWise);
-
-                run_on_system(&mut editor, EditCommand::ReplaceSelection { count: 1 });
-                editor.run_edit_command(&EditCommand::ReplaceSelection { count: 1 });
-
-                assert_eq!(editor.get_buffer(), "foo reg");
             }
         }
 

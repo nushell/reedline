@@ -462,29 +462,16 @@ fn complete_pending(pending: Pending, count: usize, key: KeyEvent) -> Outcome {
         // makes upstream's "all selections" `y` and "main selection" `Y` the
         // same command.
         #[cfg(feature = "system_clipboard")]
-        Pending::Space => match ch {
-            'y' | 'Y' => exec(
-                count,
-                Verb::OnSelection(Op::YankSystem),
-                Some(HelixMode::Normal),
-            ),
-            'p' => exec(
-                count,
-                Verb::PasteSystem(Direction::Forward),
-                Some(HelixMode::Normal),
-            ),
-            'P' => exec(
-                count,
-                Verb::PasteSystem(Direction::Backward),
-                Some(HelixMode::Normal),
-            ),
-            'R' => exec(
-                count,
-                Verb::OnSelection(Op::ReplaceWithSystem),
-                Some(HelixMode::Normal),
-            ),
-            _ => Outcome::Reject,
-        },
+        Pending::Space => {
+            let verb = match ch {
+                'y' | 'Y' => Verb::OnSelection(Op::YankSystem),
+                'p' => Verb::PasteSystem(Direction::Forward),
+                'P' => Verb::PasteSystem(Direction::Backward),
+                'R' => Verb::OnSelection(Op::ReplaceWithSystem),
+                _ => return Outcome::Reject,
+            };
+            exec(count, verb, Some(HelixMode::Normal))
+        }
     }
 }
 
@@ -654,6 +641,12 @@ fn interpret(mode: HelixMode, count: Option<usize>, key: KeyEvent) -> Outcome {
     }
 }
 
+/// The edit event running `command` against the system clipboard.
+#[cfg(feature = "system_clipboard")]
+fn on_system_clipboard(command: EditCommand) -> ReedlineEvent {
+    ReedlineEvent::Edit(vec![EditCommand::OnSystemClipboard(Box::new(command))])
+}
+
 /// Lowers an `Action` onto `ReedlineEvent`
 fn lower(action: Action, mode: HelixMode) -> ReedlineEvent {
     let event = match action.verb {
@@ -684,17 +677,14 @@ fn lower(action: Action, mode: HelixMode) -> ReedlineEvent {
             Op::ReplaceWithYanked => ReedlineEvent::Edit(vec![EditCommand::ReplaceSelection {
                 count: action.count,
             }]),
-            // Not `UseSystemClipboard` + `CopySelection`: that pair would fill
-            // the cut buffer too, and helix writes the `+` register alone.
+            // Not `OnSystemClipboard(CopySelection)`: that would fill the cut
+            // buffer too, and helix writes the `+` register alone.
             #[cfg(feature = "system_clipboard")]
             Op::YankSystem => ReedlineEvent::Edit(vec![EditCommand::CopySelectionSystem]),
             #[cfg(feature = "system_clipboard")]
-            Op::ReplaceWithSystem => ReedlineEvent::Edit(vec![
-                EditCommand::UseSystemClipboard,
-                EditCommand::ReplaceSelection {
-                    count: action.count,
-                },
-            ]),
+            Op::ReplaceWithSystem => on_system_clipboard(EditCommand::ReplaceSelection {
+                count: action.count,
+            }),
         },
         Verb::Collapse(dir) => ReedlineEvent::Edit(vec![EditCommand::CollapseSelection(dir)]),
         // Only the first open seeks; the rest go *above* the blank line it just
@@ -718,13 +708,10 @@ fn lower(action: Action, mode: HelixMode) -> ReedlineEvent {
             count: action.count,
         }]),
         #[cfg(feature = "system_clipboard")]
-        Verb::PasteSystem(direction) => ReedlineEvent::Edit(vec![
-            EditCommand::UseSystemClipboard,
-            EditCommand::PasteAtSelectionEdge {
-                direction,
-                count: action.count,
-            },
-        ]),
+        Verb::PasteSystem(direction) => on_system_clipboard(EditCommand::PasteAtSelectionEdge {
+            direction,
+            count: action.count,
+        }),
         // Each press grows the selection one line, thus a count is just the
         // command repeated: it re-reads the selection every time.
         Verb::SelectAll => ReedlineEvent::Edit(vec![EditCommand::SelectAll]),
@@ -1735,35 +1722,31 @@ mod test {
         use super::*;
         use pretty_assertions::assert_eq;
 
-        /// The plain command, redirected to the system clipboard.
-        fn on_system(command: EditCommand) -> Vec<EditCommand> {
-            vec![EditCommand::UseSystemClipboard, command]
+        fn yank() -> ReedlineEvent {
+            ReedlineEvent::Edit(vec![EditCommand::CopySelectionSystem])
         }
 
-        fn paste(direction: Direction, count: usize) -> Vec<EditCommand> {
-            on_system(EditCommand::PasteAtSelectionEdge { direction, count })
+        fn paste(direction: Direction, count: usize) -> ReedlineEvent {
+            on_system_clipboard(EditCommand::PasteAtSelectionEdge { direction, count })
         }
 
-        fn replace(count: usize) -> Vec<EditCommand> {
-            on_system(EditCommand::ReplaceSelection { count })
+        fn replace(count: usize) -> ReedlineEvent {
+            on_system_clipboard(EditCommand::ReplaceSelection { count })
         }
 
         #[rstest]
-        #[case::yank('y', vec![EditCommand::CopySelectionSystem])]
-        #[case::yank_main('Y', vec![EditCommand::CopySelectionSystem])]
+        #[case::yank('y', yank())]
+        #[case::yank_main('Y', yank())]
         #[case::paste_after('p', paste(Direction::Forward, 1))]
         #[case::paste_before('P', paste(Direction::Backward, 1))]
         #[case::replace('R', replace(1))]
-        fn space_reaches_the_system_clipboard(#[case] c: char, #[case] expected: Vec<EditCommand>) {
+        fn space_reaches_the_system_clipboard(#[case] c: char, #[case] expected: ReedlineEvent) {
             let mut helix = normal();
             assert_eq!(helix.parse_event(chr(' ')), ReedlineEvent::None);
             assert_eq!(helix.pending, Some(Pending::Space));
             assert_eq!(
                 helix.parse_event(chr(c)),
-                ReedlineEvent::Multiple(vec![
-                    ReedlineEvent::Edit(expected),
-                    ReedlineEvent::Repaint,
-                ])
+                ReedlineEvent::Multiple(vec![expected, ReedlineEvent::Repaint])
             );
             assert_eq!(helix.pending, None);
         }
@@ -1773,7 +1756,7 @@ mod test {
         #[case::replace('R', replace(3))]
         fn count_before_space_rides_in_the_command(
             #[case] c: char,
-            #[case] expected: Vec<EditCommand>,
+            #[case] expected: ReedlineEvent,
         ) {
             // As with `3p`: one command carrying 3, so every copy ends up
             // selected.
@@ -1782,10 +1765,7 @@ mod test {
             let _ = helix.parse_event(chr(' '));
             assert_eq!(
                 helix.parse_event(chr(c)),
-                ReedlineEvent::Multiple(vec![
-                    ReedlineEvent::Edit(expected),
-                    ReedlineEvent::Repaint,
-                ])
+                ReedlineEvent::Multiple(vec![expected, ReedlineEvent::Repaint])
             );
             assert_eq!(helix.count, None);
         }

@@ -863,16 +863,15 @@ pub enum EditCommand {
     #[cfg(feature = "system_clipboard")]
     PasteSystem,
 
-    /// Run the next edit command against the system clipboard in place of the
-    /// cut buffer (vi `"+`/`"*`, helix `Space`).
+    /// Run the wrapped edit command against the system clipboard in place of
+    /// the cut buffer (vi `"+`/`"*`, helix `Space`).
     ///
     /// A command that pastes reads the system clipboard. A command that cuts
     /// or copies fills the system clipboard and the cut buffer alike, which is
     /// vim's rule that the unnamed register follows whichever register was
-    /// written. Any other command runs unchanged. The redirection ends with
-    /// that one command.
+    /// written. Any other command runs unchanged.
     #[cfg(feature = "system_clipboard")]
-    UseSystemClipboard,
+    OnSystemClipboard(Box<EditCommand>),
 
     /// Cut the specified text object
     CutTextObject {
@@ -905,6 +904,23 @@ pub enum EditCommand {
 }
 
 impl EditCommand {
+    /// Whether the command pastes from the cut buffer.
+    ///
+    /// [`OnSystemClipboard`](EditCommand::OnSystemClipboard) hands these the
+    /// system clipboard to read. A paste command missing here would run
+    /// against an empty buffer instead and paste nothing.
+    #[cfg(feature = "system_clipboard")]
+    pub(crate) fn reads_cut_buffer(&self) -> bool {
+        matches!(
+            self,
+            EditCommand::Paste
+                | EditCommand::PasteCutBufferBefore
+                | EditCommand::PasteCutBufferAfter
+                | EditCommand::PasteAtSelectionEdge { .. }
+                | EditCommand::ReplaceSelection { .. }
+        )
+    }
+
     /// Determine if a certain operation should be undoable
     /// or if the operations should be coalesced for undoing
     pub fn edit_type(&self) -> EditType {
@@ -997,7 +1013,7 @@ impl EditCommand {
             #[cfg(feature = "system_clipboard")] // Sadly cfg attributes in patterns don't work
             EditCommand::CutSelectionSystem | EditCommand::PasteSystem => EditType::EditText,
             #[cfg(feature = "system_clipboard")]
-            EditCommand::UseSystemClipboard => EditType::NoOp,
+            EditCommand::OnSystemClipboard(command) => command.edit_type(),
 
             EditCommand::Undo | EditCommand::Redo => EditType::UndoRedo,
 
