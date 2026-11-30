@@ -375,13 +375,30 @@ since `;` is not available and this is otherwise the only way to drop one.
 | `c` | Change selection (delete and enter insert mode) |
 | `y` | Yank selection |
 | `p`, `P` | Paste after selection / paste before selection |
+| `R` | Replace with yanked text |
 | `r<char>` | Replace with a character |
 | `~` | Switch case of the selected text |
 | `` ` `` | Set the selected text to lower case |
 | `u`, `U` | Undo change / redo change |
 | `Enter` | Submit the input, or insert a newline and switch to insert if it is incomplete |
 
-`d`, `y` and `p` return to normal mode, `c` switches to insert.
+`d`, `y`, `p` and `R` return to normal mode, `c` switches to insert.
+
+#### System clipboard
+
+With the `system_clipboard` feature, `Space` prefixes the commands that use the
+system clipboard instead of reedline's own cut buffer. Without the feature
+`Space` does nothing.
+
+| Key | Action |
+| --- | --- |
+| `Space y`, `Space Y` | Yank selection to the system clipboard |
+| `Space p`, `Space P` | Paste the system clipboard after selection / before selection |
+| `Space R` | Replace selection by the system clipboard contents |
+
+Each returns to normal mode. A count goes before the `Space`: `3 Space p`
+pastes three copies. Reedline has a single selection, so upstream's `Space y`
+(all selections) and `Space Y` (main selection) are the same command.
 
 ### Not yet available
 

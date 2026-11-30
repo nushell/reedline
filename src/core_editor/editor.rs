@@ -25,6 +25,10 @@ pub struct Editor {
     cut_buffer: Box<dyn Clipboard>,
     #[cfg(feature = "system_clipboard")]
     system_clipboard: Box<dyn Clipboard>,
+    /// Set by [`EditCommand::UseSystemClipboard`] and spent by the command
+    /// after it, which then runs against the system clipboard.
+    #[cfg(feature = "system_clipboard")]
+    system_clipboard_armed: bool,
     edit_stack: EditStack<LineBuffer>,
     last_undo_behavior: UndoBehavior,
     edit_mode: PromptEditMode,
@@ -78,6 +82,8 @@ impl Default for Editor {
             cut_buffer: get_local_clipboard(),
             #[cfg(feature = "system_clipboard")]
             system_clipboard: get_system_clipboard(),
+            #[cfg(feature = "system_clipboard")]
+            system_clipboard_armed: false,
             edit_stack: EditStack::new(),
             last_undo_behavior: UndoBehavior::CreateUndoPoint,
             edit_mode: PromptEditMode::Default,
@@ -105,6 +111,19 @@ impl Editor {
     }
 
     pub(crate) fn run_edit_command(&mut self, command: &EditCommand) -> EditCommandStatus {
+        // Arming returns before the selection and undo bookkeeping below: it
+        // must leave the selection standing for the command it prefixes.
+        #[cfg(feature = "system_clipboard")]
+        {
+            if matches!(command, EditCommand::UseSystemClipboard) {
+                self.system_clipboard_armed = true;
+                return EditCommandStatus::Inapplicable;
+            }
+            if std::mem::take(&mut self.system_clipboard_armed) {
+                return self.run_on_system_clipboard(command);
+            }
+        }
+
         let initial_cursor = self.line_buffer.cursor();
         let mut status = EditCommandStatus::Applied;
 
@@ -313,6 +332,7 @@ impl Editor {
             EditCommand::PasteAtSelectionEdge { direction, count } => {
                 self.paste_at_selection_edge(*direction, *count)
             }
+            EditCommand::ReplaceSelection { count } => self.replace_selection(*count),
             EditCommand::UppercaseWord => self.line_buffer.uppercase_word(),
             EditCommand::LowercaseWord => self.line_buffer.lowercase_word(),
             EditCommand::CapitalizeWord => self.line_buffer.capitalize_word(),
@@ -409,14 +429,27 @@ impl Editor {
             }
             #[cfg(feature = "system_clipboard")]
             EditCommand::PasteSystem => self.paste_from_system(),
+            // Handled before the match, see the top of this function.
+            #[cfg(feature = "system_clipboard")]
+            EditCommand::UseSystemClipboard => (),
             EditCommand::CutTextObject { text_object } => self.cut_text_object(*text_object),
             EditCommand::CopyTextObject { text_object } => self.copy_text_object(*text_object),
             EditCommand::AddTextObject { text_object } => self.add_text_object(*text_object),
             EditCommand::RemoveTextObject { text_object } => self.remove_text_object(*text_object),
             EditCommand::ReplaceTextObject { old, new } => self.replace_text_object(*old, *new),
         }
+        // The system clipboard twin of `CopySelection` below. It sits apart
+        // because a `cfg` cannot gate one alternative of a pattern.
+        #[cfg(feature = "system_clipboard")]
+        let system_copy = matches!(command, EditCommand::CopySelectionSystem);
+        #[cfg(not(feature = "system_clipboard"))]
+        let system_copy = false;
         let leaves_selection = matches!(command.edit_type(), EditType::MoveCursor { select: true })
-            || matches!(command, EditCommand::PasteAtSelectionEdge { .. })
+            || (system_copy && self.edit_mode.retains_selection_after_edit())
+            || matches!(
+                command,
+                EditCommand::PasteAtSelectionEdge { .. } | EditCommand::ReplaceSelection { .. }
+            )
             || (matches!(
                 command,
                 EditCommand::CopySelection
@@ -1142,22 +1175,67 @@ impl Editor {
     }
 
     fn paste_at_selection_edge(&mut self, direction: Direction, count: usize) {
-        let at = match direction {
-            Direction::Forward => self.line_buffer.cursor().end(),
-            Direction::Backward => self.line_buffer.cursor().start(),
-        };
+        insert_clipboard_content_at_selection_edge(
+            &mut self.line_buffer,
+            self.cut_buffer.deref_mut(),
+            direction,
+            count,
+        );
+    }
 
-        match self.cut_buffer.get() {
-            (content, Granularity::CharWise) if !content.is_empty() => {
-                let to_paste = content.repeat(count);
-                self.line_buffer.set_cursor(Cursor::point(at));
-                self.line_buffer.insert_str(&to_paste);
-                self.line_buffer
-                    .set_cursor(Cursor::new(at, at + to_paste.len()));
-            }
-            // no consumer for linewise paste yet
-            _ => (),
+    /// Helix `R`: swap the selection for `count` copies of the cut buffer and
+    /// select them.
+    ///
+    /// Both guards run before the buffer is touched. Helix skips an empty
+    /// range, and an empty cut buffer must not turn the command into a delete.
+    fn replace_selection(&mut self, count: usize) {
+        let Some((start, end)) = self.get_selection() else {
+            return;
+        };
+        let (content, _) = self.cut_buffer.get();
+        if content.is_empty() {
+            return;
         }
+        let replacement = content.repeat(count);
+        self.line_buffer.replace_range(start..end, &replacement);
+        self.line_buffer
+            .set_cursor(Cursor::new(start, start + replacement.len()));
+    }
+
+    /// Run `command` with the system clipboard standing in for the cut buffer,
+    /// the way vim runs a command prefixed with `"+`.
+    ///
+    /// A paste reads the system clipboard and leaves the cut buffer alone. Any
+    /// other command runs on an empty scratch buffer, and whatever it leaves
+    /// there goes to the system clipboard and the cut buffer both, since vim's
+    /// unnamed register follows the register that was written. A command that
+    /// cuts nothing leaves the scratch buffer empty, thus both untouched.
+    #[cfg(feature = "system_clipboard")]
+    fn run_on_system_clipboard(&mut self, command: &EditCommand) -> EditCommandStatus {
+        let pastes = matches!(
+            command,
+            EditCommand::Paste
+                | EditCommand::PasteCutBufferBefore
+                | EditCommand::PasteCutBufferAfter
+                | EditCommand::PasteAtSelectionEdge { .. }
+                | EditCommand::ReplaceSelection { .. }
+        );
+        if pastes {
+            std::mem::swap(&mut self.cut_buffer, &mut self.system_clipboard);
+            let status = self.run_edit_command(command);
+            std::mem::swap(&mut self.cut_buffer, &mut self.system_clipboard);
+            return status;
+        }
+
+        let cut_buffer = std::mem::replace(&mut self.cut_buffer, get_local_clipboard());
+        let status = self.run_edit_command(command);
+        let (content, granularity) = self.cut_buffer.get();
+        self.cut_buffer = cut_buffer;
+        if !content.is_empty() {
+            self.cut_buffer.set(&content, granularity);
+            self.system_clipboard.set(&content, granularity);
+        }
+        status
     }
 
     fn move_right_until_char(
@@ -2065,6 +2143,31 @@ fn insert_clipboard_content_before(line_buffer: &mut LineBuffer, clipboard: &mut
             }
             line_buffer.insert_str(&content);
         }
+    }
+}
+
+/// Inserts `count` copies of the clipboard content at the selection edge in
+/// `direction` and selects what was inserted.
+fn insert_clipboard_content_at_selection_edge(
+    line_buffer: &mut LineBuffer,
+    clipboard: &mut dyn Clipboard,
+    direction: Direction,
+    count: usize,
+) {
+    let at = match direction {
+        Direction::Forward => line_buffer.cursor().end(),
+        Direction::Backward => line_buffer.cursor().start(),
+    };
+
+    match clipboard.get() {
+        (content, Granularity::CharWise) if !content.is_empty() => {
+            let to_paste = content.repeat(count);
+            line_buffer.set_cursor(Cursor::point(at));
+            line_buffer.insert_str(&to_paste);
+            line_buffer.set_cursor(Cursor::new(at, at + to_paste.len()));
+        }
+        // no consumer for linewise paste yet
+        _ => (),
     }
 }
 
@@ -5691,6 +5794,146 @@ mod test {
             assert_eq!(editor.get_buffer(), "cafééx");
             // 3 bytes of payload from the far edge of the first `é`
             assert_eq!(editor.get_selection(), Some((5, 8)));
+        }
+
+        /// The `Space` commands of helix mode. A local clipboard stands in for
+        /// the OS one, so the tests neither need a display server nor clobber
+        /// the clipboard of whoever runs them.
+        #[cfg(feature = "system_clipboard")]
+        mod system_clipboard {
+            use super::*;
+            use pretty_assertions::assert_eq;
+
+            /// `foo bar` with `bar` selected and `content` on the system
+            /// clipboard.
+            fn editor_with_clipboard(content: &str) -> Editor {
+                let mut editor = helix_editor("foo bar");
+                editor.system_clipboard = get_local_clipboard();
+                editor.system_clipboard.set(content, Granularity::CharWise);
+                editor.line_buffer.set_cursor(Cursor::new(4, 7));
+                editor
+            }
+
+            /// Run `command` the way `Space` lowers it.
+            fn run_on_system(editor: &mut Editor, command: EditCommand) {
+                editor.run_edit_command(&EditCommand::UseSystemClipboard);
+                editor.run_edit_command(&command);
+            }
+
+            /// `Space y` fills the system clipboard, leaves the register alone
+            /// and keeps the selection, as `y` does.
+            #[test]
+            fn yank_fills_the_system_clipboard_only() {
+                let mut editor = editor_with_clipboard("");
+                editor.cut_buffer.set("reg", Granularity::CharWise);
+
+                editor.run_edit_command(&EditCommand::CopySelectionSystem);
+
+                assert_eq!(editor.system_clipboard.get().0, "bar");
+                assert_eq!(editor.cut_buffer.get().0, "reg");
+                assert_eq!(editor.get_selection(), Some((4, 7)));
+            }
+
+            /// `Space p`/`Space P` read the system clipboard, not the register.
+            #[rstest]
+            #[case::after(Direction::Forward, "foo barXY", (7, 9))]
+            #[case::before(Direction::Backward, "foo XYbar", (4, 6))]
+            fn paste_reads_the_system_clipboard(
+                #[case] direction: Direction,
+                #[case] buffer: &str,
+                #[case] selection: (usize, usize),
+            ) {
+                let mut editor = editor_with_clipboard("XY");
+                editor.cut_buffer.set("reg", Granularity::CharWise);
+
+                run_on_system(
+                    &mut editor,
+                    EditCommand::PasteAtSelectionEdge {
+                        direction,
+                        count: 1,
+                    },
+                );
+
+                assert_eq!(editor.get_buffer(), buffer);
+                assert_eq!(editor.get_selection(), Some(selection));
+                assert_eq!(editor.cut_buffer.get().0, "reg");
+            }
+
+            /// `Space R` swaps the selection for the clipboard content and
+            /// selects every copy of it.
+            #[rstest]
+            #[case::once(1, "foo XY", (4, 6))]
+            #[case::counted(2, "foo XYXY", (4, 8))]
+            fn replace_swaps_the_selection_and_selects_the_result(
+                #[case] count: usize,
+                #[case] buffer: &str,
+                #[case] selection: (usize, usize),
+            ) {
+                let mut editor = editor_with_clipboard("XY");
+                editor.cut_buffer.set("reg", Granularity::CharWise);
+
+                run_on_system(&mut editor, EditCommand::ReplaceSelection { count });
+
+                assert_eq!(editor.get_buffer(), buffer);
+                assert_eq!(editor.get_selection(), Some(selection));
+            }
+
+            /// An empty clipboard must not turn `Space R` into a delete.
+            #[test]
+            fn replace_from_an_empty_clipboard_keeps_the_selection() {
+                let mut editor = editor_with_clipboard("");
+
+                run_on_system(&mut editor, EditCommand::ReplaceSelection { count: 1 });
+
+                assert_eq!(editor.get_buffer(), "foo bar");
+                assert_eq!(editor.get_selection(), Some((4, 7)));
+            }
+
+            /// The redirection is spent by one command: the paste after it
+            /// reads the cut buffer again.
+            #[test]
+            fn the_redirection_ends_with_one_command() {
+                let mut editor = editor_with_clipboard("XY");
+                editor.cut_buffer.set("reg", Granularity::CharWise);
+
+                run_on_system(&mut editor, EditCommand::ReplaceSelection { count: 1 });
+                editor.run_edit_command(&EditCommand::ReplaceSelection { count: 1 });
+
+                assert_eq!(editor.get_buffer(), "foo reg");
+            }
+        }
+
+        /// Helix `R`: the selection becomes the yanked text, which stays
+        /// selected.
+        #[rstest]
+        #[case::once(1, "foo XY", (4, 6))]
+        #[case::counted(2, "foo XYXY", (4, 8))]
+        fn helix_replace_swaps_the_selection_and_selects_the_result(
+            #[case] count: usize,
+            #[case] buffer: &str,
+            #[case] selection: (usize, usize),
+        ) {
+            let mut editor = helix_editor("foo bar");
+            editor.line_buffer.set_cursor(Cursor::new(4, 7));
+            editor.cut_buffer.set("XY", Granularity::CharWise);
+
+            editor.run_edit_command(&EditCommand::ReplaceSelection { count });
+
+            assert_eq!(editor.get_buffer(), buffer);
+            assert_eq!(editor.get_selection(), Some(selection));
+        }
+
+        /// The replacement is one undo step back to the original text.
+        #[test]
+        fn helix_replace_is_a_single_undo_step() {
+            let mut editor = helix_editor("foo bar");
+            editor.line_buffer.set_cursor(Cursor::new(4, 7));
+            editor.cut_buffer.set("XY", Granularity::CharWise);
+
+            editor.run_edit_command(&EditCommand::ReplaceSelection { count: 1 });
+            editor.run_edit_command(&EditCommand::Undo);
+
+            assert_eq!(editor.get_buffer(), "foo bar");
         }
     }
 

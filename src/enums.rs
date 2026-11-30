@@ -663,6 +663,14 @@ pub enum EditCommand {
         count: usize,
     },
 
+    /// Replace the selection with `count` copies of the cut buffer and select
+    /// the result (helix `R`). Does nothing without a selection or with an
+    /// empty cut buffer.
+    ReplaceSelection {
+        /// Number of times the cut buffer content is placed
+        count: usize,
+    },
+
     /// Upper case the current word
     UppercaseWord,
 
@@ -855,6 +863,17 @@ pub enum EditCommand {
     #[cfg(feature = "system_clipboard")]
     PasteSystem,
 
+    /// Run the next edit command against the system clipboard in place of the
+    /// cut buffer (vi `"+`/`"*`, helix `Space`).
+    ///
+    /// A command that pastes reads the system clipboard. A command that cuts
+    /// or copies fills the system clipboard and the cut buffer alike, which is
+    /// vim's rule that the unnamed register follows whichever register was
+    /// written. Any other command runs unchanged. The redirection ends with
+    /// that one command.
+    #[cfg(feature = "system_clipboard")]
+    UseSystemClipboard,
+
     /// Cut the specified text object
     CutTextObject {
         /// The text object to operate on
@@ -972,10 +991,13 @@ impl EditCommand {
             | EditCommand::SwitchcaseSelection
             | EditCommand::Paste
             | EditCommand::CutTextObject { .. }
-            | EditCommand::PasteAtSelectionEdge { .. } => EditType::EditText,
+            | EditCommand::PasteAtSelectionEdge { .. }
+            | EditCommand::ReplaceSelection { .. } => EditType::EditText,
 
             #[cfg(feature = "system_clipboard")] // Sadly cfg attributes in patterns don't work
             EditCommand::CutSelectionSystem | EditCommand::PasteSystem => EditType::EditText,
+            #[cfg(feature = "system_clipboard")]
+            EditCommand::UseSystemClipboard => EditType::NoOp,
 
             EditCommand::Undo | EditCommand::Redo => EditType::UndoRedo,
 
