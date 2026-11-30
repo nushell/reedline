@@ -100,9 +100,9 @@ impl Session {
         // Pinned rather than read from `TERM`, which differs between a
         // developer's shell and CI.
         painter.term_is_dumb = false;
-        if engine == Engine::Frame {
-            painter.use_frame_painter_for_test();
-        }
+        // Pinned as well: `REEDLINE_FRAME_PAINTER` in the environment would
+        // otherwise run the streaming cases on the frame painter.
+        painter.set_frame_mode(engine == Engine::Frame);
         painter.prompt_start_row.mark_verified(anchor_row);
         Self {
             engine,

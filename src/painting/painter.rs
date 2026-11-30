@@ -651,8 +651,9 @@ pub struct Painter {
     /// How many times the terminal was asked where the cursor is.
     #[cfg(test)]
     cursor_queries: usize,
-    /// Paint through [`frame`] instead of the streaming path below. Set from
-    /// `REEDLINE_FRAME_PAINTER` while the frame painter is a prototype.
+    /// Paint through [`frame`] instead of the streaming path below. Starts
+    /// out as `REEDLINE_FRAME_PAINTER` says while the frame painter is a
+    /// prototype; [`Painter::set_frame_mode`] overrides it.
     frame_mode: bool,
     /// What the last frame paint left on screen, for the next one to diff
     /// against. `None` whenever something else may have drawn since.
@@ -774,9 +775,21 @@ impl Painter {
         painted.frame.index_at(column, frame_row)
     }
 
+    /// Paint through the frame painter (`true`) or the streaming one
+    /// (`false`), whatever `REEDLINE_FRAME_PAINTER` said.
+    ///
+    /// The last frame is forgotten either way, so the first frame paint after
+    /// a switch redraws every row instead of diffing against a screen the
+    /// streaming painter has drawn on since.
+    pub(crate) fn set_frame_mode(&mut self, enabled: bool) {
+        self.frame_mode = enabled;
+        self.forget_frame();
+    }
+
+    /// Whether paints go through the frame painter.
     #[cfg(test)]
-    pub(crate) fn use_frame_painter_for_test(&mut self) {
-        self.frame_mode = true;
+    pub(crate) fn frame_mode(&self) -> bool {
+        self.frame_mode
     }
 
     /// The signal completers mark when they take the terminal, created on the first call.

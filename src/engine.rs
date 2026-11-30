@@ -884,6 +884,20 @@ impl Reedline {
         self
     }
 
+    /// Choose between the frame painter (`true`) and the streaming painter
+    /// (`false`).
+    ///
+    /// The frame painter lays the whole prompt out into a grid of cells and
+    /// sends only the cells that differ from the last paint. It is still a
+    /// prototype: without this call the `REEDLINE_FRAME_PAINTER` environment
+    /// variable decides, and the streaming painter is used when that is unset.
+    /// A dumb terminal gets the streaming painter either way.
+    #[must_use]
+    pub fn with_frame_painter(mut self, enabled: bool) -> Self {
+        self.painter.set_frame_mode(enabled);
+        self
+    }
+
     /// Update current working directory.
     #[must_use]
     pub fn with_cwd(mut self, cwd: Option<String>) -> Self {
@@ -5934,6 +5948,17 @@ mod tests {
             markers.prompt_start(PromptKind::Primary).as_ref(),
             "\x1b]133;A;k=i;click_events=1\x1b\\"
         );
+    }
+
+    #[test]
+    fn with_frame_painter_overrides_the_environment() {
+        // Both directions, so the test holds whatever
+        // `REEDLINE_FRAME_PAINTER` is in the environment it runs in.
+        let reedline = Reedline::create().with_frame_painter(true);
+        assert!(reedline.painter.frame_mode());
+
+        let reedline = reedline.with_frame_painter(false);
+        assert!(!reedline.painter.frame_mode());
     }
 
     /// Drive one key per batch, stopping at the first `Signal`.
