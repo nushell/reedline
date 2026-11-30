@@ -317,9 +317,11 @@ impl Editor {
             EditCommand::CutBigWordRightToNext => self.cut_big_word_right_to_next(),
             EditCommand::PasteCutBufferBefore => self.paste_cut_buffer_before(),
             EditCommand::PasteCutBufferAfter => self.paste_cut_buffer_after(),
-            EditCommand::PasteAtSelectionEdge { direction, count } => {
-                self.paste_at_selection_edge(*direction, *count)
-            }
+            EditCommand::PasteAtSelectionEdge {
+                direction,
+                count,
+                select_pasted,
+            } => self.paste_at_selection_edge(*direction, *count, *select_pasted),
             EditCommand::ReplaceSelection { count } => self.replace_selection(*count),
             EditCommand::UppercaseWord => self.line_buffer.uppercase_word(),
             EditCommand::LowercaseWord => self.line_buffer.lowercase_word(),
@@ -1172,11 +1174,17 @@ impl Editor {
     /// "below" is the buffer end, with no newline put in between, as upstream
     /// does. A `LineWise` cut buffer, which only vi fills, gets the terminator
     /// it stands for and takes the same path.
-    fn paste_at_selection_edge(&mut self, direction: Direction, count: usize) {
-        let (mut content, granularity) = self.cut_buffer.get();
+    ///
+    /// Without `select_pasted` the selection stays on the text it covered, the
+    /// way upstream's `Range::map` carries one through an insertion: text put
+    /// in at or before its start pushes it along, text at or after its end
+    /// leaves it alone. Every edge this pastes at is one or the other.
+    fn paste_at_selection_edge(&mut self, direction: Direction, count: usize, select_pasted: bool) {
+        let (content, granularity) = self.cut_buffer.get();
         if content.is_empty() {
             return;
         }
+        let mut content = line::normalize_line_endings(&content);
         if granularity == Granularity::LineWise && !content.ends_with('\n') {
             content.push('\n');
         }
@@ -1203,8 +1211,14 @@ impl Editor {
         let to_paste = content.repeat(count);
         self.line_buffer.set_cursor(Cursor::point(at));
         self.line_buffer.insert_str(&to_paste);
-        self.line_buffer
-            .set_cursor(Cursor::new(at, at + to_paste.len()));
+        let pasted = to_paste.len();
+        self.line_buffer.set_cursor(if select_pasted {
+            Cursor::new(at, at + pasted)
+        } else if at <= start {
+            Cursor::new(cursor.anchor() + pasted, cursor.head() + pasted)
+        } else {
+            cursor
+        });
     }
 
     /// Helix `R`: swap the selection for `count` copies of the cut buffer and
@@ -1220,7 +1234,7 @@ impl Editor {
         if content.is_empty() {
             return;
         }
-        let replacement = content.repeat(count);
+        let replacement = line::normalize_line_endings(&content).repeat(count);
         self.line_buffer.replace_range(start..end, &replacement);
         self.line_buffer
             .set_cursor(Cursor::new(start, start + replacement.len()));
@@ -5827,6 +5841,7 @@ mod test {
             editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
                 direction: Direction::Forward,
                 count: 1,
+                select_pasted: true,
             });
 
             assert_eq!(editor.get_buffer(), "foobar");
@@ -5845,6 +5860,7 @@ mod test {
             editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
                 direction: Direction::Backward,
                 count: 1,
+                select_pasted: true,
             });
 
             assert_eq!(editor.get_buffer(), "fobaro");
@@ -5863,6 +5879,7 @@ mod test {
             editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
                 direction: Direction::Forward,
                 count: 3,
+                select_pasted: true,
             });
 
             assert_eq!(editor.get_buffer(), "fooababab");
@@ -5883,6 +5900,7 @@ mod test {
             editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
                 direction: Direction::Forward,
                 count: 1,
+                select_pasted: true,
             });
 
             assert_eq!(editor.get_buffer(), "foobar");
@@ -5906,6 +5924,7 @@ mod test {
             editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
                 direction: Direction::Forward,
                 count: 1,
+                select_pasted: true,
             });
 
             assert_eq!(editor.get_buffer(), "cafééx");
@@ -5931,6 +5950,7 @@ mod test {
             editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
                 direction,
                 count: 1,
+                select_pasted: true,
             });
 
             assert_eq!(editor.get_buffer(), buffer);
@@ -5949,6 +5969,7 @@ mod test {
             editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
                 direction: Direction::Forward,
                 count: 1,
+                select_pasted: true,
             });
 
             assert_eq!(editor.get_buffer(), "foo\nfoo\nbaz\nqux");
@@ -5967,9 +5988,59 @@ mod test {
             editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
                 direction: Direction::Forward,
                 count: 1,
+                select_pasted: true,
             });
 
             assert_eq!(editor.get_buffer(), "foobar\n");
+        }
+
+        /// Pasting from select mode leaves the selection on the text it
+        /// covered: untouched by a paste after it, pushed along by one before.
+        /// Built head-first, so the shift has to keep the direction too.
+        #[rstest]
+        #[case::after(Direction::Forward, "foo barXY", (4, 7))]
+        #[case::before(Direction::Backward, "foo XYbar", (6, 9))]
+        fn helix_paste_without_select_pasted_keeps_the_selection(
+            #[case] direction: Direction,
+            #[case] buffer: &str,
+            #[case] selection: (usize, usize),
+        ) {
+            let mut editor = helix_editor("foo bar");
+            editor.line_buffer.set_cursor(Cursor::new(7, 4));
+            editor.cut_buffer.set("XY", Granularity::CharWise);
+
+            editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
+                direction,
+                count: 1,
+                select_pasted: false,
+            });
+
+            assert_eq!(editor.get_buffer(), buffer);
+            assert_eq!(editor.get_selection(), Some(selection));
+            let cursor = editor.line_buffer.cursor();
+            assert!(cursor.head() < cursor.anchor(), "direction is kept");
+        }
+
+        /// Pasted text arrives with `\n` line endings whatever its source
+        /// used, as upstream rewrites them to the document's.
+        #[rstest]
+        #[case::paste(
+            EditCommand::PasteAtSelectionEdge {
+                direction: Direction::Forward,
+                count: 1,
+                select_pasted: true,
+            },
+            "fooa\nb\n"
+        )]
+        #[case::replace(EditCommand::ReplaceSelection { count: 1 }, "fa\nb\n")]
+        fn helix_paste_normalizes_line_endings(#[case] command: EditCommand, #[case] buffer: &str) {
+            let mut editor = helix_editor("foo");
+            editor.line_buffer.set_cursor(Cursor::new(1, 3));
+            editor.cut_buffer.set("a\r\nb\r", Granularity::CharWise);
+
+            editor.run_edit_command(&command);
+
+            assert_eq!(editor.get_buffer(), buffer);
         }
 
         /// A `LineWise` cut buffer, which vi's `yy` leaves without its
@@ -5985,6 +6056,7 @@ mod test {
             editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
                 direction: Direction::Forward,
                 count: 1,
+                select_pasted: true,
             });
 
             assert_eq!(editor.get_buffer(), "foo\nbar\nbaz");
@@ -6035,6 +6107,7 @@ mod test {
                     EditCommand::PasteAtSelectionEdge {
                         direction,
                         count: 1,
+                        select_pasted: true,
                     },
                 );
 

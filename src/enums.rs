@@ -652,15 +652,18 @@ pub enum EditCommand {
     /// Paste the cut buffer after the insertion point (vi `p`)
     PasteCutBufferAfter,
 
-    /// Paste the cut buffer at the selection edge in the given `direction` and
-    /// select the pasted text (helix `p`/`P`). Selecting the result means the
-    /// command cannot simply be issued twice for a count, so it carries `count`
-    /// explicitly.
+    /// Paste the cut buffer at the selection edge in the given `direction`
+    /// (helix `p`/`P`). Selecting the result means the command cannot simply
+    /// be issued twice for a count, so it carries `count` explicitly.
     PasteAtSelectionEdge {
         /// Whether to paste on the forward or backward edge of the selection
         direction: Direction,
         /// Number of times the cut buffer content is placed
         count: usize,
+        /// Whether the pasted text becomes the selection, as in helix normal
+        /// mode. Otherwise the selection stays on the text it covered, as in
+        /// helix select mode.
+        select_pasted: bool,
     },
 
     /// Replace the selection with `count` copies of the cut buffer and select

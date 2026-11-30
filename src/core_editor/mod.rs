@@ -16,6 +16,7 @@ pub(crate) use cursor::{CaretGeometry, Cursor, Movement, SelectionExtent};
 pub(crate) use editor::EditCommandStatus;
 pub use editor::Editor;
 pub(crate) use graphemes::{ensure_grapheme_boundary_next, ensure_grapheme_boundary_prev};
+pub(crate) use line::normalize_line_endings;
 pub use line_buffer::LineBuffer;
 pub(crate) use resolve::{operator_span, resolve_motion};
 pub(crate) use rest_policy::{commit, recohere, RestPolicy};

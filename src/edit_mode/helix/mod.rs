@@ -703,14 +703,18 @@ fn lower(action: Action, mode: HelixMode) -> ReedlineEvent {
         }
         Verb::Undo => action.repeated(EditCommand::Undo),
         Verb::Redo => action.repeated(EditCommand::Redo),
+        // Upstream's `paste_impl` selects what it pasted in normal mode only;
+        // from select mode the selection stays where it was.
         Verb::Paste(direction) => ReedlineEvent::Edit(vec![EditCommand::PasteAtSelectionEdge {
             direction,
             count: action.count,
+            select_pasted: mode == HelixMode::Normal,
         }]),
         #[cfg(feature = "system_clipboard")]
         Verb::PasteSystem(direction) => on_system_clipboard(EditCommand::PasteAtSelectionEdge {
             direction,
             count: action.count,
+            select_pasted: mode == HelixMode::Normal,
         }),
         // Each press grows the selection one line, thus a count is just the
         // command repeated: it re-reads the selection every time.
@@ -1629,7 +1633,26 @@ mod test {
             ReedlineEvent::Multiple(vec![
                 ReedlineEvent::Edit(vec![EditCommand::PasteAtSelectionEdge {
                     direction,
-                    count: 1
+                    count: 1,
+                    select_pasted: true,
+                }]),
+                ReedlineEvent::Repaint,
+            ])
+        );
+    }
+
+    #[test]
+    fn paste_from_select_mode_keeps_the_selection() {
+        // Upstream only selects the pasted text when pasting in normal mode.
+        let mut helix = normal();
+        let _ = helix.parse_event(chr('v'));
+        assert_eq!(
+            helix.parse_event(chr('p')),
+            ReedlineEvent::Multiple(vec![
+                ReedlineEvent::Edit(vec![EditCommand::PasteAtSelectionEdge {
+                    direction: Direction::Forward,
+                    count: 1,
+                    select_pasted: false,
                 }]),
                 ReedlineEvent::Repaint,
             ])
@@ -1649,6 +1672,7 @@ mod test {
                 ReedlineEvent::Edit(vec![EditCommand::PasteAtSelectionEdge {
                     direction: Direction::Forward,
                     count: 3,
+                    select_pasted: true,
                 }]),
                 ReedlineEvent::Repaint,
             ])
@@ -1727,7 +1751,11 @@ mod test {
         }
 
         fn paste(direction: Direction, count: usize) -> ReedlineEvent {
-            on_system_clipboard(EditCommand::PasteAtSelectionEdge { direction, count })
+            on_system_clipboard(EditCommand::PasteAtSelectionEdge {
+                direction,
+                count,
+                select_pasted: true,
+            })
         }
 
         fn replace(count: usize) -> ReedlineEvent {
