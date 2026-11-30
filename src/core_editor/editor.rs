@@ -3836,6 +3836,117 @@ mod test {
         }
     }
 
+    /// [`EditCommand::UseSystemClipboard`] as vi's `"+` lowers it, checked
+    /// against vim's register rules. A local clipboard stands in for the OS
+    /// one, so the tests neither need a display server nor clobber the
+    /// clipboard of whoever runs them.
+    #[cfg(feature = "system_clipboard")]
+    mod system_register {
+        use super::*;
+        use pretty_assertions::assert_eq;
+
+        fn vi_editor(buffer: &str) -> Editor {
+            let mut editor = editor_with(buffer);
+            editor.set_edit_mode(PromptEditMode::Vi(crate::PromptViMode::Normal));
+            editor.system_clipboard = get_local_clipboard();
+            editor.move_to_position(0, false);
+            editor.commit_cursor();
+            editor
+        }
+
+        fn run_on_system(editor: &mut Editor, command: EditCommand) {
+            editor.run_edit_command(&EditCommand::UseSystemClipboard);
+            editor.run_edit_command(&command);
+        }
+
+        fn yank_line() -> EditCommand {
+            EditCommand::Copy {
+                target: MotionTarget::LineEdge(Direction::Forward),
+                granularity: Granularity::LineWise,
+            }
+        }
+
+        /// `"+yy`: vim's unnamed register follows the register that was
+        /// written, so a plain `p` afterwards pastes the same line.
+        #[test]
+        fn a_yank_fills_the_clipboard_and_the_cut_buffer_alike() {
+            let mut editor = vi_editor("foo\nbar");
+            editor.cut_buffer.set("reg", Granularity::CharWise);
+
+            run_on_system(&mut editor, yank_line());
+
+            let yanked = editor.system_clipboard.get();
+            assert!(yanked.0.starts_with("foo"));
+            assert_eq!(yanked.1, Granularity::LineWise);
+            assert_eq!(editor.cut_buffer.get(), yanked);
+        }
+
+        /// `"+p` reads the clipboard and leaves the unnamed register alone.
+        #[test]
+        fn a_paste_reads_the_clipboard_and_keeps_the_cut_buffer() {
+            let mut editor = vi_editor("ab");
+            editor.system_clipboard.set("XY", Granularity::CharWise);
+            editor.cut_buffer.set("reg", Granularity::CharWise);
+
+            run_on_system(&mut editor, EditCommand::PasteCutBufferAfter);
+
+            assert_eq!(editor.get_buffer(), "aXYb");
+            assert_eq!(editor.cut_buffer.get().0, "reg");
+            assert_eq!(editor.system_clipboard.get().0, "XY");
+        }
+
+        /// `"+yy` then `"+p`: the linewise type survives the round trip, as it
+        /// does in vim while it still owns the selection.
+        #[test]
+        fn a_yanked_line_pastes_back_as_a_line() {
+            let mut editor = vi_editor("foo\nbar");
+
+            run_on_system(&mut editor, yank_line());
+            run_on_system(&mut editor, EditCommand::PasteCutBufferAfter);
+
+            assert_eq!(editor.get_buffer(), "foo\nfoo\nbar");
+        }
+
+        /// A command that cuts nothing must not wipe either register.
+        #[rstest]
+        #[case::a_motion(EditCommand::MoveRight { select: false })]
+        #[case::a_cut_with_nothing_to_cut(EditCommand::CutFromLineStart)]
+        fn a_command_that_cuts_nothing_leaves_both_alone(#[case] command: EditCommand) {
+            let mut editor = vi_editor("ab");
+            editor.system_clipboard.set("keep", Granularity::CharWise);
+            editor.cut_buffer.set("reg", Granularity::CharWise);
+
+            run_on_system(&mut editor, command);
+
+            assert_eq!(editor.system_clipboard.get().0, "keep");
+            assert_eq!(editor.cut_buffer.get().0, "reg");
+        }
+
+        /// Visual `"+y`: arming must leave the selection for the yank.
+        #[test]
+        fn arming_keeps_the_selection_for_the_command() {
+            let mut editor = vi_editor("foo bar");
+            editor.line_buffer.set_cursor(Cursor::new(4, 7));
+
+            run_on_system(&mut editor, EditCommand::CopySelection);
+
+            assert_eq!(editor.system_clipboard.get().0, "bar");
+        }
+
+        /// The redirection is spent by one command.
+        #[test]
+        fn the_command_after_the_redirected_one_is_plain_again() {
+            let mut editor = vi_editor("ab");
+            editor.system_clipboard.set("XY", Granularity::CharWise);
+            editor.cut_buffer.set("reg", Granularity::CharWise);
+
+            run_on_system(&mut editor, EditCommand::MoveRight { select: false });
+            editor.run_edit_command(&EditCommand::PasteCutBufferBefore);
+
+            assert!(editor.get_buffer().contains("reg"));
+        }
+    }
+
     #[test]
     fn test_kill_line() {
         let mut editor = editor_with("foo\nbar");

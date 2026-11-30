@@ -283,6 +283,23 @@ something else in visual. This table lists the keys that differ.
 | `r<char>` | Replace every selected grapheme with `<char>`, then return to normal mode |
 | `Esc` | Drop the selection and return to normal mode |
 
+#### System clipboard
+
+With the `system_clipboard` feature, a `"+` or `"*` prefix runs the command
+after it against the system clipboard, in normal and visual mode: `"+yy` copies
+the line to it, `"+p` pastes from it, `"+dw` cuts a word into it. Without the
+feature `"` is rejected.
+
+The rules are vim's. A cut or copy into the clipboard fills the cut buffer too,
+so a plain `p` afterwards pastes the same text, while `"+p` leaves the cut
+buffer alone. A line yanked with `"+yy` pastes back as a line until something
+else changes the clipboard. A count goes on either side of the prefix, and
+`2"+3x` multiplies the two. `.` repeats into the same register.
+
+`"+` and `"*` both name the clipboard. Vim separates them on X11 only, where
+`"*` is the primary selection, which reedline does not reach. No other register
+exists, so any other name after `"` drops the sequence.
+
 ## Helix mode
 
 A motion carries a selection with it, and a verb acts on what is selected.

@@ -910,6 +910,31 @@ mod test {
         );
     }
 
+    /// `"` and `+` are shifted keys on most layouts, so the prefix has to
+    /// survive the shift handling of `dispatch_key` on its way to the parser.
+    #[cfg(feature = "system_clipboard")]
+    #[test]
+    fn shifted_register_prefix_reaches_the_system_clipboard() {
+        let mut vi = Vi {
+            mode: ViMode::Normal,
+            ..Default::default()
+        };
+        for c in ['"', '+'] {
+            let pending = vi.parse_event(key(KeyCode::Char(c), KeyModifiers::SHIFT));
+            assert_eq!(pending, ReedlineEvent::None);
+        }
+        assert_eq!(vi.cache, vec!['"', '+']);
+
+        assert_eq!(
+            vi.parse_event(key(KeyCode::Char('p'), KeyModifiers::NONE)),
+            ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![
+                EditCommand::UseSystemClipboard,
+                EditCommand::PasteCutBufferAfter,
+            ])]),
+        );
+        assert!(vi.cache.is_empty());
+    }
+
     #[test]
     fn d_in_visual_emits_cut_selection_and_returns_to_normal() {
         let mut vi = Vi {
