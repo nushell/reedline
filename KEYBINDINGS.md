@@ -276,7 +276,7 @@ something else in visual. This table lists the keys that differ.
 | `X` | Cut the selected lines, staying in visual mode |
 | `c`, `s` | Change the selection and switch to insert mode |
 | `y` | Copy the selection and return to normal mode |
-| `p`, `P` | Replace the selection with the cut buffer, after or before, staying in visual mode |
+| `p`, `P` | Replace the selection with the cut buffer, after or before, staying in visual mode. An empty cut buffer leaves the selection as it is |
 | `u`, `U` | Lowercase or uppercase the selection, then return to normal mode |
 | `~` | Switch the case of the selection, then return to normal mode |
 | `o`, `O` | Move the cursor to the other end of the selection |
