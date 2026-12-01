@@ -1818,6 +1818,31 @@ mod test {
             assert_eq!(helix.parse_event(chr('w')), ReedlineEvent::None);
             assert_eq!(helix.pending, None);
         }
+
+        #[rstest]
+        #[case::bare(&[' '])]
+        #[case::with_a_count(&['3', ' '])]
+        fn esc_drops_a_half_typed_space(#[case] prefix: &[char]) {
+            let mut helix = normal();
+            for &c in prefix {
+                let _ = helix.parse_event(chr(c));
+            }
+            assert_eq!(helix.pending, Some(Pending::Space));
+
+            let _ = helix.parse_event(key(KeyCode::Esc, KeyModifiers::NONE));
+
+            assert_eq!(helix.pending, None);
+            assert_eq!(helix.count, None);
+            // The next key is an ordinary one again: a plain yank into the
+            // cut buffer, once.
+            assert_eq!(
+                helix.parse_event(chr('y')),
+                ReedlineEvent::Multiple(vec![
+                    ReedlineEvent::Edit(vec![EditCommand::CopySelection]),
+                    ReedlineEvent::Repaint,
+                ])
+            );
+        }
     }
 
     #[cfg(not(feature = "system_clipboard"))]

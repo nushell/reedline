@@ -4069,6 +4069,178 @@ mod test {
         }
     }
 
+    /// The `"+` register typed as key events: [`Vi`] lowers each key and the
+    /// editor runs what comes out, the way the engine does between two paints.
+    #[cfg(feature = "system_clipboard")]
+    mod typed_system_register {
+        use super::*;
+        use crate::{EditMode, ReedlineEvent, ReedlineRawEvent, Vi};
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        use pretty_assertions::assert_eq;
+
+        struct Typed {
+            vi: Vi,
+            editor: Editor,
+        }
+
+        impl Typed {
+            /// Vi normal mode at the start of `buffer`, with `clipboard` on a
+            /// stand-in for the system clipboard.
+            fn new(buffer: &str, clipboard: &str) -> Self {
+                let editor = with_local_system_clipboard(editor_with(buffer), clipboard);
+                let mut typed = Self {
+                    vi: Vi::default(),
+                    editor,
+                };
+                typed.esc();
+                typed.editor.move_to_position(0, false);
+                typed.editor.commit_cursor();
+                typed
+            }
+
+            fn press(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+                let raw =
+                    ReedlineRawEvent::try_from(Event::Key(KeyEvent::new(code, modifiers))).unwrap();
+                let event = self.vi.parse_event(raw);
+                self.editor.sync_edit_mode(self.vi.edit_mode());
+                self.run(event);
+                self.editor.set_edit_mode(self.vi.edit_mode());
+            }
+
+            /// Type `keys` one character at a time, an uppercase letter with
+            /// `Shift` held as a terminal reports it.
+            fn keys(&mut self, keys: &str) {
+                for c in keys.chars() {
+                    let modifiers = if c.is_ascii_uppercase() {
+                        KeyModifiers::SHIFT
+                    } else {
+                        KeyModifiers::NONE
+                    };
+                    self.press(KeyCode::Char(c), modifiers);
+                }
+            }
+
+            fn esc(&mut self) {
+                self.press(KeyCode::Esc, KeyModifiers::NONE);
+            }
+
+            /// The part of the engine's event handling these tests need.
+            fn run(&mut self, event: ReedlineEvent) {
+                match event {
+                    ReedlineEvent::Edit(commands) => {
+                        for command in &commands {
+                            self.editor.run_edit_command(command);
+                        }
+                    }
+                    ReedlineEvent::Multiple(events) => {
+                        for event in events {
+                            self.run(event);
+                        }
+                    }
+                    ReedlineEvent::Esc => self.editor.clear_selection(),
+                    _ => {}
+                }
+            }
+
+            fn mode(&self) -> PromptEditMode {
+                self.vi.edit_mode()
+            }
+
+            fn clipboard(&mut self) -> String {
+                self.editor.system_clipboard.get().0
+            }
+
+            fn cut_buffer(&mut self) -> String {
+                self.editor.cut_buffer.get().0
+            }
+        }
+
+        const NORMAL: PromptEditMode = PromptEditMode::Vi(PromptViMode::Normal);
+        const VISUAL: PromptEditMode = PromptEditMode::Vi(PromptViMode::Visual);
+
+        /// `foo bar` with `bar` selected in visual mode.
+        fn bar_selected(clipboard: &str) -> Typed {
+            let mut typed = Typed::new("foo bar", clipboard);
+            typed.keys("wve");
+            assert_eq!(typed.mode(), VISUAL);
+            assert_eq!(typed.editor.get_selection(), Some((4, 7)));
+            typed
+        }
+
+        #[rstest]
+        #[case::plus("\"+y")]
+        #[case::star("\"*y")]
+        fn a_visual_yank_copies_the_selection_to_the_clipboard(#[case] keys: &str) {
+            let mut typed = bar_selected("old");
+
+            typed.keys(keys);
+
+            assert_eq!(typed.clipboard(), "bar");
+            assert_eq!(typed.cut_buffer(), "bar");
+            assert_eq!(typed.editor.get_buffer(), "foo bar");
+            assert_eq!(typed.mode(), NORMAL);
+        }
+
+        #[rstest]
+        #[case::d("\"+d")]
+        #[case::x("\"+x")]
+        fn a_visual_delete_cuts_the_selection_to_the_clipboard(#[case] keys: &str) {
+            let mut typed = bar_selected("old");
+
+            typed.keys(keys);
+
+            assert_eq!(typed.clipboard(), "bar");
+            assert_eq!(typed.cut_buffer(), "bar");
+            assert_eq!(typed.editor.get_buffer(), "foo ");
+            assert_eq!(typed.mode(), NORMAL);
+        }
+
+        #[rstest]
+        #[case::after("\"+p")]
+        #[case::before("\"+P")]
+        #[case::star("\"*p")]
+        fn a_visual_paste_replaces_the_selection_by_the_clipboard(#[case] keys: &str) {
+            let mut typed = bar_selected("X\r\nY");
+            typed.editor.cut_buffer.set("reg", Granularity::CharWise);
+
+            typed.keys(keys);
+
+            assert_eq!(typed.editor.get_buffer(), "foo X\nY");
+            assert_eq!(typed.clipboard(), "X\r\nY");
+            assert_eq!(typed.cut_buffer(), "reg");
+        }
+
+        #[rstest]
+        #[case::after("\"+p")]
+        #[case::before("\"+P")]
+        fn a_visual_paste_of_an_empty_clipboard_keeps_the_selected_text(#[case] keys: &str) {
+            let mut typed = bar_selected("");
+
+            typed.keys(keys);
+
+            assert_eq!(typed.editor.get_buffer(), "foo bar");
+        }
+
+        /// `Esc` after `"` or `"+` drops the prefix: the next key is a plain
+        /// command on the cut buffer, not a register name or a clipboard cut.
+        #[rstest]
+        #[case::after_the_quote("\"")]
+        #[case::after_the_register("\"+")]
+        #[case::after_a_count_and_the_register("2\"+")]
+        fn esc_drops_a_half_typed_register(#[case] prefix: &str) {
+            let mut typed = Typed::new("+abc", "keep");
+
+            typed.keys(prefix);
+            typed.esc();
+            typed.keys("x");
+
+            assert_eq!(typed.editor.get_buffer(), "abc");
+            assert_eq!(typed.cut_buffer(), "+");
+            assert_eq!(typed.clipboard(), "keep");
+            assert_eq!(typed.mode(), NORMAL);
+        }
+    }
+
     #[test]
     fn test_kill_line() {
         let mut editor = editor_with("foo\nbar");
