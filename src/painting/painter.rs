@@ -773,6 +773,12 @@ impl Painter {
 
         layout.push(&lines.inline);
         layout.push(&lines.after_cursor);
+        // Where the hint starts is part of its row, as a style reset that takes no columns: a
+        // row whose text stays while the hint's start moves, as when a word of it is accepted
+        // with coloring off, is still drawn again, so that the hint is painted after each lookup.
+        if !lines.hint.is_empty() && !self.term_is_dumb {
+            layout.push("\x1b[0m");
+        }
         layout.push(&lines.hint);
 
         let right = (!lines.prompt_str_right.is_empty()).then(|| {
