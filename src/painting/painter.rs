@@ -650,9 +650,10 @@ pub struct Painter {
     /// How many times the terminal was asked where the cursor is.
     #[cfg(test)]
     cursor_queries: usize,
-    /// Whether paints go through the frame layout. A crate-internal switch
-    /// while the frame painter replaces the streaming one: it goes away with
-    /// the streaming painter.
+    /// Whether paints go through the frame layout. Off unless the host turns
+    /// it on with `Reedline::with_frame_painter`, while the frame painter
+    /// replaces the streaming one: the switch goes away with the streaming
+    /// painter.
     paints_frames: bool,
 }
 
@@ -682,7 +683,7 @@ impl Painter {
             terminal_taken: None,
             #[cfg(test)]
             cursor_queries: 0,
-            paints_frames: true,
+            paints_frames: false,
         }
     }
 
@@ -704,6 +705,13 @@ impl Painter {
     /// [`PromptLines::with_bare_buffer`]).
     pub(crate) fn paints_frames(&self) -> bool {
         self.paints_frames
+    }
+
+    /// Turn the frame layout on or off for the paints it can draw. Off,
+    /// every paint goes through the streaming painter. See
+    /// [`Reedline::with_frame_painter`](crate::Reedline::with_frame_painter).
+    pub(crate) fn set_paints_frames(&mut self, enabled: bool) {
+        self.paints_frames = enabled;
     }
 
     /// Height of the current terminal window.

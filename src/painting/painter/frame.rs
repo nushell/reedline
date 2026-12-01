@@ -163,13 +163,6 @@ impl Painter {
             .unwrap_or(&lines.after_cursor);
         self.after_cursor_lines = (!after_cursor.is_empty()).then(|| after_cursor.to_string());
     }
-
-    /// Paint everything through the streaming painter, for the tests of its
-    /// own mechanics and the ones that compare the two. Goes away with it.
-    #[cfg(test)]
-    pub(crate) fn paint_streaming_for_test(&mut self) {
-        self.paints_frames = false;
-    }
 }
 
 #[cfg(test)]
@@ -209,5 +202,43 @@ mod tests {
         assert!(parts
             .continuation
             .starts_with(&prompt.get_prompt_multiline_color().prefix().to_string()));
+    }
+
+    /// What one paint of a prompt, a buffer and a hint emits, which is a
+    /// paint the frame can draw. `frames` sets the switch, and `None` leaves
+    /// it as [`Painter::new`] made it.
+    fn paint_of_prompt_buffer_and_hint(frames: Option<bool>) -> String {
+        let prompt = DefaultPrompt::new(
+            crate::DefaultPromptSegment::Basic(String::from("p")),
+            crate::DefaultPromptSegment::Empty,
+        );
+        let lines = PromptLines::new(&prompt, PromptEditMode::Default, None, "ec", "ho", " hint");
+        let mut painter = Painter::new(W::capture());
+        painter.terminal_size = (20, 10);
+        painter.term_is_dumb = false;
+        painter.prompt_start_row.mark_verified(0);
+        if let Some(frames) = frames {
+            painter.set_paints_frames(frames);
+        }
+        painter
+            .repaint_buffer(&prompt, &lines, PromptEditMode::Default, None, true, &None)
+            .expect("repaint_buffer failed");
+        String::from_utf8_lossy(painter.stdout.captured()).into_owned()
+    }
+
+    #[test]
+    fn a_new_painter_does_not_paint_frames() {
+        assert!(!Painter::new(W::capture()).paints_frames());
+    }
+
+    /// The switch is off unless the host turns it on, and off means the
+    /// streaming painter's bytes, not the same screen by another route.
+    #[test]
+    fn without_the_switch_a_paint_emits_what_the_streaming_painter_does() {
+        let streaming = paint_of_prompt_buffer_and_hint(Some(false));
+        let frame = paint_of_prompt_buffer_and_hint(Some(true));
+        assert_ne!(frame, streaming, "the paint never reached the frame");
+
+        assert_eq!(paint_of_prompt_buffer_and_hint(None), streaming);
     }
 }

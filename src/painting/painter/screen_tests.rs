@@ -632,9 +632,8 @@ fn a_paint_that_reserves_nothing_draws_no_status_rows() {
     session.paint(&prompt, "pwd", "");
 
     assert_eq!(session.screen.rows()[1..3], ["> pwd", ""]);
-    // The frame keeps no streaming layout, and so none with status rows.
-    let layout = session.painter.last_layout.as_ref();
-    assert_eq!(layout.and_then(|layout| layout.status_start_row), None);
+    let layout = session.painter.last_layout.as_ref().expect("painted");
+    assert_eq!(layout.status_start_row, None);
     assert_eq!(session.painter.last_required_lines, 1);
 }
 
@@ -918,7 +917,7 @@ fn a_paint_that_erases_first_leaves_nothing_behind(
     // Erasing first is the streaming painter's way there. The frame writes
     // each row whole and clears what is left of the old one after it.
     let mut session = Session::new(10, 6, 1);
-    session.painter.paint_streaming_for_test();
+    session.painter.set_paints_frames(false);
     first(&mut session);
     let start = session.painter.stdout.captured().len();
     second(&mut session);
@@ -938,9 +937,7 @@ fn both_painters(
 ) -> [(Vec<String>, (u16, u16)); 2] {
     [false, true].map(|frames| {
         let mut session = Session::after_output(width, height, output);
-        if !frames {
-            session.painter.paint_streaming_for_test();
-        }
+        session.painter.set_paints_frames(frames);
         paint(&mut session);
         (session.history(), session.screen.cursor())
     })
@@ -967,6 +964,7 @@ fn the_frame_leaves_the_screen_the_streaming_painter_does(
 #[test]
 fn the_frame_draws_the_continuation_after_each_buffer_newline() {
     let mut session = Session::after_output(20, 6, &["out"]);
+    session.painter.set_paints_frames(true);
 
     session.paint(
         &FixedPrompt::new("> ", "").with_multiline("::: "),
@@ -981,6 +979,7 @@ fn the_frame_draws_the_continuation_after_each_buffer_newline() {
 #[test]
 fn a_frame_growing_past_the_last_row_scrolls_by_what_it_lacks() {
     let mut session = Session::after_output(10, 4, &["a", "b", "c"]);
+    session.painter.set_paints_frames(true);
     let prompt = FixedPrompt::new("> ", "");
 
     session.paint(&prompt, "x", "");
@@ -994,6 +993,7 @@ fn a_frame_growing_past_the_last_row_scrolls_by_what_it_lacks() {
 #[test]
 fn a_frame_taller_than_the_screen_shows_its_bottom_from_the_top_row() {
     let mut session = Session::after_output(10, 3, &["out"]);
+    session.painter.set_paints_frames(true);
 
     session.paint(&FixedPrompt::new("> ", ""), "1\n2\n3\n4\n5", "");
 

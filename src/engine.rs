@@ -929,6 +929,21 @@ impl Reedline {
         self
     }
 
+    /// Paint through the frame painter (`true`) instead of the default,
+    /// streaming painter (`false`).
+    ///
+    /// The frame painter lays the prompt, the buffer and the hint out into a
+    /// grid of rows and cells first and then writes that grid, where the
+    /// streaming painter prints over a cleared area. It is experimental and
+    /// off by default. A paint it cannot draw yet, such as one with a menu, a
+    /// status line, a footer, a right prompt or semantic markers, falls back
+    /// to the default painter, so the two can take turns within one prompt.
+    #[must_use]
+    pub fn with_frame_painter(mut self, enabled: bool) -> Self {
+        self.painter.set_paints_frames(enabled);
+        self
+    }
+
     /// Update current working directory.
     #[must_use]
     pub fn with_cwd(mut self, cwd: Option<String>) -> Self {
@@ -9590,6 +9605,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_frame_painter_is_off_until_the_host_turns_it_on() {
+        let reedline = Reedline::create();
+        assert!(!reedline.painter.paints_frames());
+
+        let reedline = reedline.with_frame_painter(true);
+        assert!(reedline.painter.paints_frames());
+
+        let reedline = reedline.with_frame_painter(false);
+        assert!(!reedline.painter.paints_frames());
+    }
+
     /// Paints `echo ` with a host hinter offering `hint`, returning the engine
     /// and what reached the terminal. A host hinter, not one of ours: the
     /// engine escapes whatever it returns.
@@ -9663,6 +9690,23 @@ mod tests {
 
         send(&mut rl, ReedlineEvent::HistoryHintComplete);
         assert_eq!(rl.current_buffer_contents(), "echo a\nb");
+    }
+
+    /// The engine hands the frame the buffer without its continuation, and
+    /// the layout draws one after each newline: once, not twice.
+    #[test]
+    fn through_the_frame_a_buffer_line_starts_with_one_multiline_indicator() {
+        let mut rl = Reedline::create().with_ansi_colors(false);
+        rl.painter = Painter::new(W::screen(40, 10));
+        rl.painter.handle_resize(40, 10);
+        rl.painter.force_prompt_anchored_for_test(0);
+        // After the painter is swapped in, which starts with the switch off.
+        let mut rl = rl.with_frame_painter(true);
+        rl.run_edit_commands(&[EditCommand::InsertString("ab\ncd".into())]);
+        rl.repaint(&short_prompt()).unwrap();
+        let rows = rl.painter.screen_rows_for_test();
+        assert!(rows[0].ends_with("ab"), "no first line: {rows:?}");
+        assert_eq!(rows[1], "::: cd");
     }
 
     fn vi_with_hint(hint: &'static str) -> Reedline {
