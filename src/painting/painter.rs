@@ -643,20 +643,26 @@ pub struct Painter {
     /// Present once the host asked for one: completers then say when they take the
     /// terminal, and the anchor is trusted otherwise.
     terminal_taken: Option<TerminalTakenSignal>,
-    /// Cursor-position queries in a row that got no answer. At
-    /// [`UNANSWERED_QUERY_LIMIT`] the painter stops asking, since each one
+    /// Prompts in a row whose cursor-position query got no answer. At
+    /// [`UNANSWERED_QUERY_LIMIT`] the painter stops asking, since each query
     /// blocks for crossterm's 2s timeout and a terminal that does not answer
     /// would pay that on every prompt (#1010). An answer resets it, a resize
     /// allows one more try.
     unanswered_queries: u8,
+    /// A query went unanswered since this prompt was anchored. The prompt
+    /// then asks no more: the drift check of its first paint comes a moment
+    /// after the anchor query and would wait out the same stall, spending
+    /// both strikes of [`UNANSWERED_QUERY_LIMIT`] on it.
+    query_missed_this_prompt: bool,
     /// How many times the terminal was asked where the cursor is.
     #[cfg(test)]
     cursor_queries: usize,
 }
 
-/// How many cursor-position queries in a row may go unanswered before the
-/// painter stops asking. More than one, so that a single late reply (a busy
-/// terminal, a slow link) does not cost the anchor for the rest of the session.
+/// How many prompts in a row may have their cursor-position query go
+/// unanswered before the painter stops asking. More than one, so that a single
+/// late reply (a busy terminal, a slow link) does not cost the anchor for the
+/// rest of the session.
 const UNANSWERED_QUERY_LIMIT: u8 = 2;
 
 impl Painter {
@@ -683,6 +689,7 @@ impl Painter {
             menu_room: 0,
             terminal_taken: None,
             unanswered_queries: 0,
+            query_missed_this_prompt: false,
             #[cfg(test)]
             cursor_queries: 0,
         }
@@ -692,6 +699,13 @@ impl Painter {
     /// that asking again is not worth the wait.
     fn terminal_is_silent(&self) -> bool {
         self.unanswered_queries >= UNANSWERED_QUERY_LIMIT
+    }
+
+    /// Whether a cursor-position query is not worth making right now: the
+    /// terminal has gone silent, or it already left one unanswered for this
+    /// prompt.
+    fn skips_cursor_queries(&self) -> bool {
+        self.terminal_is_silent() || self.query_missed_this_prompt
     }
 
     /// The signal completers mark when they take the terminal, created on the first call.
@@ -747,11 +761,12 @@ impl Painter {
     /// `Ok(None)` is [`cursor_position_for_term`]'s: no query was made, so
     /// there is no row to grow to.
     ///
-    /// A terminal that has gone silent (see `unanswered_queries`) is not
-    /// asked. That is an `Err`, the same as a query that timed out, so every
-    /// caller falls back exactly as it would after the wait.
+    /// A terminal that has gone silent (see `unanswered_queries`), or that
+    /// already left a query of this prompt unanswered, is not asked. That is
+    /// an `Err`, the same as a query that timed out, so every caller falls
+    /// back exactly as it would after the wait.
     fn measure_cursor_position(&mut self) -> Result<Option<(u16, u16)>> {
-        if self.terminal_is_silent() {
+        if self.skips_cursor_queries() {
             return Err(std::io::Error::other(
                 "the terminal does not answer cursor position queries",
             ));
@@ -764,6 +779,7 @@ impl Painter {
             Ok(position) => position,
             Err(err) => {
                 self.unanswered_queries = self.unanswered_queries.saturating_add(1);
+                self.query_missed_this_prompt = true;
                 return Err(err);
             }
         };
@@ -1054,7 +1070,7 @@ impl Painter {
             was_flush_at_bottom: final_row >= self.screen_height().saturating_sub(1),
             // One DSR round-trip per suspension is cheap next to whatever the host
             // is about to run, and it turns "might have scrolled" into a fact.
-            cursor: if self.terminal_is_silent() {
+            cursor: if self.skips_cursor_queries() {
                 None
             } else {
                 cursor_position_for_term(&self.stdout, self.term_is_dumb)
@@ -1112,6 +1128,9 @@ impl Painter {
         // buffer until then.
         self.hide_cursor()?;
         self.stdout.flush()?;
+
+        // A new prompt gets a query of its own again.
+        self.query_missed_this_prompt = false;
 
         // The terminal may not answer the cursor-position query in time
         // (crossterm gives it a fixed 2s): a terminal busy repainting, a
@@ -2071,6 +2090,7 @@ impl Painter {
         self.unanswered_queries = self
             .unanswered_queries
             .min(UNANSWERED_QUERY_LIMIT.saturating_sub(1));
+        self.query_missed_this_prompt = false;
         if let Ok(Some((_, cursor_row))) = self.measure_cursor_position() {
             self.prompt_start_row = PromptStartRow::Resized { cursor_row };
         }
@@ -2785,6 +2805,47 @@ mod tests {
 
         assert_eq!(painter.unanswered_queries, 1);
         assert_eq!(painter.cursor_queries_for_test(), 3);
+    }
+
+    /// The first paint's drift check follows the anchor query at once. Asking
+    /// there again would wait out the same stall and spend the second strike,
+    /// so one slow moment would silence the terminal for good.
+    #[test]
+    fn one_stalled_prompt_spends_one_strike() {
+        let mut painter = Painter::new(W::sink());
+        painter.term_is_dumb = false;
+        painter.terminal_size = (20, 10);
+
+        painter.anchor_prompt(None).unwrap();
+        painter.reconcile_stale_anchor();
+
+        assert_eq!(painter.cursor_queries_for_test(), 1);
+        assert_eq!(painter.unanswered_queries, 1);
+        assert!(!painter.terminal_is_silent());
+        assert_eq!(painter.prompt_start_row, PromptStartRow::Verified(9));
+
+        // The terminal is back for the next prompt, which asks again.
+        painter.stdout = W::sink_with_cursor_at((0, 4));
+        painter.anchor_prompt(None).unwrap();
+
+        assert_eq!(painter.cursor_queries_for_test(), 2);
+        assert_eq!(painter.unanswered_queries, 0);
+    }
+
+    /// Two prompts in a row without an answer are what it takes.
+    #[test]
+    fn two_stalled_prompts_silence_the_terminal() {
+        let mut painter = Painter::new(W::sink());
+        painter.term_is_dumb = false;
+        painter.terminal_size = (20, 10);
+
+        for _ in 0..2 {
+            painter.anchor_prompt(None).unwrap();
+            painter.reconcile_stale_anchor();
+        }
+
+        assert_eq!(painter.cursor_queries_for_test(), 2);
+        assert!(painter.terminal_is_silent());
     }
 
     #[test]
