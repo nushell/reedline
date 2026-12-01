@@ -12,7 +12,7 @@ fn main() -> io::Result<()> {
     let prompt = DefaultPrompt::new(
         DefaultPromptSegment::WorkingDirectory,
         DefaultPromptSegment::Dynamic(|| {
-            jiff::Zoned::now()
+            jiff::ZonedDateTime::now()
                 .strftime("%m/%d/%Y %I:%M:%S %p")
                 .to_string()
         }),
