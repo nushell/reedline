@@ -38,6 +38,8 @@ pub(crate) struct TestScreen {
 
 impl TestScreen {
     pub(crate) fn new(width: u16, height: u16) -> Self {
+        let width = std::num::NonZero::new(width).unwrap();
+        let height = std::num::NonZero::new(height).unwrap();
         Self {
             parser: vt100::Parser::new(height, width, SCROLLBACK),
             consumed: 0,
@@ -89,8 +91,28 @@ impl TestScreen {
         let (_, width) = self.parser.screen().size();
         self.parser
             .screen()
-            .rows(0, width)
+            .rows(0, width.get())
             .map(|row| row.trim_end().to_owned())
+            .collect()
+    }
+
+    /// What every cell holds, by row and then column, blanks as empty
+    /// strings. Unlike [`TestScreen::rows`] this keeps the columns apart, so
+    /// two screens can be compared cell by cell.
+    pub(crate) fn cells(&self) -> Vec<Vec<String>> {
+        let screen = self.parser.screen();
+        let (height, width) = screen.size();
+        (0..height.get())
+            .map(|row| {
+                (0..width.get())
+                    .map(|col| {
+                        screen
+                            .cell(row, col)
+                            .map(|cell| cell.contents().trim().to_owned())
+                            .unwrap_or_default()
+                    })
+                    .collect()
+            })
             .collect()
     }
 
@@ -106,7 +128,7 @@ impl TestScreen {
     pub(crate) fn reported_cursor(&self) -> (u16, u16) {
         let (_, width) = self.parser.screen().size();
         let (column, row) = self.cursor();
-        (column.min(width.saturating_sub(1)), row)
+        (column.min(width.get() - 1), row)
     }
 
     /// The rows pushed off the top into scrollback, oldest first, trailing
@@ -122,7 +144,7 @@ impl TestScreen {
             .map(|offset| {
                 screen.set_scrollback(offset);
                 screen
-                    .rows(0, width)
+                    .rows(0, width.get())
                     .next()
                     .unwrap_or_default()
                     .trim_end()
