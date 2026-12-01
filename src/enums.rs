@@ -869,7 +869,8 @@ pub enum EditCommand {
     /// Run the wrapped edit command against the system clipboard in place of
     /// the cut buffer (vi `"+`/`"*`, helix `Space`).
     ///
-    /// A command that pastes reads the system clipboard. A command that cuts
+    /// A command that pastes reads the system clipboard, taking `\r\n` and a
+    /// lone `\r` as `\n`. A command that cuts
     /// or copies fills the system clipboard and the cut buffer alike, which is
     /// vim's rule that the unnamed register follows whichever register was
     /// written. Any other command runs unchanged.

@@ -298,6 +298,10 @@ register. A line yanked with `"+yy` pastes back as a line until something
 else changes the clipboard. A count goes on either side of the prefix, and
 `2"+3x` multiplies the two. `.` repeats into the same register.
 
+A paste from the clipboard turns `\r\n` and a lone `\r` into `\n`, as a
+bracketed paste does. An empty or unreadable clipboard pastes nothing, and in
+visual mode leaves the selection as it is.
+
 `"+` and `"*` both name the clipboard. Vim separates them on X11 only, where
 `"*` is the primary selection, which reedline does not reach. No other register
 exists, so any other name after `"` drops the sequence.

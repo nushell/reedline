@@ -1243,20 +1243,25 @@ impl Editor {
     /// Run `command` for [`EditCommand::OnSystemClipboard`], whose docs carry
     /// the rules.
     ///
-    /// A paste gets the two clipboards swapped for its duration. Any other
-    /// command runs on an empty scratch buffer, and what it leaves there goes
-    /// to both. A command that cuts nothing leaves the scratch buffer empty,
-    /// thus both untouched.
+    /// A paste reads a scratch buffer that holds the clipboard text with its
+    /// line endings normalised: another program may have put `\r\n` there,
+    /// which the cut buffer never needs since it only holds text cut from the
+    /// line. Any other command runs on an empty scratch buffer, and what it
+    /// leaves there goes to both. A command that cuts nothing leaves the
+    /// scratch buffer empty, thus both untouched.
     #[cfg(feature = "system_clipboard")]
     fn run_on_system_clipboard(&mut self, command: &EditCommand) -> EditCommandStatus {
-        // A doubled wrapper would swap the clipboards back.
+        // A doubled wrapper has nothing to add to a single one.
         if let EditCommand::OnSystemClipboard(command) = command {
             return self.run_on_system_clipboard(command);
         }
         if command.reads_cut_buffer() {
-            std::mem::swap(&mut self.cut_buffer, &mut self.system_clipboard);
+            let (content, granularity) = self.system_clipboard.get();
+            let mut scratch = get_local_clipboard();
+            scratch.set(&line::normalize_line_endings(&content), granularity);
+            let cut_buffer = std::mem::replace(&mut self.cut_buffer, scratch);
             let status = self.run_edit_command(command);
-            std::mem::swap(&mut self.cut_buffer, &mut self.system_clipboard);
+            self.cut_buffer = cut_buffer;
             return status;
         }
 
@@ -4004,6 +4009,52 @@ mod test {
 
             assert_eq!(editor.get_buffer(), "foo bar");
             assert_eq!(editor.cut_buffer.get().0, "reg");
+        }
+
+        /// Another program may have put `\r\n` or a lone `\r` on the
+        /// clipboard. `"+p` and `"+P` take them as `\n`, like helix `Space p`
+        /// and a bracketed paste.
+        #[rstest]
+        #[case::after(EditCommand::PasteCutBufferAfter, "aX\nY\nZb")]
+        #[case::before(EditCommand::PasteCutBufferBefore, "X\nY\nZab")]
+        fn a_paste_normalises_the_line_endings_of_the_clipboard(
+            #[case] paste: EditCommand,
+            #[case] expected: &str,
+        ) {
+            let mut editor = vi_editor("ab");
+            editor
+                .system_clipboard
+                .set("X\r\nY\rZ", Granularity::CharWise);
+
+            run_on_system(&mut editor, paste);
+
+            assert_eq!(editor.get_buffer(), expected);
+            // The clipboard itself is not rewritten.
+            assert_eq!(editor.system_clipboard.get().0, "X\r\nY\rZ");
+        }
+
+        /// Visual `"+p`: the paste that replaces a selection.
+        #[test]
+        fn a_paste_over_a_selection_normalises_line_endings() {
+            let mut editor = vi_editor("foo bar");
+            editor.line_buffer.set_cursor(Cursor::new(4, 7));
+            editor.system_clipboard.set("X\r\nY", Granularity::CharWise);
+
+            run_on_system(&mut editor, EditCommand::PasteCutBufferAfter);
+
+            assert_eq!(editor.get_buffer(), "foo X\nY");
+        }
+
+        /// The plain cut buffer only ever holds text cut from the buffer, and
+        /// a round trip must hand it back unchanged.
+        #[test]
+        fn a_plain_paste_keeps_the_line_endings_of_the_cut_buffer() {
+            let mut editor = vi_editor("ab");
+            editor.cut_buffer.set("X\r\nY", Granularity::CharWise);
+
+            editor.run_edit_command(&EditCommand::PasteCutBufferAfter);
+
+            assert_eq!(editor.get_buffer(), "aX\r\nYb");
         }
 
         /// `Ctrl-Shift-v` shares the paste path of `"+P`.
