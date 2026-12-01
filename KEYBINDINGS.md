@@ -296,7 +296,9 @@ buffer alone. That holds in visual mode too, where vim would store the text
 the paste replaces: reedline's visual `p` drops it, with or without a
 register. A line yanked with `"+yy` pastes back as a line until something
 else changes the clipboard. A count goes on either side of the prefix, and
-`2"+3x` multiplies the two. `.` repeats into the same register.
+`2"+3x` multiplies the two. A counted cut reaches the clipboard as one piece:
+`"+3x` leaves three characters there, where a plain `3x` leaves the cut buffer
+with the last one. `.` repeats into the same register.
 
 A paste from the clipboard turns `\r\n` and a lone `\r` into `\n`, as a
 bracketed paste does. An empty or unreadable clipboard pastes nothing, and in

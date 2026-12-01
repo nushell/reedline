@@ -180,19 +180,56 @@ impl ParsedViSequence {
         }
     }
 
+    /// Lower the raw events of a command with its count and its register.
+    ///
+    /// The cut buffer gets the events repeated, the system clipboard gets
+    /// each edit command once, carrying the count in an
+    /// [`EditCommand::Repeat`]: `"+3x` is one cut of three characters in vim,
+    /// and three wrapped cuts would each replace the clipboard with their own
+    /// character. A sequence without an edit command, such as `.`, has nothing
+    /// to carry the count and is repeated as it is for the cut buffer.
+    fn apply_count_and_register(&self, raw_events: Option<Vec<ReedlineOption>>) -> ReedlineEvent {
+        #[cfg(feature = "system_clipboard")]
+        if let (ParseResult::Valid(Register::System), Some(raw_events)) =
+            (&self.register, &raw_events)
+        {
+            let count = self.total_multiplier();
+            let has_edit = |events: &[ReedlineOption]| {
+                events
+                    .iter()
+                    .any(|event| matches!(event, ReedlineOption::Edit(_)))
+            };
+            if count > 1 && has_edit(raw_events) {
+                let events = raw_events
+                    .iter()
+                    .cloned()
+                    .filter_map(|event| match event {
+                        ReedlineOption::Edit(command) => {
+                            Some(ReedlineEvent::Edit(vec![EditCommand::Repeat {
+                                count,
+                                command: Box::new(command),
+                            }]))
+                        }
+                        other => other.into_reedline_event(),
+                    })
+                    .collect();
+                return on_system_clipboard(ReedlineEvent::Multiple(events));
+            }
+        }
+        self.apply_register(self.apply_multiplier(raw_events))
+    }
+
     pub fn to_reedline_event(&self, vi_state: &mut Vi) -> ReedlineEvent {
         match (&self.multiplier, &self.command, &self.count, &self.motion) {
             (_, Some(command), None, ParseResult::Incomplete) => {
-                let events = self.apply_multiplier(Some(command.to_reedline(vi_state)));
-                let events = self.apply_register(events);
+                let events = self.apply_count_and_register(Some(command.to_reedline(vi_state)));
                 Self::record_previous(vi_state, command, &events);
                 events
             }
             // This case handles all combinations of commands and motions that could exist
             (_, Some(command), _, ParseResult::Valid(motion)) => {
-                let events =
-                    self.apply_multiplier(command.to_reedline_with_motion(motion, vi_state));
-                let events = self.apply_register(events);
+                let events = self
+                    .apply_count_and_register(command.to_reedline_with_motion(motion, vi_state));
                 Self::record_previous(vi_state, command, &events);
                 events
             }
@@ -936,17 +973,38 @@ mod tests {
             }
         }
 
+        /// `count` cuts of one character gathered into a single cut.
+        fn cut_chars(count: usize) -> EditCommand {
+            EditCommand::Repeat {
+                count,
+                command: Box::new(EditCommand::CutChar),
+            }
+        }
+
         #[rstest]
         #[case::yank_line(&['"', '+', 'y', 'y'], vec![on_system(yank_line())])]
         #[case::star_is_the_clipboard_too(&['"', '*', 'y', 'y'], vec![on_system(yank_line())])]
         #[case::paste_after(&['"', '+', 'p'], vec![on_system(EditCommand::PasteCutBufferAfter)])]
         #[case::paste_before(&['"', '+', 'P'], vec![on_system(EditCommand::PasteCutBufferBefore)])]
         #[case::delete_char(&['"', '+', 'x'], vec![on_system(EditCommand::CutChar)])]
-        // Each repeat is redirected, not the first alone.
-        #[case::count_after(&['"', '+', '2', 'x'], vec![on_system(EditCommand::CutChar); 2])]
-        #[case::count_before(&['2', '"', '+', 'x'], vec![on_system(EditCommand::CutChar); 2])]
+        // One command carries the count, so the clipboard gets one cut.
+        #[case::count_after(&['"', '+', '2', 'x'], vec![on_system(cut_chars(2))])]
+        #[case::count_before(&['2', '"', '+', 'x'], vec![on_system(cut_chars(2))])]
         // `nv_regname` keeps the first count and multiplies it with the second.
-        #[case::counts_multiply(&['2', '"', '+', '3', 'x'], vec![on_system(EditCommand::CutChar); 6])]
+        #[case::counts_multiply(&['2', '"', '+', '3', 'x'], vec![on_system(cut_chars(6))])]
+        // The count on the motion is part of the product.
+        #[case::count_on_the_motion(
+            &['"', '+', 'd', '2', 'l'],
+            vec![on_system(EditCommand::Repeat { count: 2, command: Box::new(EditCommand::Delete) })]
+        )]
+        // The repaint of a change is not a command to repeat.
+        #[case::change(
+            &['"', '+', '2', 'c', 'l'],
+            vec![
+                on_system(EditCommand::Repeat { count: 2, command: Box::new(EditCommand::Delete) }),
+                ReedlineEvent::Repaint,
+            ]
+        )]
         fn register_prefix_redirects_the_command(
             #[case] input: &[char],
             #[case] expected: Vec<ReedlineEvent>,

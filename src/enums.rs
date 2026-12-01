@@ -877,6 +877,19 @@ pub enum EditCommand {
     #[cfg(feature = "system_clipboard")]
     OnSystemClipboard(Box<EditCommand>),
 
+    /// Run the wrapped edit command `count` times as one cut (a vi count).
+    ///
+    /// The text the runs cut is gathered into a single cut buffer entry, in
+    /// the order it had in the line, where the same commands run one by one
+    /// leave only the last piece. A command that copies keeps its last copy,
+    /// and a paste reads the same cut buffer on every run.
+    Repeat {
+        /// How often to run the command
+        count: usize,
+        /// The command to run
+        command: Box<EditCommand>,
+    },
+
     /// Cut the specified text object
     CutTextObject {
         /// The text object to operate on
@@ -912,17 +925,44 @@ impl EditCommand {
     ///
     /// [`OnSystemClipboard`](EditCommand::OnSystemClipboard) hands these the
     /// system clipboard to read. A paste command missing here would run
-    /// against an empty buffer instead and paste nothing.
-    #[cfg(feature = "system_clipboard")]
+    /// against an empty buffer instead and paste nothing. The same goes for
+    /// [`Repeat`](EditCommand::Repeat), which reads through to its command.
     pub(crate) fn reads_cut_buffer(&self) -> bool {
-        matches!(
-            self,
-            EditCommand::Paste
-                | EditCommand::PasteCutBufferBefore
-                | EditCommand::PasteCutBufferAfter
-                | EditCommand::PasteAtSelectionEdge { .. }
-                | EditCommand::ReplaceSelection { .. }
-        )
+        match self {
+            EditCommand::Repeat { command, .. } => command.reads_cut_buffer(),
+            _ => matches!(
+                self,
+                EditCommand::Paste
+                    | EditCommand::PasteCutBufferBefore
+                    | EditCommand::PasteCutBufferAfter
+                    | EditCommand::PasteAtSelectionEdge { .. }
+                    | EditCommand::ReplaceSelection { .. }
+            ),
+        }
+    }
+
+    /// Whether the command cuts text that lies before the cursor.
+    ///
+    /// Each run of such a command under [`Repeat`](EditCommand::Repeat)
+    /// reaches further back, thus its piece goes in front of the earlier
+    /// ones.
+    pub(crate) fn cuts_backward(&self) -> bool {
+        match self {
+            EditCommand::Cut { target, .. } | EditCommand::Change { target, .. } => {
+                target.direction() == Some(Direction::Backward)
+            }
+            _ => matches!(
+                self,
+                EditCommand::CutCharLeft
+                    | EditCommand::CutWordLeft
+                    | EditCommand::CutBigWordLeft
+                    | EditCommand::CutFromStart
+                    | EditCommand::CutFromLineStart
+                    | EditCommand::CutFromLineNonBlankStart
+                    | EditCommand::CutLeftUntil(_)
+                    | EditCommand::CutLeftBefore(_)
+            ),
+        }
     }
 
     /// Determine if a certain operation should be undoable
@@ -1018,6 +1058,7 @@ impl EditCommand {
             EditCommand::CutSelectionSystem | EditCommand::PasteSystem => EditType::EditText,
             #[cfg(feature = "system_clipboard")]
             EditCommand::OnSystemClipboard(command) => command.edit_type(),
+            EditCommand::Repeat { command, .. } => command.edit_type(),
 
             EditCommand::Undo | EditCommand::Redo => EditType::UndoRedo,
 

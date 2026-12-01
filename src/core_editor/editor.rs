@@ -111,6 +111,9 @@ impl Editor {
         if let EditCommand::OnSystemClipboard(command) = command {
             return self.run_on_system_clipboard(command);
         }
+        if let EditCommand::Repeat { count, command } = command {
+            return self.repeat(*count, command);
+        }
 
         let initial_cursor = self.line_buffer.cursor();
         let mut status = EditCommandStatus::Applied;
@@ -422,6 +425,7 @@ impl Editor {
             // Handled before the match, see the top of this function.
             #[cfg(feature = "system_clipboard")]
             EditCommand::OnSystemClipboard(_) => (),
+            EditCommand::Repeat { .. } => (),
             EditCommand::CutTextObject { text_object } => self.cut_text_object(*text_object),
             EditCommand::CopyTextObject { text_object } => self.copy_text_object(*text_object),
             EditCommand::AddTextObject { text_object } => self.add_text_object(*text_object),
@@ -1272,6 +1276,56 @@ impl Editor {
         if !content.is_empty() {
             self.cut_buffer.set(&content, granularity);
             self.system_clipboard.set(&content, granularity);
+        }
+        status
+    }
+
+    /// Run `command` `count` times for [`EditCommand::Repeat`], whose docs
+    /// carry the rules.
+    ///
+    /// Every run starts on an empty scratch buffer, so the piece it cut can
+    /// be told from what an earlier run left. A run that fills the scratch
+    /// buffer without shortening the line copied: its repeats would copy the
+    /// same text again, thus the last one stands alone. A linewise piece gets
+    /// the terminator it stands for, since the last line of the buffer is cut
+    /// without one.
+    fn repeat(&mut self, count: usize, command: &EditCommand) -> EditCommandStatus {
+        let mut status = EditCommandStatus::Inapplicable;
+        let mut run = |editor: &mut Self| {
+            if editor.run_edit_command(command) == EditCommandStatus::Applied {
+                status = EditCommandStatus::Applied;
+            }
+        };
+        if command.reads_cut_buffer() {
+            (0..count).for_each(|_| run(self));
+            return status;
+        }
+
+        let cut_buffer = std::mem::replace(&mut self.cut_buffer, get_local_clipboard());
+        let mut gathered = (String::new(), Granularity::CharWise);
+        for _ in 0..count {
+            self.cut_buffer.set("", Granularity::CharWise);
+            let len = self.line_buffer.len();
+            run(self);
+            let (mut piece, granularity) = self.cut_buffer.get();
+            if piece.is_empty() {
+                continue;
+            }
+            if self.line_buffer.len() == len {
+                gathered.0.clear();
+            } else if granularity == Granularity::LineWise && !piece.ends_with('\n') {
+                piece.push('\n');
+            }
+            if command.cuts_backward() {
+                gathered.0.insert_str(0, &piece);
+            } else {
+                gathered.0.push_str(&piece);
+            }
+            gathered.1 = granularity;
+        }
+        self.cut_buffer = cut_buffer;
+        if !gathered.0.is_empty() {
+            self.cut_buffer.set(&gathered.0, gathered.1);
         }
         status
     }
@@ -4238,6 +4292,201 @@ mod test {
             assert_eq!(typed.cut_buffer(), "+");
             assert_eq!(typed.clipboard(), "keep");
             assert_eq!(typed.mode(), NORMAL);
+        }
+
+        /// A count makes one cut of the whole counted text, as in vim, rather
+        /// than a run of cuts that each replace the clipboard.
+        #[rstest]
+        #[case::count_after_the_prefix("abcdef", "\"+3x", "abc", "def")]
+        #[case::count_before_the_prefix("abcdef", "3\"+x", "abc", "def")]
+        #[case::count_on_both_sides("abcdef", "2\"+2x", "abcd", "ef")]
+        #[case::words("one two three four", "\"+3dw", "one two three ", "four")]
+        #[case::words_counted_first("one two three four", "3\"+dw", "one two three ", "four")]
+        #[case::words_counted_on_the_motion(
+            "one two three four",
+            "\"+d3w",
+            "one two three ",
+            "four"
+        )]
+        #[case::chars_to_the_left("abcdef", "$\"+3X", "cde", "abf")]
+        #[case::words_to_the_left("ab cd ef", "$\"+2db", "cd e", "ab f")]
+        #[case::lines("a\nb\nc", "\"+2dd", "a\nb\n", "c")]
+        #[case::a_change("one two three four", "\"+2cw", "one two", " three four")]
+        fn a_counted_cut_puts_all_of_it_on_the_clipboard(
+            #[case] buffer: &str,
+            #[case] keys: &str,
+            #[case] clipboard: &str,
+            #[case] rest: &str,
+        ) {
+            let mut typed = Typed::new(buffer, "old");
+
+            typed.keys(keys);
+
+            assert_eq!(typed.clipboard(), clipboard);
+            assert_eq!(typed.cut_buffer(), clipboard);
+            assert_eq!(typed.editor.get_buffer(), rest);
+        }
+
+        /// The last line of the buffer is cut without a terminator, which
+        /// must not glue it to the line gathered before it.
+        #[test]
+        fn counted_lines_are_gathered_as_lines_up_to_the_last_one() {
+            let mut typed = Typed::new("a\nb\nc", "old");
+            typed.editor.move_to_position(2, false);
+            typed.editor.commit_cursor();
+
+            typed.keys("\"+2dd");
+
+            assert_eq!(
+                typed.editor.system_clipboard.get(),
+                ("b\nc\n".to_string(), Granularity::LineWise)
+            );
+            assert_eq!(typed.editor.get_buffer(), "a");
+
+            typed.keys("\"+p");
+            assert_eq!(typed.editor.get_buffer(), "a\nb\nc");
+        }
+
+        #[rstest]
+        #[case::to_a_found_char("a b c d", 0, "\"+2dfb", "a b", " c d")]
+        #[case::back_to_a_found_char("a b c d", 6, "\"+2dFb", "b c ", "a d")]
+        fn a_counted_find_is_gathered_in_line_order(
+            #[case] buffer: &str,
+            #[case] at: usize,
+            #[case] keys: &str,
+            #[case] clipboard: &str,
+            #[case] rest: &str,
+        ) {
+            let mut typed = Typed::new(buffer, "old");
+            typed.editor.move_to_position(at, false);
+            typed.editor.commit_cursor();
+
+            typed.keys(keys);
+
+            assert_eq!(typed.clipboard(), clipboard);
+            assert_eq!(typed.editor.get_buffer(), rest);
+        }
+
+        /// The count is one cut, two sequences are two: the second replaces
+        /// what the first put on the clipboard.
+        #[test]
+        fn a_second_sequence_replaces_the_clipboard() {
+            let mut typed = Typed::new("abcdef", "old");
+
+            typed.keys("\"+x\"+x");
+
+            assert_eq!(typed.clipboard(), "b");
+            assert_eq!(typed.editor.get_buffer(), "cdef");
+        }
+
+        #[test]
+        fn dot_repeats_a_counted_cut_as_one_cut() {
+            let mut typed = Typed::new("abcdef", "old");
+
+            typed.keys("\"+3x.");
+
+            assert_eq!(typed.clipboard(), "def");
+            assert_eq!(typed.editor.get_buffer(), "");
+        }
+
+        #[test]
+        fn a_counted_paste_reads_the_clipboard_every_time() {
+            let mut typed = Typed::new("ab", "XY");
+            typed.editor.cut_buffer.set("reg", Granularity::CharWise);
+
+            typed.keys("\"+3p");
+
+            assert_eq!(typed.editor.get_buffer(), "aXYbXYXY");
+            assert_eq!(typed.clipboard(), "XY");
+            assert_eq!(typed.cut_buffer(), "reg");
+        }
+
+        /// A count does not widen a yank yet, with or without a register:
+        /// every repeat copies the same line. The clipboard must hold it
+        /// once, not once per repeat.
+        #[test]
+        fn a_counted_yank_keeps_one_copy() {
+            let mut typed = Typed::new("a\nb\nc", "old");
+
+            typed.keys("\"+3yy");
+
+            assert_eq!(typed.clipboard(), "a\n");
+            assert_eq!(typed.editor.get_buffer(), "a\nb\nc");
+        }
+    }
+
+    /// [`EditCommand::Repeat`] on the plain cut buffer.
+    mod repeat {
+        use super::*;
+        use pretty_assertions::assert_eq;
+
+        fn repeat(count: usize, command: EditCommand) -> EditCommand {
+            EditCommand::Repeat {
+                count,
+                command: Box::new(command),
+            }
+        }
+
+        /// Vi normal mode on `abcdef` with the cursor on byte `at`.
+        fn editor_at(at: usize) -> Editor {
+            let mut editor = vi_editor("abcdef", PromptViMode::Normal);
+            editor.move_to_position(at, false);
+            editor.commit_cursor();
+            editor.cut_buffer.set("reg", Granularity::CharWise);
+            editor
+        }
+
+        #[rstest]
+        #[case::forward(0, EditCommand::CutChar, "abc", "def")]
+        #[case::backward(5, EditCommand::CutCharLeft, "cde", "abf")]
+        fn the_pieces_are_gathered_in_line_order(
+            #[case] at: usize,
+            #[case] command: EditCommand,
+            #[case] cut: &str,
+            #[case] rest: &str,
+        ) {
+            let mut editor = editor_at(at);
+
+            let status = editor.run_edit_command(&repeat(3, command));
+
+            assert_eq!(status, EditCommandStatus::Applied);
+            assert_eq!(editor.cut_buffer.get().0, cut);
+            assert_eq!(editor.get_buffer(), rest);
+        }
+
+        #[rstest]
+        #[case::nothing_to_cut(0, repeat(3, EditCommand::CutCharLeft))]
+        #[case::a_motion(0, repeat(3, EditCommand::MoveRight { select: false }))]
+        #[case::no_runs(0, repeat(0, EditCommand::CutChar))]
+        fn a_run_that_cuts_nothing_keeps_the_cut_buffer(
+            #[case] at: usize,
+            #[case] command: EditCommand,
+        ) {
+            let mut editor = editor_at(at);
+
+            editor.run_edit_command(&command);
+
+            assert_eq!(editor.cut_buffer.get().0, "reg");
+            assert_eq!(editor.get_buffer(), "abcdef");
+        }
+
+        #[test]
+        fn a_copy_is_kept_once() {
+            let mut editor = editor_at(0);
+
+            editor.run_edit_command(&repeat(3, EditCommand::CopyRight));
+
+            assert_eq!(editor.cut_buffer.get().0, "a");
+        }
+
+        #[test]
+        fn a_paste_reads_the_cut_buffer_on_every_run() {
+            let mut editor = editor_at(0);
+
+            editor.run_edit_command(&repeat(2, EditCommand::PasteCutBufferBefore));
+
+            assert_eq!(editor.get_buffer(), "regregabcdef");
+            assert_eq!(editor.cut_buffer.get().0, "reg");
         }
     }
 
