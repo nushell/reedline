@@ -52,7 +52,7 @@ use {
         terminal, QueueableCommand,
     },
     std::{
-        fs::File,
+        fs::{self, OpenOptions},
         io,
         io::Result,
         io::Write,
@@ -409,6 +409,51 @@ impl BufferEditor {
         rendered.args(args);
 
         rendered
+    }
+}
+
+/// The buffer editor's temp file for the length of one edit, removed on drop.
+struct EditorFile(PathBuf);
+
+impl EditorFile {
+    /// writes `contents` to a fresh file at `path`,
+    /// in preparation for spawning the buffer editor
+    ///
+    /// The file is readable by the user alone and removed when this drops,
+    /// on error paths too.
+    fn create(path: &Path, contents: &str) -> Result<EditorFile> {
+        // A file left behind, or planted at the path, is removed rather than
+        // written through: `create_new` refuses any existing path, a symlink
+        // included, so racing the removal only makes the open fail.
+        match fs::remove_file(path) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+            _ => {}
+        }
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(path)?;
+
+        // Guard first, so a failed write still removes the file.
+        let editor_file = EditorFile(path.to_path_buf());
+        write!(file, "{contents}")?;
+        Ok(editor_file)
+    }
+
+    /// reads the buffer from the temp file,
+    /// expected to be called after the buffer editor exits
+    fn read(&self) -> Result<String> {
+        let mut res = fs::read_to_string(&self.0)?;
+        let content_len = res.trim_end().len();
+        res.truncate(content_len);
+        Ok(res)
+    }
+}
+
+impl Drop for EditorFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
     }
 }
 
@@ -993,7 +1038,10 @@ impl Reedline {
 
     /// A builder that configures the alternate text editor used to edit the line buffer
     ///
-    /// You are responsible for providing a file path that is unique to this reedline session
+    /// You are responsible for providing a file path that is unique to this reedline session.
+    /// The path is reedline's scratch file: it is created fresh for each edit (mode 0600 on
+    /// unix), replacing a file or link already there, and removed afterwards. The command has
+    /// to block until editing is done, since the file is read back as soon as it exits.
     ///
     /// # Example
     /// ```rust,no_run
@@ -1001,9 +1049,12 @@ impl Reedline {
     ///
     /// use reedline::Reedline;
     /// use std::env::temp_dir;
+    /// use std::hash::{BuildHasher, RandomState};
     /// use std::process::Command;
     ///
-    /// let temp = std::env::temp_dir().join("my-random-unique.file");
+    /// // a name nobody can guess, so nobody can occupy it first
+    /// let unique = RandomState::new().hash_one(std::process::id());
+    /// let temp = temp_dir().join(format!("reedline-{unique:x}.txt"));
     /// let mut command = Command::new("vim");
     /// // you can provide additional flags:
     /// command.arg("-p"); // open in a new vim tab
@@ -1876,17 +1927,52 @@ impl Reedline {
 
     fn handle_event(&mut self, prompt: &dyn Prompt, event: ReedlineEvent) -> Result<EventStatus> {
         if self.input_mode == InputMode::HistorySearch {
-            self.handle_history_search_event(event)
+            self.handle_history_search_event(prompt, event)
         } else {
             self.handle_editor_event(prompt, event)
         }
     }
 
-    fn handle_history_search_event(&mut self, event: ReedlineEvent) -> io::Result<EventStatus> {
+    fn handle_history_search_event(
+        &mut self,
+        prompt: &dyn Prompt,
+        event: ReedlineEvent,
+    ) -> io::Result<EventStatus> {
         match event {
+            ReedlineEvent::Multiple(events) => {
+                // vi and helix send `Esc` as a list. Each event goes to
+                // whoever takes input by the time it is its turn: once one
+                // of them has left the search, the rest are for the line.
+                let mut latest_signal = EventStatus::Inapplicable;
+                let mut events = events.into_iter();
+                while let Some(event) = events.next() {
+                    // An edit the search has no use for leaves it and is
+                    // dropped. In a list that is the wrong reading: vi and
+                    // helix send `Enter` from normal mode behind an edit that
+                    // tidies the line, and leaving on that edit would hand
+                    // `Enter` to the line and submit what was there before
+                    // the search. Such an edit is skipped, so only an event
+                    // the search knows how to end on ends it.
+                    if self.input_mode == InputMode::HistorySearch
+                        && matches!(&event, ReedlineEvent::Edit(commands)
+                            if !edits_history_search_query(commands))
+                    {
+                        continue;
+                    }
+                    match self.handle_event(prompt, event)? {
+                        EventStatus::Handled => latest_signal = EventStatus::Handled,
+                        EventStatus::Inapplicable => {}
+                        EventStatus::Exits(signal) => {
+                            self.switch_modes_after_exit(events);
+                            return Ok(EventStatus::Exits(signal));
+                        }
+                    }
+                }
+                Ok(latest_signal)
+            }
             ReedlineEvent::UntilFound(events) => {
                 for event in events {
-                    match self.handle_history_search_event(event)? {
+                    match self.handle_history_search_event(prompt, event)? {
                         EventStatus::Inapplicable => {
                             // Try again with the next event handler
                         }
@@ -1989,7 +2075,6 @@ impl Reedline {
             | ReedlineEvent::ToEnd
             | ReedlineEvent::FirstHistory
             | ReedlineEvent::LeaveHistory
-            | ReedlineEvent::Multiple(_)
             | ReedlineEvent::None
             | ReedlineEvent::HistoryHintWordComplete
             | ReedlineEvent::OpenEditor
@@ -2004,6 +2089,22 @@ impl Reedline {
             | ReedlineEvent::MenuPageNext
             | ReedlineEvent::MenuPagePrevious
             | ReedlineEvent::SwitchMode(_) => Ok(EventStatus::Inapplicable),
+        }
+    }
+
+    /// Run what is left of a `Multiple` once one of its events has ended the
+    /// read: the `SwitchMode` events and nothing else.
+    ///
+    /// The exit already decided what goes back to the host, so an edit after
+    /// it would land in the buffer of the next prompt and a second exit would
+    /// replace the first. A mode switch is the one thing still worth doing,
+    /// since a binding like `[ExecuteHostCommand, SwitchMode]` means to come
+    /// back from the command in that mode (#1070).
+    fn switch_modes_after_exit(&mut self, rest: impl Iterator<Item = ReedlineEvent>) {
+        for event in rest {
+            if matches!(event, ReedlineEvent::SwitchMode(_)) {
+                self.change_edit_mode(event);
+            }
         }
     }
 
@@ -2402,7 +2503,8 @@ impl Reedline {
             }
             ReedlineEvent::Multiple(events) => {
                 let mut latest_signal = EventStatus::Inapplicable;
-                for event in events {
+                let mut events = events.into_iter();
+                while let Some(event) = events.next() {
                     match self.handle_editor_event(prompt, event)? {
                         EventStatus::Handled => {
                             latest_signal = EventStatus::Handled;
@@ -2411,9 +2513,7 @@ impl Reedline {
                             // NO OP
                         }
                         EventStatus::Exits(signal) => {
-                            // TODO: Check if we want to allow execution to
-                            // proceed if there are more events after the
-                            // terminating
+                            self.switch_modes_after_exit(events);
                             return Ok(EventStatus::Exits(signal));
                         }
                     }
@@ -2705,6 +2805,9 @@ impl Reedline {
     }
 
     /// Dispatches the applicable [`EditCommand`] actions for editing the history search string.
+    ///
+    /// Any command other than the ones [`edits_history_search_query`] names
+    /// leaves the search. Keep the two in step.
     ///
     /// Only modifies internal state, does not perform regular output!
     fn run_history_commands(&mut self, commands: &[EditCommand]) -> io::Result<()> {
@@ -3288,9 +3391,7 @@ impl Reedline {
             return Ok(());
         };
 
-        let mut file = File::create(&buffer_editor.temp_file)?;
-        write!(file, "{}", self.editor.get_buffer())?;
-        drop(file);
+        let editor_file = EditorFile::create(&buffer_editor.temp_file, self.editor.get_buffer())?;
 
         // Capture the prompt's screen range so that an editor
         // that leaves the cursor untouched (e.g. an editor that
@@ -3330,9 +3431,7 @@ impl Reedline {
             .painter
             .initialize_prompt_position(Some(&suspended_state));
 
-        let mut res = std::fs::read_to_string(&buffer_editor.temp_file)?;
-        let content_len = res.trim_end().len();
-        res.truncate(content_len);
+        let res = editor_file.read()?;
 
         self.editor.set_buffer(res, UndoBehavior::CreateUndoPoint);
 
@@ -3813,6 +3912,14 @@ impl Reedline {
 
         Ok(EventStatus::Exits(Signal::Success(buffer)))
     }
+}
+
+/// Whether one of `commands` edits the history search's query. Any other
+/// command means nothing to the search, see [`Reedline::run_history_commands`].
+fn edits_history_search_query(commands: &[EditCommand]) -> bool {
+    commands
+        .iter()
+        .any(|command| matches!(command, EditCommand::InsertChar(_) | EditCommand::Backspace))
 }
 
 /// Asks `highlighter` how `candidate`, a hint for the text before `cursor` in
@@ -4653,8 +4760,11 @@ mod tests {
         let mut rl = auto_pair_engine(&[('(', ')')]);
         rl.enter_history_search();
 
-        rl.handle_history_search_event(ReedlineEvent::Edit(vec![EditCommand::InsertChar('(')]))
-            .expect("history search event handled");
+        rl.handle_event(
+            &DefaultPrompt::default(),
+            ReedlineEvent::Edit(vec![EditCommand::InsertChar('(')]),
+        )
+        .expect("history search event handled");
 
         assert_eq!(rl.input_mode, InputMode::HistorySearch);
         assert_eq!(rl.editor.get_buffer(), "");
@@ -6237,6 +6347,84 @@ mod tests {
             PromptEditMode::Helix(PromptHelixMode::Normal)
         );
         drive_until_signal(&mut rl, &[ctrl('v')]);
+        assert_eq!(
+            rl.prompt_edit_mode(),
+            PromptEditMode::Vi(PromptViMode::Normal)
+        );
+    }
+
+    /// The shape from #1070: come back from a host command in normal mode.
+    #[test]
+    fn a_mode_switch_after_an_exit_in_a_list_still_runs() {
+        let mut rl = seam_engine(Box::new(crate::Vi::default()));
+        assert_eq!(
+            rl.prompt_edit_mode(),
+            PromptEditMode::Vi(PromptViMode::Insert),
+            "setup"
+        );
+
+        let status = send(
+            &mut rl,
+            ReedlineEvent::Multiple(vec![
+                ReedlineEvent::ExecuteHostCommand("cd foo".into()),
+                ReedlineEvent::SwitchMode(PromptEditMode::Vi(PromptViMode::Normal)),
+            ]),
+        );
+
+        assert!(
+            matches!(&status, EventStatus::Exits(Signal::HostCommand(command)) if command == "cd foo"),
+            "{status:?}"
+        );
+        assert_eq!(
+            rl.prompt_edit_mode(),
+            PromptEditMode::Vi(PromptViMode::Normal)
+        );
+    }
+
+    /// The exit has decided what the host gets. An edit after it would show up
+    /// in the next prompt's buffer, and a second exit would clear the line the
+    /// host command is meant to come back to.
+    #[test]
+    fn nothing_but_a_mode_switch_runs_after_an_exit_in_a_list() {
+        let mut rl = seam_engine(Box::new(crate::Emacs::default()));
+        rl.run_edit_commands(&[EditCommand::InsertString("echo hi".into())]);
+
+        let status = send(
+            &mut rl,
+            ReedlineEvent::Multiple(vec![
+                ReedlineEvent::ExecuteHostCommand("cd foo".into()),
+                ReedlineEvent::Edit(vec![EditCommand::InsertChar('!')]),
+                ReedlineEvent::CtrlC,
+            ]),
+        );
+
+        assert!(
+            matches!(&status, EventStatus::Exits(Signal::HostCommand(command)) if command == "cd foo"),
+            "{status:?}"
+        );
+        assert_eq!(rl.current_buffer_contents(), "echo hi");
+    }
+
+    /// The history search takes a list one event at a time as well, and an
+    /// exit from it leaves the same rest.
+    #[test]
+    fn a_mode_switch_after_an_exit_from_history_search_still_runs() {
+        let mut rl = engine_in_history_search(Box::new(crate::Vi::default()));
+
+        let status = send(
+            &mut rl,
+            ReedlineEvent::Multiple(vec![
+                ReedlineEvent::CtrlC,
+                ReedlineEvent::Edit(vec![EditCommand::InsertChar('!')]),
+                ReedlineEvent::SwitchMode(PromptEditMode::Vi(PromptViMode::Normal)),
+            ]),
+        );
+
+        assert!(
+            matches!(status, EventStatus::Exits(Signal::CtrlC(_))),
+            "{status:?}"
+        );
+        assert_eq!(rl.current_buffer_contents(), "");
         assert_eq!(
             rl.prompt_edit_mode(),
             PromptEditMode::Vi(PromptViMode::Normal)
@@ -9058,6 +9246,122 @@ mod tests {
         assert_eq!(reedline.current_buffer_contents(), "");
     }
 
+    /// An engine searching its history for `q`, over the buffer `the line`
+    fn engine_in_history_search(edit_mode: Box<dyn EditMode>) -> Reedline {
+        let mut reedline = Reedline::create().with_edit_mode(edit_mode);
+        reedline.painter.force_prompt_anchored_for_test(0);
+        reedline.run_edit_commands(&[EditCommand::InsertString("the line".into())]);
+        send(&mut reedline, ReedlineEvent::SearchHistory);
+        send(
+            &mut reedline,
+            ReedlineEvent::Edit(vec![EditCommand::InsertChar('q')]),
+        );
+        assert_eq!(reedline.input_mode, InputMode::HistorySearch, "setup");
+        reedline
+    }
+
+    /// vi and helix send `Esc` wrapped in a `Multiple`, since leaving insert
+    /// mode takes more than the one event.
+    #[rstest]
+    #[case::emacs(Box::new(crate::Emacs::default()))]
+    #[case::vi(Box::new(crate::Vi::default()))]
+    #[case::helix(Box::new(crate::Helix::default()))]
+    fn the_esc_key_leaves_history_search(#[case] edit_mode: Box<dyn EditMode>) {
+        let mut reedline = engine_in_history_search(edit_mode);
+
+        drive(&mut reedline, &[key(KeyCode::Esc)]);
+
+        assert_eq!(reedline.input_mode, InputMode::Regular);
+        assert_eq!(reedline.current_buffer_contents(), "the line");
+    }
+
+    /// Once an event in the list has left the search, the ones after it are
+    /// meant for the line, as vi's step back onto the last character is.
+    #[test]
+    fn events_after_the_one_leaving_history_search_reach_the_editor() {
+        let mut reedline = engine_in_history_search(Box::new(crate::Emacs::default()));
+
+        let status = send(
+            &mut reedline,
+            ReedlineEvent::Multiple(vec![
+                ReedlineEvent::Esc,
+                ReedlineEvent::Edit(vec![EditCommand::InsertChar('!')]),
+            ]),
+        );
+
+        assert!(matches!(status, EventStatus::Handled));
+        assert_eq!(reedline.input_mode, InputMode::Regular);
+        assert_eq!(reedline.current_buffer_contents(), "the line!");
+    }
+
+    #[test]
+    fn a_list_of_events_that_stays_in_history_search_edits_the_query() {
+        let mut reedline = engine_in_history_search(Box::new(crate::Emacs::default()));
+
+        send(
+            &mut reedline,
+            ReedlineEvent::Multiple(vec![
+                ReedlineEvent::Edit(vec![EditCommand::InsertChar('r')]),
+                ReedlineEvent::Edit(vec![EditCommand::InsertChar('s')]),
+            ]),
+        );
+
+        assert_eq!(reedline.input_mode, InputMode::HistorySearch);
+        assert_eq!(
+            reedline.history_cursor.get_navigation(),
+            HistoryNavigationQuery::SubstringSearch("qrs".into())
+        );
+        assert_eq!(reedline.current_buffer_contents(), "the line");
+    }
+
+    /// vi and helix send `Enter` from normal mode behind an edit that tidies
+    /// the line. That edit must not leave the search, or `Enter` reaches the
+    /// line and submits what was there before the search.
+    #[rstest]
+    #[case::vi(Box::new(crate::Vi::default()))]
+    #[case::helix(Box::new(crate::Helix::default()))]
+    fn enter_in_normal_mode_takes_the_history_search_match(#[case] edit_mode: Box<dyn EditMode>) {
+        let mut reedline = Reedline::create().with_edit_mode(edit_mode);
+        reedline.painter.force_prompt_anchored_for_test(0);
+        reedline
+            .history
+            .save(HistoryItem::from_command_line("echo found"))
+            .unwrap();
+        reedline.run_edit_commands(&[EditCommand::InsertString("the line".into())]);
+        let ctrl_r = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+
+        // `Esc` for normal mode, `Ctrl-r` to open the search and once more to
+        // step onto the newest entry.
+        let signal = drive_until_signal(
+            &mut reedline,
+            &[key(KeyCode::Esc), ctrl_r, ctrl_r, key(KeyCode::Enter)],
+        );
+
+        assert!(signal.is_none(), "submitted {signal:?}");
+        assert_eq!(reedline.input_mode, InputMode::Regular);
+        assert_eq!(reedline.current_buffer_contents(), "echo found");
+    }
+
+    /// A list of edits that mean nothing to the search is ignored as a whole.
+    /// Leaving on the first would run the others on the line, so vi's `3x`
+    /// would cut two characters of a line the search never showed.
+    #[test]
+    fn a_list_of_line_edits_does_not_leave_history_search() {
+        let mut reedline = engine_in_history_search(Box::new(crate::Emacs::default()));
+
+        let status = send(
+            &mut reedline,
+            ReedlineEvent::Multiple(vec![
+                ReedlineEvent::Edit(vec![EditCommand::Clear]),
+                ReedlineEvent::Edit(vec![EditCommand::InsertString("ls".into())]),
+            ]),
+        );
+
+        assert!(matches!(status, EventStatus::Inapplicable));
+        assert_eq!(reedline.input_mode, InputMode::HistorySearch);
+        assert_eq!(reedline.current_buffer_contents(), "the line");
+    }
+
     /// Engine with a completion menu opened over "th" by a completer that has no
     /// word starting with it, so the menu is active but holds no values.
     fn engine_with_empty_menu() -> Reedline {
@@ -10630,5 +10934,47 @@ mod tests {
         assert!(!paint[..prompt_at].contains("\x1b[J"), "{paint:?}");
         assert!(paint.contains(STATUS_TEXT), "{paint:?}");
         assert_eq!(paint.contains("foot2"), !footer.is_empty(), "{paint:?}");
+    }
+
+    #[test]
+    fn the_editor_file_lives_for_one_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("buffer.nu");
+
+        let file = EditorFile::create(&path, "ls | length\n\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "mode {mode:o}");
+        }
+        assert_eq!(file.read().unwrap(), "ls | length");
+
+        drop(file);
+        assert!(!path.exists(), "the buffer outlived the edit");
+    }
+
+    #[test]
+    fn a_stale_editor_file_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("buffer.nu");
+        fs::write(&path, "left over from a crash").unwrap();
+
+        let file = EditorFile::create(&path, "fresh").unwrap();
+        assert_eq!(file.read().unwrap(), "fresh");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_editor_path_is_not_written_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        fs::write(&target, "untouched").unwrap();
+        let path = dir.path().join("buffer.nu");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        let _file = EditorFile::create(&path, "buffer").unwrap();
+        assert!(!fs::symlink_metadata(&path).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
     }
 }
