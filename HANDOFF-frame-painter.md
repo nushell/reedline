@@ -3,24 +3,52 @@
 Working notes for `feat/frame-painter-v2`. Drop this file before the PR
 merges.
 
-State as of 2026-11-28, rebased onto `upstream/main` (`5004447`, with the
-line breaks turned into `\r\n` in the writer from #1340). The buffer and
-hint reach the layout as plain `&str` since then, and the frame needs no
-`\r` of its own: it moves the cursor to each row.
+State as of 2026-12-01, with `upstream/main` (`6608dde`) merged in. The
+branch takes `main` by merge from here on, never by rebase: a rebase needs
+a force push. The buffer and hint reach the layout as plain `&str` since
+#1340, and the frame needs no `\r` of its own: it moves the cursor to each
+row.
 
-## Decision: replace, not flag
+## Decision: switch first, then remove
 
-The frame painter replaces the streaming painter in this PR. There is no
-user-facing switch and no env var. The branch ends with `print_small_buffer`,
-`print_large_buffer`, `compute_layout`, `skip_buffer_lines`,
-`render_snapshot` and `screen_to_buffer_offset` deleted.
+This replaces the earlier "replace, not flag". The frame painter lands on
+`main` in pieces, off by default, behind the public builder
+`Reedline::with_frame_painter(bool)`. No env var, in tests or anywhere
+else. Nushell has an experimental option that calls the builder.
 
-Until then `Painter::paints_frames` is a crate-internal switch, on by
-default, and `Painter::frame_can_paint` sends every paint the frame cannot
-draw yet to the streaming painter. Each region the frame learns removes one
-condition from it. The existing painter tests are the regression suite and
-run against the frame. A test of the streaming painter's own mechanics opts
-out with `paint_streaming_for_test` and goes away with it.
+`Painter::paints_frames` is the one gate. It starts off, the builder sets
+it through `Painter::set_paints_frames`, and with it on
+`Painter::frame_can_paint` still sends every paint the frame cannot draw
+yet to the streaming painter. Each region the frame learns removes one
+condition from it. The switch and the streaming painter go together at the
+very end, and with them `print_small_buffer`, `print_large_buffer`,
+`compute_layout`, `skip_buffer_lines`, `render_snapshot` and
+`screen_to_buffer_offset`.
+
+With the switch off a paint emits the streaming painter's bytes, pinned by
+`without_the_switch_a_paint_emits_what_the_streaming_painter_does`. The
+existing painter tests run against the streaming painter again, as they do
+on `main`. A test of the frame opts in with `set_paints_frames(true)`, and
+`both_painters` sets both modes itself. A painter swapped into a `Reedline`
+in a test starts with the switch off, so call `with_frame_painter` after
+the swap.
+
+## Decision: one grapheme, several cells, one index
+
+A grapheme may be drawn as several cells that share its buffer index.
+Decided for control characters shown as `^X`, and it holds for a tab, which
+is the blanks up to its stop. `Frame::index_at` answers with that index for
+each of the cells, so a click anywhere on them finds the grapheme. Nothing
+may assume one cell per index.
+
+## Planned, not built: a source tag on every cell
+
+`Cell::index: Option<usize>` becomes a tag that says where the cell comes
+from: `Buffer(n)`, `Menu(item)`, `Hint`, the prompt and so on. Each buffer
+newline gets a sentinel cell then, where it takes an index and no cell
+today. Not started. Until then keep new code off the shape of
+`Option<usize>` where it is cheap to: go through `Frame::index_at` and the
+test helper `indices`, not through the field.
 
 ## What exists
 
@@ -30,7 +58,7 @@ out with `paint_streaming_for_test` and goes away with it.
 |---|---|
 | `token.rs` | `tokens(text)`: escapes and graphemes |
 | `grid.rs` | `Frame`, `Row`, `Cell`, `Position { row, col }`. In a row: slot (place in `cells`), column (on screen), index (buffer grapheme) |
-| `builder.rs` | the one grapheme walk. `position()` resolves a pending wrap, `rows_drawn()` leaves out the row a last newline opened |
+| `builder.rs` | the one grapheme walk. `position()` resolves a pending wrap, `rows_drawn()` leaves out the row a last newline opened, `tab()` draws a tab as blanks |
 | `layout.rs` | `LayoutInput` (left, indicator, continuation, before, after, hint, width) and `layout()` |
 | `write.rs` | `write_frame(frame, top, anchor, width, height, out)`, full redraw from the anchor; `make_room(anchor, visible, height) -> Room { scroll, anchor }` |
 
@@ -40,22 +68,54 @@ Painter side:
   continuation takes no buffer index. The public
   `render_around_insertion_point` keeps its output.
 - `PromptLines::continuation`, `with_bare_buffer`, `frame_buffer()`. The
-  engine renders the bare buffer only while `paints_frames` is on.
+  engine renders the bare buffer only while `paints_frames` is on, so the
+  second pass costs nothing with the switch off.
 - `src/painting/painter/frame.rs`: `frame_can_paint`, `repaint_frame`,
-  `PromptParts`, `record_frame_exit`, `paint_streaming_for_test`.
+  `PromptParts`, `record_frame_exit`.
+- `Painter::begin_paint(prompt_rows, rows_before_cursor)` in `painter.rs`:
+  what both paint paths start with. Reset and hide, the prompt height,
+  `resolve_resize`, `reconcile_stale_anchor` and the assert on an anchor
+  never set. Each path passes its own row counts.
 
-`repaint_frame` order, which has to hold: reset and hide, prompt parts,
-layout, `top`, `resolve_resize(cursor.row - top + 1)`,
-`reconcile_stale_anchor`, height and `top` again, then `make_room`, scroll,
+`repaint_frame` order, which has to hold: prompt parts, layout and `top`,
+which write nothing, then `begin_paint` with `cursor.row - top + 1` rows
+before the cursor, height and `top` again, then `make_room`, scroll,
 `mark_verified`, `write_frame`, exit state, cursor shape and show,
-`end_frame`, flush. Nothing is drawn before the terminal queries finish.
-No synchronized update of its own (#1302).
+`end_frame`, flush. The reset and the hide are the first bytes out, and
+nothing is drawn before the terminal queries finish. No synchronized
+update of its own (#1302).
+
+The cursor shape and show at the end are the same lines in both paths and
+still written twice.
 
 Screen tests at the end of `painter/screen_tests.rs`. `both_painters` paints
 the same thing through both painters and compares rows, scrollback and
-cursor; six cases match, and three more after a resize. The resize tests
-start from the block as the terminal reflowed it, since `TestScreen` cannot
-reflow.
+cursor; six cases match, three more after a resize, and seven with a tab.
+The resize tests start from the block as the terminal reflowed it, since
+`TestScreen` cannot reflow.
+
+## Tabs
+
+A tab reaches the layout as it is: `escape_control` lets it through in the
+buffer and the hint, and nothing escapes the prompt strings. The builder
+draws it as the blanks up to the next stop of 8 (`TAB_STOP` in `utils.rs`),
+counted on the screen row, never as a cell of its own. A terminal only
+moves its cursor for a tab and draws nothing, which breaks what a frame
+relies on: every cell draws over its columns, and a row is as wide as its
+cells. Before, the tab was one cell of width 1, the cursor landed short of
+the text after it, and a row redrawn from a tab kept what the paint before
+had under it.
+
+The blanks wrap at the margin like text. A terminal stops a tab on the last
+column instead, so where the next stop lies past the margin the painters
+differ: `abcdefghi\tj` on ten columns is `abcdefghij` through the streaming
+painter, the tab gone, and `abcdefghi` then six blanks and `j` through the
+frame. `a_tab_whose_stop_is_past_the_margin_wraps_in_the_frame_only` pins
+each. Everywhere else they agree.
+
+The streaming painter's width estimates give a tab no width at all (see
+`expand_tabs`), so its row counts are off for a line a tab pushes past the
+margin. Not looked into, since the frame does not use them.
 
 ## Scope: parity on the merits
 
@@ -109,7 +169,8 @@ The first is fixed on `main` since #1338. The other two go deeper into
 
 ## What turning the switch on took
 
-Ten lib tests failed. One was the viewport rule above. The rest:
+From when the frame was on by default, kept for when the switch goes. Ten
+lib tests failed. One was the viewport rule above. The rest:
 
 - Five hint tests in `engine.rs` painted on an unsized painter, 0 by 0,
   where the frame draws nothing. They are sized now and use a short prompt,
@@ -117,16 +178,34 @@ Ten lib tests failed. One was the viewport rule above. The rest:
   search. The real start path turns an unreported size into 80 by 24; a
   `Resize(0, 0)` event still reaches the painter as it is.
 - Byte assertions on the streaming painter's output moved to `TestScreen`,
-  or opt out with `paint_streaming_for_test` where the bytes are the point
-  (erasing first for a line of uncertain width).
+  or pin the streaming painter with `set_paints_frames(false)` where the
+  bytes are the point (erasing first for a line of uncertain width).
+
+## What putting it behind the switch took
+
+One test failed with the default off,
+`the_frame_draws_the_continuation_after_each_buffer_newline`. Two more
+frame tests passed on the streaming painter and would have gone on testing
+the wrong one: `a_frame_growing_past_the_last_row_scrolls_by_what_it_lacks`
+and `a_frame_taller_than_the_screen_shows_its_bottom_from_the_top_row`. All
+three opt in now. After any change of the default, look for tests that
+still pass and no longer test what their name says.
+
+`a_paint_that_reserves_nothing_draws_no_status_rows` has the assertion from
+`main` again, which expects a streaming layout. The hint tests in
+`engine.rs` stay sized and on the short prompt and run on the default
+painter. `through_the_frame_a_buffer_line_starts_with_one_multiline_indicator`
+is the one engine test of the frame: it fails with the continuation drawn
+twice if the engine stops handing over the bare buffer.
 
 ## Next
 
 1. Done: the resize screen tests. `top` in the `resolve_resize` argument is
    not pinned by them: the saturating subtraction gives the same anchor
    without it unless the terminal's cursor sits lower than the frame expects.
-2. Done: `paints_frames` is on by default. **Clicks do nothing after a frame
-   paint until step 3**, so the branch is not for daily use before it.
+2. Done: the frame is behind `Reedline::with_frame_painter`, off by default.
+   **Clicks do nothing after a frame paint until step 3**, so the switch is
+   not for daily use before it.
 3. Clicks: `Frame::index_at(Position)` plus grapheme to byte on the raw
    buffer, replacing `last_layout` for frame paints. Watch the selection's
    blank cell (`styled_text.rs`, `shows_on_a_blank_cell`), which takes a
@@ -135,7 +214,8 @@ Ten lib tests failed. One was the viewport rule above. The rest:
    `both_painters` case: status line and footer, right prompt, menus,
    semantic markers (OSC 133 as marks). Menus keep returning their painted
    strings through the `Menu` trait; the frame lays those out as rows.
-5. Delete the streaming painter and the switch.
+5. Delete the streaming painter and the switch, `with_frame_painter`
+   included, in one go.
 
 `CellStyle` and the row diff come after this PR: the streaming painter
 redraws in full too, so neither is parity.
@@ -207,8 +287,14 @@ could not see it. Before the semantic markers region (Next, step 4):
   The right-prompt lead was a layout theory, and layout is what the two
   painters do not share.
 
-## Not pushed
+## Pushed and not pushed
 
-The fork holds the branch on its old base, `452867e`, up to `b3e321b`. The
-rebase onto `5004447` rewrote those commits:
-`git push --force-with-lease origin feat/frame-painter-v2`.
+The fork holds the branch up to `17570b7`, on `5004447`. Not pushed: the
+merge of `upstream/main` (`9c4fb60`) and what came after it, the switch
+(`f12dfc9`), `begin_paint` (`12bd324`), the tabs (`a4ef1bc`) and this
+update of the handoff. They sit on top of what the fork has, so a plain
+`git push origin feat/frame-painter-v2` does it, no force.
+
+`c2e1e42` is this branch's own copy of the OSC 133 fix. #1352 carries the
+same fix to `main`. The two are not reconciled yet: when #1352 merges, the
+next merge of `main` has to settle them.
