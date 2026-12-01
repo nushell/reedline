@@ -1876,17 +1876,35 @@ impl Reedline {
 
     fn handle_event(&mut self, prompt: &dyn Prompt, event: ReedlineEvent) -> Result<EventStatus> {
         if self.input_mode == InputMode::HistorySearch {
-            self.handle_history_search_event(event)
+            self.handle_history_search_event(prompt, event)
         } else {
             self.handle_editor_event(prompt, event)
         }
     }
 
-    fn handle_history_search_event(&mut self, event: ReedlineEvent) -> io::Result<EventStatus> {
+    fn handle_history_search_event(
+        &mut self,
+        prompt: &dyn Prompt,
+        event: ReedlineEvent,
+    ) -> io::Result<EventStatus> {
         match event {
+            ReedlineEvent::Multiple(events) => {
+                // vi and helix send `Esc` as a list. Each event goes to
+                // whoever takes input by the time it is its turn: once one
+                // of them has left the search, the rest are for the line.
+                let mut latest_signal = EventStatus::Inapplicable;
+                for event in events {
+                    match self.handle_event(prompt, event)? {
+                        EventStatus::Handled => latest_signal = EventStatus::Handled,
+                        EventStatus::Inapplicable => {}
+                        EventStatus::Exits(signal) => return Ok(EventStatus::Exits(signal)),
+                    }
+                }
+                Ok(latest_signal)
+            }
             ReedlineEvent::UntilFound(events) => {
                 for event in events {
-                    match self.handle_history_search_event(event)? {
+                    match self.handle_history_search_event(prompt, event)? {
                         EventStatus::Inapplicable => {
                             // Try again with the next event handler
                         }
@@ -1989,7 +2007,6 @@ impl Reedline {
             | ReedlineEvent::ToEnd
             | ReedlineEvent::FirstHistory
             | ReedlineEvent::LeaveHistory
-            | ReedlineEvent::Multiple(_)
             | ReedlineEvent::None
             | ReedlineEvent::HistoryHintWordComplete
             | ReedlineEvent::OpenEditor
@@ -4642,8 +4659,11 @@ mod tests {
         let mut rl = auto_pair_engine(&[('(', ')')]);
         rl.enter_history_search();
 
-        rl.handle_history_search_event(ReedlineEvent::Edit(vec![EditCommand::InsertChar('(')]))
-            .expect("history search event handled");
+        rl.handle_event(
+            &DefaultPrompt::default(),
+            ReedlineEvent::Edit(vec![EditCommand::InsertChar('(')]),
+        )
+        .expect("history search event handled");
 
         assert_eq!(rl.input_mode, InputMode::HistorySearch);
         assert_eq!(rl.editor.get_buffer(), "");
@@ -9045,6 +9065,74 @@ mod tests {
         };
         assert_eq!(buffer, "the line");
         assert_eq!(reedline.current_buffer_contents(), "");
+    }
+
+    /// An engine searching its history for `q`, over the buffer `the line`
+    fn engine_in_history_search(edit_mode: Box<dyn EditMode>) -> Reedline {
+        let mut reedline = Reedline::create().with_edit_mode(edit_mode);
+        reedline.painter.force_prompt_anchored_for_test(0);
+        reedline.run_edit_commands(&[EditCommand::InsertString("the line".into())]);
+        send(&mut reedline, ReedlineEvent::SearchHistory);
+        send(
+            &mut reedline,
+            ReedlineEvent::Edit(vec![EditCommand::InsertChar('q')]),
+        );
+        assert_eq!(reedline.input_mode, InputMode::HistorySearch, "setup");
+        reedline
+    }
+
+    /// vi and helix send `Esc` wrapped in a `Multiple`, since leaving insert
+    /// mode takes more than the one event.
+    #[rstest]
+    #[case::emacs(Box::new(crate::Emacs::default()))]
+    #[case::vi(Box::new(crate::Vi::default()))]
+    #[case::helix(Box::new(crate::Helix::default()))]
+    fn the_esc_key_leaves_history_search(#[case] edit_mode: Box<dyn EditMode>) {
+        let mut reedline = engine_in_history_search(edit_mode);
+
+        drive(&mut reedline, &[key(KeyCode::Esc)]);
+
+        assert_eq!(reedline.input_mode, InputMode::Regular);
+        assert_eq!(reedline.current_buffer_contents(), "the line");
+    }
+
+    /// Once an event in the list has left the search, the ones after it are
+    /// meant for the line, as vi's step back onto the last character is.
+    #[test]
+    fn events_after_the_one_leaving_history_search_reach_the_editor() {
+        let mut reedline = engine_in_history_search(Box::new(crate::Emacs::default()));
+
+        let status = send(
+            &mut reedline,
+            ReedlineEvent::Multiple(vec![
+                ReedlineEvent::Esc,
+                ReedlineEvent::Edit(vec![EditCommand::InsertChar('!')]),
+            ]),
+        );
+
+        assert!(matches!(status, EventStatus::Handled));
+        assert_eq!(reedline.input_mode, InputMode::Regular);
+        assert_eq!(reedline.current_buffer_contents(), "the line!");
+    }
+
+    #[test]
+    fn a_list_of_events_that_stays_in_history_search_edits_the_query() {
+        let mut reedline = engine_in_history_search(Box::new(crate::Emacs::default()));
+
+        send(
+            &mut reedline,
+            ReedlineEvent::Multiple(vec![
+                ReedlineEvent::Edit(vec![EditCommand::InsertChar('r')]),
+                ReedlineEvent::Edit(vec![EditCommand::InsertChar('s')]),
+            ]),
+        );
+
+        assert_eq!(reedline.input_mode, InputMode::HistorySearch);
+        assert_eq!(
+            reedline.history_cursor.get_navigation(),
+            HistoryNavigationQuery::SubstringSearch("qrs".into())
+        );
+        assert_eq!(reedline.current_buffer_contents(), "the line");
     }
 
     /// Engine with a completion menu opened over "th" by a completer that has no
