@@ -7,8 +7,8 @@ use crate::painting::test_screen::TestScreen;
 
 use {
     super::utils::{
-        advance_grapheme, certain_line_width, deferred_wrap_row, escape_control, line_width,
-        plain_menu_text, resolve_wrap, sgr_len, wrap_position,
+        advance_grapheme, certain_line_width, deferred_wrap_row, escape_control, fit_status_rows,
+        line_width, plain_menu_text, resolve_wrap, sgr_len, wrap_position,
     },
     crate::{
         menu::{Menu, ReedlineMenu},
@@ -465,18 +465,6 @@ fn message_lines(message: &str) -> impl Iterator<Item = &str> {
         .unwrap_or(message)
         .split('\n')
         .map(|line| line.strip_suffix('\r').unwrap_or(line))
-}
-
-/// The status and footer rows that fit in `room`, as `(status, footer)`. The
-/// footer gives way first; a status line that does not fit alone gets none.
-fn fit_status_rows(status_rows: u16, footer_rows: u16, room: u16) -> (u16, u16) {
-    if status_rows.saturating_add(footer_rows) <= room {
-        (status_rows, footer_rows)
-    } else if status_rows <= room {
-        (status_rows, 0)
-    } else {
-        (0, 0)
-    }
 }
 
 // Selects the row where the next prompt should start on, taking into account whether it should
@@ -1271,11 +1259,13 @@ impl Painter {
         let reserved_footer_rows = std::mem::take(&mut self.footer_rows);
 
         // After the takes, so a frame paint consumes the rows too.
-        if self.frame_can_paint(lines, menu, reserved_status_rows, reserved_footer_rows) {
+        if self.frame_can_paint(lines, menu) {
             return self.repaint_frame(
                 prompt,
                 lines,
                 prompt_mode,
+                reserved_status_rows,
+                reserved_footer_rows,
                 use_ansi_coloring,
                 cursor_config,
             );

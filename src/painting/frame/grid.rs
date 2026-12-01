@@ -17,6 +17,8 @@
 
 use std::ops::Range;
 
+use crate::painting::utils::fit_status_rows;
+
 /// A place in the frame: `row` counted from the frame's first row,
 /// `col` from the left edge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -155,8 +157,8 @@ impl Row {
 ///
 /// Row 0 is the first row of the prompt, wherever on the screen that ends
 /// up. A frame knows nothing of the screen it will be drawn on; it can be
-/// taller than the screen, and [`Frame::viewport_top`] says which part to
-/// show then.
+/// taller than the screen, and [`Frame::viewport`] says which part to show
+/// then.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Frame {
     pub(super) rows: Vec<Row>,
@@ -214,24 +216,61 @@ impl Frame {
         self.rows.get(at.row as usize)?.hit(at.col)
     }
 
-    /// The first row to show when only `screen_rows` rows fit.
+    /// The rows to show on a screen of `screen_rows` rows, which are always
+    /// rows next to each other.
     ///
-    /// The top of the frame stays for as long as the cursor's row fits below
-    /// it, so the prompt is the last thing to go. Rows are skipped only to
-    /// bring the cursor's row onto the last screen row, and what does not fit
-    /// below the cursor is cut, as the streaming painter cuts it. With no
-    /// screen at all the cursor's row is still not skipped.
+    /// One row must stay visible: the cursor's. The others are given up in
+    /// this order, and none of a later step goes while one of an earlier
+    /// step is still shown:
+    ///
+    /// 1. the footer, all its rows at once
+    /// 2. the status line, all its rows at once
+    /// 3. the rows of the block below the cursor's, from the bottom
+    /// 4. the rows of the block above the cursor's, from the top
+    ///
+    /// The status line and the footer are commentary on the block, so they
+    /// are the first to go, and each is shown whole or not at all. They are
+    /// shown only with a row to spare below them: the streaming painter
+    /// draws them on those terms (`Painter::status_room`), and the engine
+    /// asks the host for a status line on the same count. Among the two the
+    /// footer gives way first, see [`fit_status_rows`].
+    ///
+    /// The block alone may fill the screen. Taller than that, it keeps its
+    /// top for as long as the cursor's row fits below it, so the prompt
+    /// stays while it can, and what does not fit below the cursor is cut.
+    /// Rows are skipped from the top only to bring the cursor's row onto
+    /// the last screen row.
     ///
     /// ```text
-    /// 6 rows, screen of 5, cursor on row 5  ->  1   rows 1..=5 show
-    /// 6 rows, screen of 5, cursor on row 0  ->  0   row 5 is cut
-    /// 3 rows, screen of 5                   ->  0   it fits
+    /// a block of 2 rows, a status line of 1, a footer of 2
+    ///   screen of 6  ->  0..5   all of it, and a row to spare
+    ///   screen of 5  ->  0..3   the footer is given up
+    ///   screen of 3  ->  0..2   and the status line
+    ///
+    /// a block of 6 rows
+    ///   screen of 5, cursor on row 0  ->  0..5   row 5 is cut
+    ///   screen of 5, cursor on row 5  ->  1..6   row 0 is skipped
     /// ```
-    pub(crate) fn viewport_top(&self, screen_rows: u16) -> u16 {
-        self.cursor
+    ///
+    /// With no screen at all the answer is empty, and starts on the
+    /// cursor's row.
+    pub(crate) fn viewport(&self, screen_rows: u16) -> Range<u16> {
+        let rows = |range: &Range<u16>| range.end.saturating_sub(range.start);
+        let block = self.block_rows();
+
+        let room = screen_rows.saturating_sub(block).saturating_sub(1);
+        let (status, footer) = fit_status_rows(rows(&self.status), rows(&self.footer), room);
+        if status > 0 || footer > 0 {
+            // The footer follows the status line, or the block without one.
+            return 0..block.saturating_add(status).saturating_add(footer);
+        }
+
+        let top = self
+            .cursor
             .row
             .saturating_add(1)
             .saturating_sub(screen_rows)
-            .min(self.cursor.row)
+            .min(self.cursor.row);
+        top..block.min(top.saturating_add(screen_rows))
     }
 }

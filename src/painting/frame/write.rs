@@ -1,5 +1,6 @@
 use super::grid::Frame;
 use std::io::{Result, Write};
+use std::ops::Range;
 
 use crossterm::{
     cursor::MoveTo,
@@ -28,24 +29,28 @@ pub(crate) fn make_room(anchor: u16, visible: u16, height: u16) -> Room {
     Room { scroll, anchor }
 }
 
-/// Draw `frame` on the screen with its row `top` on screen row `anchor`,
-/// and leave the cursor where the frame puts it.
+/// Draw the rows `shown` of `frame` on the screen, the first of them on
+/// screen row `anchor`, and leave the cursor where the frame puts it.
 ///
-/// Draws only what fits between `anchor` and the bottom of the screen and
-/// clears the rows below. Making room first, by scrolling, is the
-/// caller's job, as are flushing and hiding the cursor while drawing.
+/// `shown` is what [`Frame::viewport`] answers: the frame's other rows are
+/// not drawn. Of those rows only what fits between `anchor` and the bottom
+/// of the screen is drawn, and the rows below are cleared. Making room
+/// first, by scrolling, is the caller's job, as are flushing and hiding
+/// the cursor while drawing.
 /// A row that fills the width is not cleared to its end: the terminal's
 /// cursor still sits on its last cell, and the clear would erase it.
 pub(crate) fn write_frame(
     frame: &Frame,
-    top: u16,
+    shown: Range<u16>,
     anchor: u16,
     width: u16,
     height: u16,
     out: &mut impl Write,
 ) -> Result<()> {
-    let visible = frame
-        .height()
+    let top = shown.start;
+    let visible = shown
+        .end
+        .min(frame.height())
         .saturating_sub(top)
         .min(height.saturating_sub(anchor));
 

@@ -50,7 +50,7 @@ fn screen(
     let mut screen = TestScreen::new(width, height);
     screen.feed(before);
     let mut out = Vec::new();
-    write_frame(frame, top, anchor, width, height, &mut out).unwrap();
+    write_frame(frame, top..frame.height(), anchor, width, height, &mut out).unwrap();
     screen.feed(&out);
     screen
 }
@@ -102,7 +102,7 @@ fn the_cursor_goes_to_its_row_and_column_of_the_frame() {
 #[test]
 fn a_frame_taller_than_the_screen_shows_from_top() {
     let frame = lines("1\n2\n3\n4\n5", "", 10);
-    let top = frame.viewport_top(3);
+    let top = frame.viewport(3).start;
     assert_eq!(top, 2);
     let screen = screen(b"", &frame, top, 0, 10, 3);
     assert_eq!(screen.rows(), ["3", "4", "5"]);
@@ -115,7 +115,7 @@ fn rows_past_the_bottom_of_the_screen_are_not_written() {
     // A `MoveTo` past the last row lands on the last row, so writing them
     // would draw each over the one before.
     let frame = lines("", "1\n2\n3\n4\n5", 10);
-    let mut screen = screen(b"", &frame, frame.viewport_top(3), 0, 10, 3);
+    let mut screen = screen(b"", &frame, frame.viewport(3).start, 0, 10, 3);
     assert_eq!(screen.rows(), ["1", "2", "3"]);
     assert_eq!(screen.cursor(), (0, 0));
     assert_eq!(screen.scrolled(), 0);

@@ -109,6 +109,18 @@ fn sgr_len_ending(text: &str, finals: &[u8]) -> Option<usize> {
         .then_some(2 + end + 1)
 }
 
+/// The status and footer rows that fit in `room`, as `(status, footer)`. The
+/// footer gives way first; a status line that does not fit alone gets none.
+pub(crate) fn fit_status_rows(status_rows: u16, footer_rows: u16, room: u16) -> (u16, u16) {
+    if status_rows.saturating_add(footer_rows) <= room {
+        (status_rows, footer_rows)
+    } else if status_rows <= room {
+        (status_rows, 0)
+    } else {
+        (0, 0)
+    }
+}
+
 pub(crate) fn estimate_required_lines(input: &str, screen_width: u16) -> usize {
     input.lines().fold(0, |acc, line| {
         let wrap = estimate_single_line_wraps(line, screen_width);

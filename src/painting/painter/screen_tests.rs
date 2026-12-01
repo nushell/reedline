@@ -1295,3 +1295,257 @@ fn an_anchor_that_is_only_stale_keeps_the_frame() {
     );
     assert_eq!(session.painter.click_in_frame(0, 1, "ab\ncd"), Some(None));
 }
+
+// The status line and the prompt footer as rows of the frame.
+
+/// As [`both_painters`], for a paint the frame has to draw itself. A paint
+/// that fell back to the streaming painter would compare it with itself and
+/// pass for nothing, so the last paint of the frame session must have left
+/// a frame.
+fn both_painters_through_the_frame(
+    output: &[&str],
+    (width, height): (u16, u16),
+    paint: &dyn Fn(&mut Session),
+) -> [(Vec<String>, (u16, u16)); 2] {
+    [false, true].map(|frames| {
+        let mut session = Session::after_output(width, height, output);
+        session.painter.set_paints_frames(frames);
+        paint(&mut session);
+        assert_eq!(
+            session.painter.painted_frame.is_some(),
+            frames,
+            "the frame painter did not draw the paint it was asked for"
+        );
+        (session.history(), session.screen.cursor())
+    })
+}
+
+/// A wrapping line in each, and one that fills the width exactly, which
+/// wraps onto no row of its own.
+#[rstest::rstest]
+#[case::a_status_line("status", "")]
+#[case::a_footer("", "footer")]
+#[case::both("status", "footer")]
+#[case::lines_in_each("error: x\nhelp: y", "f1\nf2")]
+#[case::a_status_line_that_wraps("0123456789abcdefghijklmn", "f")]
+#[case::a_footer_that_wraps("status", "0123456789abcdefghijklmn")]
+#[case::both_wrapping("0123456789abcdefghijklmn", "0123456789abcdefghijklmnopqrstuvwxyz")]
+#[case::a_status_line_that_fills_the_width("0123456789abcdefghij", "f")]
+#[case::a_wide_grapheme_at_the_margin("0123456789abcdefghiあ", "")]
+#[case::a_styled_status_line("\x1b[31merror\x1b[0m: x", "\x1b[2mf\x1b[0m")]
+fn the_frame_draws_the_status_line_and_the_footer_where_the_streaming_painter_does(
+    #[case] status: &str,
+    #[case] footer: &str,
+    #[values(false, true)] use_ansi_coloring: bool,
+) {
+    let prompt = FixedPrompt::new("> ", "");
+
+    let [streaming, frame] = both_painters_through_the_frame(&["out"], (20, 9), &|s| {
+        s.paint_with_footer(
+            &prompt,
+            "ls",
+            " -l",
+            status,
+            footer,
+            None,
+            use_ansi_coloring,
+        );
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame.1, (4, 1));
+}
+
+#[test]
+fn the_frame_puts_the_status_line_below_the_buffer_and_the_footer_below_it() {
+    let prompt = FixedPrompt::new("> ", "");
+
+    let [streaming, frame] = both_painters_through_the_frame(&["out"], (10, 8), &|s| {
+        s.paint_with_footer(&prompt, "abcdefghij", "", "status", "f1\nf2", None, false);
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame.0, ["out", "> abcdefgh", "ij", "status", "f1", "f2"]);
+    assert_eq!(frame.1, (2, 2));
+}
+
+/// What a buffer of `lines` lines keeps of a one-row status line and a
+/// two-row footer on six rows. The status line and the footer are shown
+/// only with a row to spare below them. The footer is the first to go, then
+/// the status line, and only then rows of the buffer.
+#[rstest::rstest]
+#[case::room_for_both(2, &["> 1", "2", "status", "f1", "f2"])]
+#[case::the_footer_gives_way(3, &["> 1", "2", "3", "status"])]
+#[case::the_status_line_still_fits(4, &["> 1", "2", "3", "4", "status"])]
+#[case::the_status_line_gives_way(5, &["> 1", "2", "3", "4", "5"])]
+#[case::the_buffer_fills_the_screen(6, &["> 1", "2", "3", "4", "5", "6"])]
+fn rows_are_given_up_from_the_footer_to_the_status_line_to_the_buffer(
+    #[case] lines: usize,
+    #[case] rows: &[&str],
+) {
+    let prompt = FixedPrompt::new("> ", "");
+    let buffer = (1..=lines)
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let [streaming, frame] = both_painters_through_the_frame(&[], (20, 6), &|s| {
+        s.paint_with_footer(&prompt, &buffer, "", "status", "f1\nf2", None, false);
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame.0, rows);
+}
+
+/// A buffer taller than the screen shows neither, and its last rows as it
+/// does without them.
+#[test]
+fn a_buffer_taller_than_the_screen_shows_no_status_line_or_footer() {
+    let prompt = FixedPrompt::new("> ", "");
+
+    let [streaming, frame] = both_painters_through_the_frame(&[], (20, 4), &|s| {
+        s.paint_with_footer(&prompt, "1\n2\n3\n4\n5\n6", "", "status", "f", None, false);
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame.0, ["3", "4", "5", "6"]);
+    assert_eq!(frame.1, (1, 3));
+}
+
+/// The rows are part of what the paint makes room for, so a prompt on the
+/// last row scrolls up once for them, and typing after that moves nothing.
+#[test]
+fn typing_under_a_status_line_and_a_footer_moves_neither() {
+    let prompt = FixedPrompt::new("> ", "");
+    let typed = |buffer: &'static str| {
+        both_painters_through_the_frame(&["o1", "o2", "o3"], (20, 4), &|s| {
+            for end in 1..=buffer.len() {
+                s.paint_with_footer(&prompt, &buffer[..end], "", "status", "footer", None, false);
+            }
+        })
+    };
+
+    let [streaming, frame] = typed("abc");
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame.0, ["o1", "o2", "o3", "> abc", "status", "footer"]);
+    assert_eq!(typed("a")[1].0[4..], frame.0[4..]);
+}
+
+#[test]
+fn a_status_line_that_goes_away_leaves_no_rows_behind() {
+    let prompt = FixedPrompt::new("> ", "");
+
+    let [streaming, frame] = both_painters_through_the_frame(&["out"], (20, 6), &|s| {
+        s.paint_with_footer(
+            &prompt,
+            "ls",
+            "",
+            "error: x\nhelp: y",
+            "footer",
+            None,
+            false,
+        );
+        s.paint_with_footer(&prompt, "ls", "", "", "", None, false);
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame.0, ["out", "> ls"]);
+}
+
+/// A reservation is for the paint after it. History search paints without
+/// making one and draws neither, whatever the lines hold.
+#[rstest::rstest]
+#[case::lines_without_a_status_line("", "")]
+#[case::lines_that_still_carry_one("status", "footer")]
+fn a_paint_that_reserves_no_rows_draws_no_status_line_or_footer(
+    #[case] status: &str,
+    #[case] footer: &str,
+) {
+    let prompt = FixedPrompt::new("> ", "");
+
+    let [streaming, frame] = both_painters_through_the_frame(&["out"], (20, 6), &|s| {
+        s.paint_with_footer(&prompt, "pwd", "", "status", "footer", None, false);
+        let lines = PromptLines::new(&prompt, PromptEditMode::Default, None, "pwd", "", "")
+            .with_status(status, false)
+            .with_footer(footer, false);
+        s.painter
+            .repaint_buffer(&prompt, &lines, PromptEditMode::Default, None, false, &None)
+            .expect("repaint_buffer failed");
+        s.screen.sync(s.painter.stdout.captured());
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame.0, ["out", "> pwd"]);
+}
+
+/// The exit path erases what is below the cursor, the status line and the
+/// footer with it, and puts back the text after the cursor.
+#[test]
+fn the_exit_paint_takes_the_status_line_and_the_footer_away() {
+    let prompt = FixedPrompt::new("> ", "");
+
+    let [streaming, frame] = both_painters_through_the_frame(&["out"], (20, 8), &|s| {
+        let lines = PromptLines::new(&prompt, PromptEditMode::Default, None, "a", "b\nc", "")
+            .with_status("status", false)
+            .with_footer("footer", false);
+        super::tests::reserve_status(&mut s.painter, &lines);
+        s.painter
+            .repaint_buffer(&prompt, &lines, PromptEditMode::Default, None, false, &None)
+            .expect("repaint_buffer failed");
+        s.painter.move_cursor_to_end().expect("the exit failed");
+        s.screen.sync(s.painter.stdout.captured());
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame.0, ["out", "> ab", "c"]);
+    assert_eq!(frame.1, (0, 3));
+}
+
+/// A buffer whose last line is empty, with the cursor above it. The
+/// streaming painter counts the rows of the block with `lines`, which drops
+/// that line, and draws the status line on its row. The frame keeps the row
+/// the buffer has and starts the status line below it, as both do once the
+/// cursor is on that line.
+#[test]
+fn only_the_frame_keeps_an_empty_last_line_above_the_status_line() {
+    let prompt = FixedPrompt::new("> ", "");
+
+    let [streaming, frame] = both_painters_through_the_frame(&[], (20, 8), &|s| {
+        let lines = PromptLines::new(&prompt, PromptEditMode::Default, None, "a", "\nb\n", "")
+            .with_status("status", false);
+        super::tests::reserve_status(&mut s.painter, &lines);
+        s.painter
+            .repaint_buffer(&prompt, &lines, PromptEditMode::Default, None, false, &None)
+            .expect("repaint_buffer failed");
+        s.screen.sync(s.painter.stdout.captured());
+    });
+
+    assert_eq!(streaming.0, ["> a", "b", "status"]);
+    assert_eq!(frame.0, ["> a", "b", "", "status"]);
+    assert_eq!(frame.1, streaming.1);
+}
+
+#[test]
+fn a_click_on_the_status_line_or_the_footer_lands_nowhere() {
+    let mut session = Session::new(20, 8, 0);
+    session.painter.set_paints_frames(true);
+    session.paint_with_footer(
+        &FixedPrompt::new("> ", ""),
+        "ab",
+        "",
+        "status",
+        "footer",
+        None,
+        false,
+    );
+
+    assert_eq!(session.painter.click_in_frame(3, 0, "ab"), Some(Some(1)));
+    for (column, row) in [(0, 1), (9, 1), (0, 2), (9, 2), (0, 3)] {
+        assert_eq!(
+            session.painter.click_in_frame(column, row, "ab"),
+            Some(None),
+            "({column}, {row})"
+        );
+    }
+}

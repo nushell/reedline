@@ -15,10 +15,10 @@ use std::borrow::Cow;
 
 /// A prompt of fixed strings: `> ` on the left, no indicator, and
 /// `continuation` after each newline of the buffer.
-#[derive(Default)]
 struct Fixed {
     continuation: &'static str,
     right: &'static str,
+    footer: &'static str,
 }
 
 /// [`Fixed`] with nothing after a newline, where the streaming painter maps
@@ -26,20 +26,33 @@ struct Fixed {
 const BARE: Fixed = Fixed {
     continuation: "",
     right: "",
+    footer: "",
 };
 
 /// [`Fixed`] with `: ` after each newline.
 const CONTINUED: Fixed = Fixed {
     continuation: ": ",
-    right: "",
+    ..BARE
 };
 
 /// [`BARE`] with a right prompt, which the frame cannot draw yet: a paint of
 /// it falls back to the streaming painter.
-const WITH_RIGHT: Fixed = Fixed {
-    continuation: "",
-    right: "R",
+const WITH_RIGHT: Fixed = Fixed { right: "R", ..BARE };
+
+/// [`BARE`] with a prompt footer.
+const FOOTED: Fixed = Fixed {
+    footer: "footer",
+    ..BARE
 };
+
+/// A status line that reads `status` whatever the buffer holds.
+struct FixedStatus;
+
+impl StatusLine for FixedStatus {
+    fn status(&mut self, _line: &str, _pos: usize, _columns: u16, _color: bool) -> String {
+        "status".to_string()
+    }
+}
 
 impl Prompt for Fixed {
     fn render_prompt_left(&self) -> Cow<'_, str> {
@@ -63,6 +76,10 @@ impl Prompt for Fixed {
         _history_search: PromptHistorySearch,
     ) -> Cow<'_, str> {
         "? ".into()
+    }
+
+    fn render_prompt_footer(&self, _screen_width: u16) -> Cow<'_, str> {
+        self.footer.into()
     }
 }
 
@@ -423,4 +440,76 @@ fn a_click_anywhere_leaves_the_cursor_on_a_grapheme(#[case] text: &str) {
             );
         }
     }
+}
+
+/// Whether the screen shows a paint of the frame painter: only then does
+/// the painter answer a click from a frame.
+fn painted_a_frame(rl: &Reedline) -> bool {
+    rl.painter.click_in_frame(0, 0, "").is_some()
+}
+
+/// The status line and the prompt footer as the engine hands them over,
+/// reserved before the paint. The frame draws them itself: a paint that
+/// fell back would compare the streaming painter with itself.
+#[test]
+fn a_status_line_and_a_footer_draw_through_both_painters() {
+    let [streaming, frame] = both_painters((20, 6), |rl| {
+        rl.status_line = Some(Box::new(FixedStatus));
+        insert(rl, "ab\ncd");
+        (paint(rl, &FOOTED), painted_a_frame(rl))
+    });
+
+    assert_eq!(frame.0, streaming.0);
+    assert_eq!(frame.0 .0[..5], ["> ab", "cd", "status", "footer", ""]);
+    assert_eq!((streaming.1, frame.1), (false, true));
+}
+
+/// A click on the rows below the buffer leaves the cursor where it is,
+/// through the frame as through the streaming layout.
+#[rstest]
+#[case::the_status_line((2, 2))]
+#[case::the_footer((2, 3))]
+fn a_click_on_the_status_line_or_the_footer_does_nothing(#[case] at: (u16, u16)) {
+    let [streaming, frame] = both_painters((20, 6), |rl| {
+        rl.status_line = Some(Box::new(FixedStatus));
+        set_buffer(rl, "ab\ncd", 1);
+        paint(rl, &FOOTED);
+        click(rl, at)
+    });
+
+    assert_eq!(frame, 1);
+    assert_eq!(streaming, frame);
+}
+
+/// History search paints its own lines and reserves no rows, so neither the
+/// status line nor the footer is drawn, and none is left of the paint
+/// before.
+#[test]
+fn history_search_draws_no_status_line_or_footer_through_both_painters() {
+    let [streaming, frame] = both_painters((20, 6), |rl| {
+        rl.status_line = Some(Box::new(FixedStatus));
+        insert(rl, "ab");
+        paint(rl, &FOOTED);
+        rl.enter_history_search();
+        (paint(rl, &FOOTED), painted_a_frame(rl))
+    });
+
+    assert_eq!(frame.0, streaming.0);
+    assert_eq!(frame.0 .0[..2], ["> ?", ""]);
+    assert_eq!((streaming.1, frame.1), (false, true));
+}
+
+/// Submitting hides the status line and the footer with the hint.
+#[test]
+fn a_paint_with_hints_hidden_draws_no_status_line_or_footer() {
+    let [streaming, frame] = both_painters((20, 6), |rl| {
+        rl.status_line = Some(Box::new(FixedStatus));
+        insert(rl, "ab");
+        paint(rl, &FOOTED);
+        rl.hide_hints = true;
+        paint(rl, &FOOTED)
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame.0[..2], ["> ab", ""]);
 }

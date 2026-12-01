@@ -26,16 +26,19 @@ fn prompt_row(text: &str) -> Row {
     prompt
 }
 
-/// A frame of `rows` empty rows, with the cursor on `cursor_row`.
-fn frame(rows: usize, cursor_row: u16) -> Frame {
+/// A frame of empty rows: a block of `block` rows with the cursor on
+/// `cursor_row`, then `status` rows of a status line and `footer` rows of a
+/// footer.
+fn frame(block: u16, cursor_row: u16, status: u16, footer: u16) -> Frame {
     Frame {
-        rows: vec![Row::default(); rows],
+        rows: vec![Row::default(); usize::from(block + status + footer)],
         cursor: Position {
             row: cursor_row,
             col: 0,
         },
         prompt_rows: 1,
-        ..Frame::default()
+        status: block..block + status,
+        footer: block + status..block + status + footer,
     }
 }
 
@@ -141,20 +144,56 @@ fn a_row_that_draws_nothing_is_hit_nowhere() {
 
 /// The viewport scrolls down just far enough to show the cursor's row, so
 /// the top of the frame stays until then, and never past the cursor's row.
+/// What does not fit below the cursor is cut from the bottom.
 #[rstest]
-#[case::fits(3, 0, 5, 0)]
-#[case::fits_exactly(5, 4, 5, 0)]
-#[case::cursor_at_the_bottom(6, 5, 5, 1)]
-#[case::cursor_at_the_top(6, 0, 5, 0)]
-#[case::cursor_on_a_row_that_fits(20, 2, 5, 0)]
-#[case::cursor_on_the_last_row_that_fits(20, 4, 5, 0)]
-#[case::cursor_near_the_end(20, 18, 5, 14)]
-#[case::no_screen(6, 5, 0, 5)]
-fn viewport_top_keeps_the_cursor_row_on_screen(
-    #[case] rows: usize,
+#[case::fits(3, 0, 5, 0..3)]
+#[case::fits_exactly(5, 4, 5, 0..5)]
+#[case::cursor_at_the_bottom(6, 5, 5, 1..6)]
+#[case::cursor_at_the_top(6, 0, 5, 0..5)]
+#[case::cursor_on_a_row_that_fits(20, 2, 5, 0..5)]
+#[case::cursor_on_the_last_row_that_fits(20, 4, 5, 0..5)]
+#[case::cursor_near_the_end(20, 18, 5, 14..19)]
+#[case::no_screen(6, 5, 0, 5..5)]
+fn the_viewport_keeps_the_cursor_row_on_screen(
+    #[case] block: u16,
     #[case] cursor_row: u16,
     #[case] screen_rows: u16,
-    #[case] expected: u16,
+    #[case] expected: std::ops::Range<u16>,
 ) {
-    assert_eq!(frame(rows, cursor_row).viewport_top(screen_rows), expected);
+    assert_eq!(
+        frame(block, cursor_row, 0, 0).viewport(screen_rows),
+        expected
+    );
+}
+
+/// A block of two rows with the cursor on the second, and below it a
+/// status line of `status` rows and a footer of `footer` rows. The footer
+/// goes first, then the status line, each whole and each only while a row
+/// stays free below it; the rows of the block go last.
+#[rstest]
+#[case::all_of_it_and_a_row_to_spare((1, 2), 6, 0..5)]
+#[case::no_row_to_spare_for_the_footer((1, 2), 5, 0..3)]
+#[case::the_status_line_with_its_spare_row((1, 2), 4, 0..3)]
+#[case::no_row_to_spare_for_the_status_line((1, 2), 3, 0..2)]
+#[case::the_block_alone_fills_the_screen((1, 2), 2, 0..2)]
+#[case::the_block_gives_its_top_row((1, 2), 1, 1..2)]
+#[case::a_footer_alone((0, 2), 5, 0..4)]
+#[case::a_footer_alone_without_room((0, 2), 4, 0..2)]
+#[case::a_status_line_of_three_rows((3, 1), 6, 0..5)]
+// The footer is never shown below a status line that is not.
+#[case::no_footer_without_its_status_line((3, 1), 5, 0..2)]
+fn the_viewport_gives_up_the_footer_then_the_status_line_then_the_block(
+    #[case] (status, footer): (u16, u16),
+    #[case] screen_rows: u16,
+    #[case] expected: std::ops::Range<u16>,
+) {
+    assert_eq!(frame(2, 1, status, footer).viewport(screen_rows), expected);
+}
+
+/// A block taller than the screen shows neither, whatever is free below
+/// the rows it is cut to.
+#[test]
+fn a_block_taller_than_the_screen_shows_no_status_line() {
+    assert_eq!(frame(8, 0, 1, 1).viewport(5), 0..5);
+    assert_eq!(frame(8, 7, 1, 1).viewport(5), 3..8);
 }

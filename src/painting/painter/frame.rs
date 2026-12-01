@@ -7,6 +7,7 @@
 //! the last of them.
 
 use nu_ansi_term::Style;
+use std::{borrow::Cow, ops::Range};
 
 use crate::painting::frame::{
     click_offset, layout, make_room, write_frame, Frame, Hit, LayoutInput, Position,
@@ -30,9 +31,12 @@ use super::*;
 /// before either painter runs.
 pub(super) struct PaintedFrame {
     frame: Frame,
-    /// The first frame row shown.
-    top: u16,
-    /// The screen row that row was drawn on, which is the prompt's anchor.
+    /// The frame rows shown, as [`Frame::viewport`] chose them. A row the
+    /// frame holds and did not show, as a status line without room, is not
+    /// on screen to be clicked.
+    shown: Range<u16>,
+    /// The screen row the first of them was drawn on, which is the
+    /// prompt's anchor.
     anchor: u16,
     /// Columns and rows of the screen it was drawn on.
     size: (u16, u16),
@@ -51,61 +55,114 @@ impl PromptParts {
     /// Colored as the streaming painter colors them: the left prompt and the
     /// indicator each in their color, reset before the buffer, and the
     /// continuation in the multiline color.
-    fn new(prompt: &dyn Prompt, lines: &PromptLines, use_ansi_coloring: bool) -> Self {
+    fn new(
+        prompt: &dyn Prompt,
+        left: &str,
+        indicator: &str,
+        continuation: &str,
+        use_ansi_coloring: bool,
+    ) -> Self {
         if !use_ansi_coloring {
             return Self {
-                left: lines.prompt_str_left.to_string(),
-                indicator: lines.prompt_indicator.to_string(),
-                continuation: lines.continuation.to_string(),
+                left: left.to_string(),
+                indicator: indicator.to_string(),
+                continuation: continuation.to_string(),
             };
         }
         Self {
-            left: format!(
-                "{}{}",
-                prompt.get_prompt_color().prefix(),
-                lines.prompt_str_left
-            ),
+            left: format!("{}{}", prompt.get_prompt_color().prefix(), left),
             indicator: format!(
                 "{}{}\x1b[0m",
                 prompt.get_indicator_color().prefix(),
-                lines.prompt_indicator
+                indicator
             ),
             continuation: Style::new()
                 .fg(prompt.get_prompt_multiline_color())
-                .paint(&*lines.continuation)
+                .paint(continuation)
                 .to_string(),
         }
     }
 }
 
+/// The status line or the footer as the layout draws it: `text` when it
+/// has `rows` set aside, nothing without, since a paint that reserved none
+/// draws none whatever its lines carry.
+///
+/// With coloring a reset follows, as the streaming painter sends one after
+/// the two. Here each gets its own, so a style the status line leaves open
+/// does not run into the footer.
+fn reserved_rows_text(text: &str, rows: u16, use_ansi_coloring: bool) -> Cow<'_, str> {
+    match (rows > 0 && !text.is_empty(), use_ansi_coloring) {
+        (false, _) => Cow::Borrowed(""),
+        (true, false) => Cow::Borrowed(text),
+        (true, true) => Cow::Owned(format!("{text}\x1b[0m")),
+    }
+}
+
 impl Painter {
     /// Whether this paint can go through the frame layout, which draws the
-    /// prompt, the buffer and the hint, and nothing else yet.
-    pub(super) fn frame_can_paint(
-        &self,
-        lines: &PromptLines,
-        menu: Option<&ReedlineMenu>,
-        reserved_status_rows: u16,
-        reserved_footer_rows: u16,
-    ) -> bool {
+    /// prompt, the buffer, the hint, the status line and the footer.
+    ///
+    /// What it cannot draw yet is named here: a menu, the right prompt and
+    /// the semantic markers. [`Painter::repaint_frame`] names every part of
+    /// the lines it is handed, so a new one cannot go undrawn unnoticed.
+    pub(super) fn frame_can_paint(&self, lines: &PromptLines, menu: Option<&ReedlineMenu>) -> bool {
         self.paints_frames
             && menu.is_none()
-            && reserved_status_rows == 0
-            && reserved_footer_rows == 0
             && lines.prompt_str_right.is_empty()
             && self.semantic_markers.is_none()
     }
 
     /// Lay the paint out as a frame and draw it from the anchor row.
+    ///
+    /// `reserved_status_rows` and `reserved_footer_rows` are what the paint
+    /// set aside for the status line and the footer. They only say whether
+    /// each is drawn: how many rows it takes is the layout's to count, and
+    /// whether those fit the screen is [`Frame::viewport`]'s to say.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn repaint_frame(
         &mut self,
         prompt: &dyn Prompt,
         lines: &PromptLines,
         prompt_mode: PromptEditMode,
+        reserved_status_rows: u16,
+        reserved_footer_rows: u16,
         use_ansi_coloring: bool,
         cursor_config: &Option<CursorConfig>,
     ) -> Result<()> {
-        let parts = PromptParts::new(prompt, lines, use_ansi_coloring);
+        // Every field by name and none left to `..`. A part added to what a
+        // paint carries has to be drawn here or refused in `frame_can_paint`,
+        // or this does not compile: the first frame painter never drew the
+        // prompt footer, since nothing made it look.
+        let PromptLines {
+            prompt_str_left,
+            prompt_indicator,
+            continuation,
+            hint,
+            status,
+            footer,
+            // Drawn through `frame_buffer`, which picks between these two
+            // and `bare_buffer`.
+            before_cursor: _,
+            after_cursor: _,
+            bare_buffer: _,
+            // Not drawn: `record_frame_exit` keeps it for the exit path.
+            exit_after_cursor: _,
+            // Refused by `frame_can_paint` until the frame draws the right
+            // prompt.
+            prompt_str_right: _,
+            right_prompt_on_last_line: _,
+        } = lines;
+
+        let parts = PromptParts::new(
+            prompt,
+            prompt_str_left,
+            prompt_indicator,
+            continuation,
+            use_ansi_coloring,
+        );
+        let status = reserved_rows_text(status, reserved_status_rows, use_ansi_coloring);
+        let footer = reserved_rows_text(footer, reserved_footer_rows, use_ansi_coloring);
         let (before, after) = lines.frame_buffer();
         let input = LayoutInput {
             prompt_left: &parts.left,
@@ -113,9 +170,9 @@ impl Painter {
             continuation: &parts.continuation,
             before,
             after,
-            hint: lines.hint,
-            status: "",
-            footer: "",
+            hint,
+            status: &status,
+            footer: &footer,
             width: self.screen_width(),
         };
 
@@ -126,16 +183,20 @@ impl Painter {
         // layout above is pure, so the reset and the hide are still the
         // first bytes out. Everything that asks the terminal runs in there,
         // before anything is drawn. Its reconcile can grow the height, which
-        // moves `top`, so it is worked out again after.
-        let top = frame.viewport_top(self.screen_height());
+        // changes the rows shown, so they are worked out again after.
+        let shown = frame.viewport(self.screen_height());
         self.begin_paint(
             frame.prompt_rows(),
-            frame.cursor().row.saturating_sub(top).saturating_add(1),
+            frame
+                .cursor()
+                .row
+                .saturating_sub(shown.start)
+                .saturating_add(1),
         )?;
 
         let height = self.screen_height();
-        let top = frame.viewport_top(height);
-        let visible = frame.height().saturating_sub(top).min(height);
+        let shown = frame.viewport(height);
+        let visible = shown.end.saturating_sub(shown.start);
 
         // No synchronized update of its own, as in `repaint_buffer` (#1302).
         // One `print_external_message` left open is still ended below.
@@ -146,11 +207,18 @@ impl Painter {
             }
             self.prompt_start_row.mark_verified(room.anchor);
 
-            write_frame(&frame, top, room.anchor, width, height, &mut self.stdout)?;
-            self.record_frame_exit(&frame, lines, height);
+            write_frame(
+                &frame,
+                shown.clone(),
+                room.anchor,
+                width,
+                height,
+                &mut self.stdout,
+            )?;
+            self.record_frame_exit(&frame, &shown, lines, height);
             self.painted_frame = Some(PaintedFrame {
                 frame,
-                top,
+                shown,
                 anchor: room.anchor,
                 size: (width, height),
             });
@@ -196,10 +264,17 @@ impl Painter {
             return None;
         }
         let below_anchor = row.checked_sub(painted.anchor)?;
-        painted.frame.hit(Position {
-            row: painted.top.checked_add(below_anchor)?,
-            col: column,
-        })
+        let frame_row = painted.shown.start.checked_add(below_anchor)?;
+        painted
+            .shown
+            .contains(&frame_row)
+            .then(|| {
+                painted.frame.hit(Position {
+                    row: frame_row,
+                    col: column,
+                })
+            })
+            .flatten()
     }
 
     /// The byte of `buffer` a click on the screen cell `(column, row)` puts
@@ -224,9 +299,21 @@ impl Painter {
 
     /// Keep what the exit and suspend paths read after a frame paint, as
     /// `repaint_buffer` keeps it after its own.
-    fn record_frame_exit(&mut self, frame: &Frame, lines: &PromptLines, height: u16) {
-        self.last_required_lines = frame.height();
-        self.large_buffer = frame.height() > height;
+    ///
+    /// The rows the paint needs are the block's and, of the status line and
+    /// the footer, the ones `shown`: what the viewport gave up of those two
+    /// is not on screen. Rows of the block that did not fit still count, as
+    /// the streaming painter counts them.
+    fn record_frame_exit(
+        &mut self,
+        frame: &Frame,
+        shown: &Range<u16>,
+        lines: &PromptLines,
+        height: u16,
+    ) {
+        let required = frame.block_rows().max(shown.end);
+        self.last_required_lines = required;
+        self.large_buffer = required > height;
         // No right prompt reaches a frame paint yet.
         self.exit_right_prompt = None;
         // The streaming layout of an earlier paint is no longer on screen.
@@ -249,7 +336,13 @@ mod tests {
     fn parts(use_ansi_coloring: bool) -> PromptParts {
         let prompt = DefaultPrompt::default();
         let lines = PromptLines::new(&prompt, PromptEditMode::Default, None, "", "", "");
-        PromptParts::new(&prompt, &lines, use_ansi_coloring)
+        PromptParts::new(
+            &prompt,
+            &lines.prompt_str_left,
+            &lines.prompt_indicator,
+            &lines.continuation,
+            use_ansi_coloring,
+        )
     }
 
     #[test]
