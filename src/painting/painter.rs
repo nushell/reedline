@@ -1201,6 +1201,40 @@ impl Painter {
         self.prompt_start_row.invalidate();
     }
 
+    /// What every paint starts with, whichever painter draws it: styling and
+    /// cursor out of the way, then the anchor settled, so that nothing is
+    /// drawn before the terminal queries finish.
+    ///
+    /// `prompt_rows` is the height of the prompt as this paint lays it out,
+    /// and `rows_before_cursor` the rows from its first one down to the
+    /// cursor's, which is what a resize leaves to find the anchor by.
+    ///
+    /// Returns whether the anchor was never set. Unreachable in normal flow,
+    /// since `initialize_prompt_position` runs first, thus only a release
+    /// build gets to see `true`.
+    fn begin_paint(&mut self, prompt_rows: u16, rows_before_cursor: u16) -> Result<bool> {
+        // Reset any ANSI styling that may have been left by external commands
+        // This ensures the prompt is not affected by previous output styling
+        // Note: Attribute::Reset (SGR 0) resets all attributes including colors
+        self.stdout.queue(SetAttribute(Attribute::Reset))?;
+
+        self.hide_cursor()?;
+
+        self.prompt_height = prompt_rows;
+
+        // Calibrate prompt start position for multi-line prompt/content before cursor. Check issue #841/#848/#930
+        self.prompt_start_row.resolve_resize(rows_before_cursor);
+
+        self.reconcile_stale_anchor();
+
+        let anchor_uninitialized = self.prompt_start_row == PromptStartRow::Unverified;
+        debug_assert!(
+            !anchor_uninitialized,
+            "a paint reached before initialize_prompt_position"
+        );
+        Ok(anchor_uninitialized)
+    }
+
     /// Main painter for the prompt and buffer
     /// It queues all the actions required to print the prompt together with
     /// lines that make the buffer.
@@ -1238,30 +1272,11 @@ impl Painter {
             );
         }
 
-        // Reset any ANSI styling that may have been left by external commands
-        // This ensures the prompt is not affected by previous output styling
-        // Note: Attribute::Reset (SGR 0) resets all attributes including colors
-        self.stdout.queue(SetAttribute(Attribute::Reset))?;
-
-        self.hide_cursor()?;
-
         let screen_width = self.screen_width();
-
-        self.prompt_height = lines.prompt_height(screen_width);
         let lines_before_cursor = lines.required_lines(screen_width, true, None);
-
-        // Calibrate prompt start position for multi-line prompt/content before cursor. Check issue #841/#848/#930
-        self.prompt_start_row.resolve_resize(lines_before_cursor);
-
-        self.reconcile_stale_anchor();
-
-        // Unreachable in normal flow (initialize_prompt_position runs first);
-        // in release, home to row 0 rather than draw over the content there.
-        let anchor_uninitialized = self.prompt_start_row == PromptStartRow::Unverified;
-        debug_assert!(
-            !anchor_uninitialized,
-            "repaint_buffer reached before initialize_prompt_position"
-        );
+        // In release, home to row 0 rather than draw over the content there.
+        let anchor_uninitialized =
+            self.begin_paint(lines.prompt_height(screen_width), lines_before_cursor)?;
 
         // Distance parameters, computed after reconciling so they reflect the
         // re-anchored row and the height the reconcile may have grown. Reading

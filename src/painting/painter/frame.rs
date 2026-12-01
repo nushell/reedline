@@ -79,10 +79,6 @@ impl Painter {
         use_ansi_coloring: bool,
         cursor_config: &Option<CursorConfig>,
     ) -> Result<()> {
-        // As `repaint_buffer`: clear styling an earlier command left on.
-        self.stdout.queue(SetAttribute(Attribute::Reset))?;
-        self.hide_cursor()?;
-
         let parts = PromptParts::new(prompt, lines, use_ansi_coloring);
         let (before, after) = lines.frame_buffer();
         let input = LayoutInput {
@@ -98,24 +94,16 @@ impl Painter {
         let width = input.width;
         let frame = layout(&input);
 
-        self.prompt_height = frame.prompt_rows();
-
-        // Everything that asks the terminal runs before anything is drawn.
-        // Only one of these two does anything in a paint: `Resized` and
-        // `Stale` are different states. The reconcile can grow the height,
-        // which moves `top`, so it is worked out again after.
+        // As `repaint_buffer` starts, with the frame's own row counts. The
+        // layout above is pure, so the reset and the hide are still the
+        // first bytes out. Everything that asks the terminal runs in there,
+        // before anything is drawn. Its reconcile can grow the height, which
+        // moves `top`, so it is worked out again after.
         let top = frame.viewport_top(self.screen_height());
-        self.prompt_start_row
-            .resolve_resize(frame.cursor().row.saturating_sub(top).saturating_add(1));
-        self.reconcile_stale_anchor();
-
-        // Unreachable in normal flow (initialize_prompt_position runs first);
-        // in release, home to row 0 rather than draw over the content there.
-        let anchor_uninitialized = self.prompt_start_row == PromptStartRow::Unverified;
-        debug_assert!(
-            !anchor_uninitialized,
-            "repaint_frame reached before initialize_prompt_position"
-        );
+        self.begin_paint(
+            frame.prompt_rows(),
+            frame.cursor().row.saturating_sub(top).saturating_add(1),
+        )?;
 
         let height = self.screen_height();
         let top = frame.viewport_top(height);
