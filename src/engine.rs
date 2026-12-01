@@ -1945,6 +1945,19 @@ impl Reedline {
                 // of them has left the search, the rest are for the line.
                 let mut latest_signal = EventStatus::Inapplicable;
                 for event in events {
+                    // An edit the search has no use for leaves it and is
+                    // dropped. In a list that is the wrong reading: vi and
+                    // helix send `Enter` from normal mode behind an edit that
+                    // tidies the line, and leaving on that edit would hand
+                    // `Enter` to the line and submit what was there before
+                    // the search. Such an edit is skipped, so only an event
+                    // the search knows how to end on ends it.
+                    if self.input_mode == InputMode::HistorySearch
+                        && matches!(&event, ReedlineEvent::Edit(commands)
+                            if !edits_history_search_query(commands))
+                    {
+                        continue;
+                    }
                     match self.handle_event(prompt, event)? {
                         EventStatus::Handled => latest_signal = EventStatus::Handled,
                         EventStatus::Inapplicable => {}
@@ -2773,6 +2786,9 @@ impl Reedline {
     }
 
     /// Dispatches the applicable [`EditCommand`] actions for editing the history search string.
+    ///
+    /// Any command other than the ones [`edits_history_search_query`] names
+    /// leaves the search. Keep the two in step.
     ///
     /// Only modifies internal state, does not perform regular output!
     fn run_history_commands(&mut self, commands: &[EditCommand]) -> io::Result<()> {
@@ -3866,6 +3882,14 @@ impl Reedline {
 
         Ok(EventStatus::Exits(Signal::Success(buffer)))
     }
+}
+
+/// Whether one of `commands` edits the history search's query. Any other
+/// command means nothing to the search, see [`Reedline::run_history_commands`].
+fn edits_history_search_query(commands: &[EditCommand]) -> bool {
+    commands
+        .iter()
+        .any(|command| matches!(command, EditCommand::InsertChar(_) | EditCommand::Backspace))
 }
 
 /// Asks `highlighter` how `candidate`, a hint for the text before `cursor` in
@@ -9179,6 +9203,54 @@ mod tests {
             reedline.history_cursor.get_navigation(),
             HistoryNavigationQuery::SubstringSearch("qrs".into())
         );
+        assert_eq!(reedline.current_buffer_contents(), "the line");
+    }
+
+    /// vi and helix send `Enter` from normal mode behind an edit that tidies
+    /// the line. That edit must not leave the search, or `Enter` reaches the
+    /// line and submits what was there before the search.
+    #[rstest]
+    #[case::vi(Box::new(crate::Vi::default()))]
+    #[case::helix(Box::new(crate::Helix::default()))]
+    fn enter_in_normal_mode_takes_the_history_search_match(#[case] edit_mode: Box<dyn EditMode>) {
+        let mut reedline = Reedline::create().with_edit_mode(edit_mode);
+        reedline.painter.force_prompt_anchored_for_test(0);
+        reedline
+            .history
+            .save(HistoryItem::from_command_line("echo found"))
+            .unwrap();
+        reedline.run_edit_commands(&[EditCommand::InsertString("the line".into())]);
+        let ctrl_r = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+
+        // `Esc` for normal mode, `Ctrl-r` to open the search and once more to
+        // step onto the newest entry.
+        let signal = drive_until_signal(
+            &mut reedline,
+            &[key(KeyCode::Esc), ctrl_r, ctrl_r, key(KeyCode::Enter)],
+        );
+
+        assert!(signal.is_none(), "submitted {signal:?}");
+        assert_eq!(reedline.input_mode, InputMode::Regular);
+        assert_eq!(reedline.current_buffer_contents(), "echo found");
+    }
+
+    /// A list of edits that mean nothing to the search is ignored as a whole.
+    /// Leaving on the first would run the others on the line, so vi's `3x`
+    /// would cut two characters of a line the search never showed.
+    #[test]
+    fn a_list_of_line_edits_does_not_leave_history_search() {
+        let mut reedline = engine_in_history_search(Box::new(crate::Emacs::default()));
+
+        let status = send(
+            &mut reedline,
+            ReedlineEvent::Multiple(vec![
+                ReedlineEvent::Edit(vec![EditCommand::Clear]),
+                ReedlineEvent::Edit(vec![EditCommand::InsertString("ls".into())]),
+            ]),
+        );
+
+        assert!(matches!(status, EventStatus::Inapplicable));
+        assert_eq!(reedline.input_mode, InputMode::HistorySearch);
         assert_eq!(reedline.current_buffer_contents(), "the line");
     }
 
