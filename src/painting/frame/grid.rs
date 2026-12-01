@@ -15,6 +15,8 @@
 //! buffer index. A place in the whole frame, row and column together, is a
 //! [`Position`], and [`Frame::hit`] says what is drawn there.
 
+use std::ops::Range;
+
 /// A place in the frame: `row` counted from the frame's first row,
 /// `col` from the left edge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -56,6 +58,10 @@ pub(crate) enum Source {
     BufferEnd,
     /// The hint after the buffer. A click on it means the end of the buffer.
     Hint,
+    /// The status line, on its rows below the buffer.
+    Status,
+    /// The prompt footer, on its rows below the status line.
+    Footer,
     /// An escape sequence kept where it was written, whichever text it was
     /// in. It takes no column, so no click finds it.
     Escape,
@@ -158,9 +164,35 @@ pub(crate) struct Frame {
     pub(super) cursor: Position,
     /// Rows the prompt takes, wrapping included. At least 1.
     pub(super) prompt_rows: u16,
+    /// The rows of the status line. Empty without one, and then where it
+    /// would start: on the row after the prompt, the buffer and the hint.
+    ///
+    /// This range and `footer` are for the vertical budget only: which rows
+    /// are given up first when the screen is too short. What a cell is, it
+    /// says itself, see [`Source`].
+    pub(super) status: Range<u16>,
+    /// The rows of the prompt footer, after the status line's. Empty
+    /// without one.
+    pub(super) footer: Range<u16>,
 }
 
 impl Frame {
+    /// Rows of the block: the prompt, the buffer and the hint, down to the
+    /// cursor's row at least. The status line starts below them.
+    pub(crate) fn block_rows(&self) -> u16 {
+        self.status.start
+    }
+
+    /// The rows of the status line, empty without one.
+    pub(crate) fn status_rows(&self) -> Range<u16> {
+        self.status.clone()
+    }
+
+    /// The rows of the prompt footer, empty without one.
+    pub(crate) fn footer_rows(&self) -> Range<u16> {
+        self.footer.clone()
+    }
+
     /// Where the cursor goes.
     pub(crate) fn cursor(&self) -> Position {
         self.cursor

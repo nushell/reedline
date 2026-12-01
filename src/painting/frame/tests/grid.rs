@@ -35,6 +35,7 @@ fn frame(rows: usize, cursor_row: u16) -> Frame {
             col: 0,
         },
         prompt_rows: 1,
+        ..Frame::default()
     }
 }
 
@@ -75,6 +76,7 @@ fn a_frame_looks_a_column_up_on_its_row() {
         rows: vec![prompt_row("ab"), row("cd", Some(3))],
         cursor: Position { row: 1, col: 2 },
         prompt_rows: 1,
+        ..Frame::default()
     };
     assert_eq!(frame.height(), 2);
     assert_eq!(

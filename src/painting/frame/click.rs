@@ -19,6 +19,7 @@ use super::grid::{Hit, Source};
 ///                                 before it when it is the line break,
 ///                                 which is the end of that line
 /// prompt, indicator, continuation nothing
+/// status line, footer             nothing
 /// ```
 ///
 /// A row of the buffer that is no end of a line ends in a grapheme that
@@ -42,9 +43,23 @@ pub(crate) fn click_offset(hit: Hit, buffer: &str) -> Option<usize> {
         }
         Hit::On(Source::BufferEnd | Source::Hint)
         | Hit::After(Source::BufferEnd | Source::Hint) => Some(buffer.len()),
-        Hit::On(Source::Prompt | Source::Indicator | Source::Continuation | Source::Escape)
-        | Hit::After(Source::Prompt | Source::Indicator | Source::Continuation | Source::Escape) => {
-            None
-        }
+        // Named one by one, so that a new source has to say here what a
+        // click on it means.
+        Hit::On(
+            Source::Prompt
+            | Source::Indicator
+            | Source::Continuation
+            | Source::Status
+            | Source::Footer
+            | Source::Escape,
+        )
+        | Hit::After(
+            Source::Prompt
+            | Source::Indicator
+            | Source::Continuation
+            | Source::Status
+            | Source::Footer
+            | Source::Escape,
+        ) => None,
     }
 }

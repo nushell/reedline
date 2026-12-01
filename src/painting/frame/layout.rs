@@ -61,28 +61,66 @@ pub(crate) struct LayoutInput<'a> {
     pub(crate) after: BufferText<'a>,
     /// The hint after the buffer. Empty for none.
     pub(crate) hint: &'a str,
+    /// The status line, its lines joined by `\n`, on rows of its own below
+    /// the buffer and the hint. Empty for none.
+    pub(crate) status: &'a str,
+    /// The prompt footer, on the rows after the status line's. Empty for
+    /// none.
+    pub(crate) footer: &'a str,
     /// Columns of the screen.
     pub(crate) width: u16,
 }
 
 /// Lay `input` out into a frame `input.width` columns wide.
+///
+/// ```text
+/// prompt  indicator  buffer ... hint      the block
+/// continuation  buffer ...
+/// status                                  rows of its own, when there is one
+/// footer                                  rows of its own, when there is one
+/// ```
+///
+/// The status line starts below the last row of the block, which is the
+/// cursor's when nothing is drawn below it, as after a line that fills the
+/// width. An empty last line of the buffer is a row of the block too.
 pub(crate) fn layout(input: &LayoutInput<'_>) -> Frame {
-    let mut builder = Builder::new(input.width.max(1));
-    builder.put(input.prompt_left, Source::Prompt);
-    builder.put(input.indicator, Source::Indicator);
+    // Every part by name, so that one added to the input and not drawn
+    // here does not compile.
+    let LayoutInput {
+        prompt_left,
+        indicator,
+        continuation,
+        before,
+        after,
+        hint,
+        status,
+        footer,
+        width,
+    } = *input;
+
+    let mut builder = Builder::new(width.max(1));
+    builder.put(prompt_left, Source::Prompt);
+    builder.put(indicator, Source::Indicator);
 
     let prompt_rows = builder.rows_drawn();
 
     let mut index: usize = 0;
 
-    put_buffer(&mut builder, input.before, input.continuation, &mut index);
+    put_buffer(&mut builder, before, continuation, &mut index);
     let cursor = builder.position();
 
-    put_buffer(&mut builder, input.after, input.continuation, &mut index);
+    put_buffer(&mut builder, after, continuation, &mut index);
     builder.buffer_end();
-    builder.put(input.hint, Source::Hint);
+    builder.put(hint, Source::Hint);
 
-    builder.frame(cursor, prompt_rows)
+    let block_rows = builder.row().max(cursor.row).saturating_add(1);
+    let status = builder.put_rows(block_rows, status, Source::Status);
+    let footer = builder.put_rows(status.end, footer, Source::Footer);
+
+    let mut frame = builder.frame(cursor, prompt_rows);
+    frame.status = status;
+    frame.footer = footer;
+    frame
 }
 
 /// Put buffer `text`, numbered from `index`, with `continuation` after

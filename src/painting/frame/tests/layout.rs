@@ -13,12 +13,82 @@ fn input<'a>(before: &'a str, after: &'a str) -> LayoutInput<'a> {
         before: BufferText::Drawn(before),
         after: BufferText::Drawn(after),
         hint: "",
+        status: "",
+        footer: "",
         width: 10,
     }
 }
 
 fn laid_out(before: &str, after: &str) -> Frame {
     layout(&input(before, after))
+}
+
+#[test]
+fn the_status_line_takes_the_rows_below_the_block_and_the_footer_the_next() {
+    let frame = layout(&LayoutInput {
+        hint: "h",
+        status: "error\nhelp",
+        footer: "foot",
+        ..input("a\nb", "")
+    });
+    assert_eq!(texts(&frame), ["> a", ": bh", "error", "help", "foot"]);
+    assert_eq!(frame.block_rows(), 2);
+    assert_eq!(frame.status_rows(), 2..4);
+    assert_eq!(frame.footer_rows(), 4..5);
+    assert_eq!(sources(&frame.rows[3]), [Source::Status; 4]);
+    assert_eq!(sources(&frame.rows[4]), [Source::Footer; 4]);
+    // Neither moves the cursor.
+    assert_eq!(frame.cursor, Position { row: 1, col: 3 });
+}
+
+#[rstest]
+#[case::neither("", "", 1..1, 1..1)]
+#[case::a_status_line_alone("s", "", 1..2, 2..2)]
+#[case::a_footer_alone("", "f", 1..1, 1..2)]
+#[case::a_status_line_that_wraps("0123456789ab", "f", 1..3, 3..4)]
+#[case::a_status_line_that_fills_the_width("0123456789", "f", 1..2, 2..3)]
+#[case::a_footer_that_wraps("s", "0123456789ab", 1..2, 2..4)]
+fn the_rows_of_the_status_line_and_the_footer_are_the_rows_they_wrap_onto(
+    #[case] status: &str,
+    #[case] footer: &str,
+    #[case] status_rows: std::ops::Range<u16>,
+    #[case] footer_rows: std::ops::Range<u16>,
+) {
+    let frame = layout(&LayoutInput {
+        status,
+        footer,
+        ..input("a", "")
+    });
+    assert_eq!(frame.block_rows(), 1);
+    assert_eq!(frame.status_rows(), status_rows);
+    assert_eq!(frame.footer_rows(), footer_rows);
+    assert_eq!(frame.height(), frame.footer_rows().end);
+}
+
+/// The block ends on the cursor's row when nothing is drawn below it: a
+/// line that fills the width leaves the cursor on a row of its own, and the
+/// status line goes below that.
+#[test]
+fn the_status_line_starts_below_the_cursors_row() {
+    let frame = layout(&LayoutInput {
+        status: "s",
+        ..input("abcdefgh", "")
+    });
+    assert_eq!(texts(&frame), ["> abcdefgh", "", "s"]);
+    assert_eq!(frame.cursor, Position { row: 1, col: 0 });
+    assert_eq!(frame.status_rows(), 2..3);
+}
+
+/// An empty last line is a row of the buffer wherever the cursor is.
+#[test]
+fn the_status_line_starts_below_an_empty_last_line() {
+    let frame = layout(&LayoutInput {
+        continuation: "",
+        status: "s",
+        ..input("a", "\nb\n")
+    });
+    assert_eq!(texts(&frame), ["> a", "b", "", "s"]);
+    assert_eq!(frame.block_rows(), 3);
 }
 
 #[test]

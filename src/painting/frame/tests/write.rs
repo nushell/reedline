@@ -31,6 +31,8 @@ fn prompt_input<'a>(before: &'a str, after: &'a str, width: u16) -> LayoutInput<
         before: BufferText::Drawn(before),
         after: BufferText::Drawn(after),
         hint: "",
+        status: "",
+        footer: "",
         width,
     }
 }

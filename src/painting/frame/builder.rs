@@ -13,6 +13,7 @@ use crate::painting::{
 };
 
 use super::grid::{Frame, Row};
+use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Lays text out into rows of `width` columns, one `put` at a time.
@@ -79,6 +80,23 @@ impl Builder {
     /// `source`, but for the escapes, which are [`Source::Escape`].
     pub(super) fn put(&mut self, text: &str, source: Source) {
         self.walk(text, || source);
+    }
+
+    /// Put `text` on rows of its own from row `first` down, as
+    /// [`Builder::put`] does, and return the rows it took. Empty `text`
+    /// takes none and leaves the walk where it is.
+    ///
+    /// For what is drawn below everything before it whatever column that
+    /// ended on, as the status line is below the buffer.
+    pub(super) fn put_rows(&mut self, first: u16, text: &str, source: Source) -> Range<u16> {
+        if text.is_empty() {
+            return first..first;
+        }
+        self.row = first;
+        self.col = 0;
+        self.ensure_row(first);
+        self.put(text, source);
+        first..self.row.saturating_add(1)
     }
 
     /// Append buffer `text` that arrives as it is drawn, like
@@ -184,12 +202,18 @@ impl Builder {
     ///
     /// The cursor's row is opened if no grapheme reached it, as after a
     /// filled row, so [`Frame::cursor`] always names a row that exists.
+    ///
+    /// All its rows are the block's: the status line and the footer take
+    /// none, until the layout says which they put.
     pub(super) fn frame(mut self, cursor: Position, prompt_rows: u16) -> Frame {
         self.ensure_row(cursor.row);
+        let height = u16::try_from(self.rows.len()).unwrap_or(u16::MAX);
         Frame {
             rows: self.rows,
             cursor,
             prompt_rows,
+            status: height..height,
+            footer: height..height,
         }
     }
 

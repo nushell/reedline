@@ -114,6 +114,8 @@ impl Painter {
             before,
             after,
             hint: lines.hint,
+            status: "",
+            footer: "",
             width: self.screen_width(),
         };
 
