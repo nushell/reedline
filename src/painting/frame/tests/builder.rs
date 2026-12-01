@@ -44,10 +44,127 @@ fn a_newline_breaks_the_row_and_takes_one_index(#[case] text: &str) {
     builder.put_buffer(text, &mut index);
     let frame = builder.frame(Position { row: 1, col: 2 }, 1);
     assert_eq!(texts(&frame), ["ab", "cd"]);
-    assert_eq!(indices(&frame.rows[0]), [Some(0), Some(1)]);
-    // The newline is index 2 and has no cell.
+    // The newline is index 2. Its cell ends the row it breaks and draws
+    // nothing there.
+    assert_eq!(indices(&frame.rows[0]), [Some(0), Some(1), Some(2)]);
+    assert_eq!(frame.rows[0].cells[2].width, 0);
+    assert_eq!(frame.rows[0].width(), 2);
     assert_eq!(indices(&frame.rows[1]), [Some(3), Some(4)]);
     assert_eq!(index, 5);
+}
+
+#[test]
+fn a_newline_of_prompt_text_leaves_no_cell() {
+    let frame = build("a\nb");
+    assert_eq!(texts(&frame), ["a", "b"]);
+    assert_eq!(frame.rows[0].cells.len(), 1);
+}
+
+/// `text` put as the editor holds it into a builder of width 10.
+fn build_raw(text: &str) -> Frame {
+    let mut builder = Builder::new(10);
+    let mut index = 0;
+    builder.put_raw(text, &mut index);
+    let cursor = builder.position();
+    builder.frame(cursor, 1)
+}
+
+/// A control character is drawn as its caret form, and both halves are that
+/// one character: a click on either finds it and nothing after it drifts.
+#[rstest]
+#[case::ctrl_a("a\x01b", "a^Ab", &[0, 1, 1, 2])]
+#[case::del("\x7fb", "^?b", &[0, 0, 1])]
+#[case::a_lone_carriage_return("a\rb", "a^Mb", &[0, 1, 1, 2])]
+#[case::c1("\u{9b}b", "M-^[b", &[0, 0, 0, 0, 1])]
+#[case::two_in_a_row("\x01\x02", "^A^B", &[0, 0, 1, 1])]
+fn every_cell_of_a_caret_form_carries_the_characters_index(
+    #[case] text: &str,
+    #[case] drawn: &str,
+    #[case] expected: &[usize],
+) {
+    let frame = build_raw(text);
+    assert_eq!(texts(&frame), [drawn]);
+    let expected: Vec<_> = expected.iter().copied().map(Some).collect();
+    assert_eq!(indices(&frame.rows[0]), expected);
+}
+
+/// Raw text holds no escape sequences: an `ESC` in it is the buffer's, and
+/// is shown, never sent.
+#[test]
+fn an_escape_character_of_the_buffer_is_drawn_and_not_kept_as_a_sequence() {
+    let frame = build_raw("\x1b[2Kx");
+    assert_eq!(texts(&frame), ["^[[2Kx"]);
+    assert_eq!(
+        indices(&frame.rows[0]),
+        [Some(0), Some(0), Some(1), Some(2), Some(3), Some(4)]
+    );
+    assert!(frame.rows[0].cells.iter().all(|cell| cell.width == 1));
+}
+
+#[test]
+fn a_caret_form_wraps_like_the_text_it_is_drawn_as() {
+    let mut builder = Builder::new(4);
+    let mut index = 0;
+    builder.put_raw("abc\x01d", &mut index);
+    let frame = builder.frame(Position { row: 1, col: 2 }, 1);
+    assert_eq!(texts(&frame), ["abc^", "Ad"]);
+    assert_eq!(indices(&frame.rows[1]), [Some(3), Some(4)]);
+}
+
+#[rstest]
+#[case::lf("ab\ncd")]
+#[case::crlf("ab\r\ncd")]
+fn a_raw_line_break_is_one_grapheme_with_a_cell_of_no_width(#[case] text: &str) {
+    let frame = build_raw(text);
+    assert_eq!(texts(&frame), ["ab", "cd"]);
+    assert_eq!(indices(&frame.rows[0]), [Some(0), Some(1), Some(2)]);
+    assert_eq!(frame.rows[0].width(), 2);
+    assert_eq!(indices(&frame.rows[1]), [Some(3), Some(4)]);
+}
+
+#[test]
+fn a_raw_tab_is_its_blanks_under_one_index() {
+    let frame = build_raw("a\tb");
+    assert_eq!(texts(&frame), ["a       b"]);
+    assert_eq!(indices(&frame.rows[0])[1..8], [Some(1); 7]);
+    assert_eq!(indices(&frame.rows[0])[8], Some(2));
+}
+
+/// The cell of a newline that shows is a blank one column wide, drawn on
+/// the row the newline ends; without, it takes no column. Either way it is
+/// the newline's one cell.
+#[rstest]
+#[case::shown(true, "ab ", 3)]
+#[case::not_shown(false, "ab", 2)]
+fn a_newline_cell_takes_the_newlines_index(
+    #[case] shown: bool,
+    #[case] drawn: &str,
+    #[case] width: u16,
+) {
+    let mut builder = Builder::new(10);
+    let mut index = 0;
+    builder.put_raw("ab", &mut index);
+    builder.newline_cell(&mut index, shown);
+    builder.newline();
+    builder.put_raw("c", &mut index);
+    let frame = builder.frame(Position { row: 1, col: 1 }, 1);
+    assert_eq!(texts(&frame), [drawn, "c"]);
+    assert_eq!(indices(&frame.rows[0]), [Some(0), Some(1), Some(2)]);
+    assert_eq!(frame.rows[0].width(), width);
+    assert_eq!(indices(&frame.rows[1]), [Some(3)]);
+}
+
+#[test]
+fn the_end_of_the_buffer_is_a_cell_of_no_width_where_the_walk_stands() {
+    let mut builder = Builder::new(4);
+    let mut index = 0;
+    builder.put_raw("abcd", &mut index);
+    builder.buffer_end();
+    let frame = builder.frame(Position { row: 1, col: 0 }, 1);
+    // On the filled row, not the one a next grapheme would open.
+    let end = frame.rows[0].cells.last().expect("the end cell");
+    assert_eq!((end.source, end.width), (Source::BufferEnd, 0));
+    assert!(frame.rows[1].cells.is_empty());
 }
 
 #[test]

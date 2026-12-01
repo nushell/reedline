@@ -1,3 +1,4 @@
+use super::frame::{BufferText, Span};
 use super::utils::{
     escape_control, escape_control_keep_sgr, estimate_required_lines, expand_tabs, line_width,
     resolve_wrap, wrap_position,
@@ -35,10 +36,11 @@ pub(crate) struct PromptLines<'prompt> {
     /// The frame layout draws it after each newline of
     /// [`Self::frame_buffer`].
     pub(crate) continuation: Cow<'prompt, str>,
-    /// The buffer around the cursor with bare newlines, for the frame
-    /// layout, when `before_cursor` and `after_cursor` have the
-    /// continuation drawn into them. See [`Self::frame_buffer`].
-    pub(crate) bare_buffer: Option<(&'prompt str, &'prompt str)>,
+    /// The buffer around the cursor as the editor holds it, in styled runs,
+    /// for the frame layout: `before_cursor` and `after_cursor` have the
+    /// continuation drawn into them and their control characters escaped,
+    /// so their graphemes are not the buffer's. See [`Self::frame_buffer`].
+    pub(crate) bare_buffer: Option<(&'prompt [Span], &'prompt [Span])>,
 }
 
 impl<'prompt> PromptLines<'prompt> {
@@ -82,7 +84,11 @@ impl<'prompt> PromptLines<'prompt> {
 
     /// Set the buffer the frame layout draws, rendered without the
     /// continuation. See [`Self::frame_buffer`].
-    pub(crate) fn with_bare_buffer(mut self, before: &'prompt str, after: &'prompt str) -> Self {
+    pub(crate) fn with_bare_buffer(
+        mut self,
+        before: &'prompt [Span],
+        after: &'prompt [Span],
+    ) -> Self {
         self.bare_buffer = Some((before, after));
         self
     }
@@ -90,11 +96,17 @@ impl<'prompt> PromptLines<'prompt> {
     /// The buffer before and after the cursor with bare newlines, for the
     /// frame layout to put the continuation after.
     ///
-    /// Without [`Self::with_bare_buffer`], `before_cursor` and `after_cursor`
-    /// themselves, as history search draws its match with no continuation.
-    pub(crate) fn frame_buffer(&self) -> (&str, &str) {
-        self.bare_buffer
-            .unwrap_or((self.before_cursor, self.after_cursor))
+    /// The editor's own text in styled runs where [`Self::with_bare_buffer`]
+    /// set it. Without, `before_cursor` and `after_cursor` themselves, drawn
+    /// already, as history search hands over its match.
+    pub(crate) fn frame_buffer(&self) -> (BufferText<'_>, BufferText<'_>) {
+        match self.bare_buffer {
+            Some((before, after)) => (BufferText::Spans(before), BufferText::Spans(after)),
+            None => (
+                BufferText::Drawn(self.before_cursor),
+                BufferText::Drawn(self.after_cursor),
+            ),
+        }
     }
 
     /// Set the status line drawn below the buffer. See [`Self::status`].

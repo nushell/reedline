@@ -3,7 +3,7 @@
 //! plain arithmetic, tested as such at the end.
 
 use crate::painting::frame::grid::Frame;
-use crate::painting::frame::layout::{layout, LayoutInput};
+use crate::painting::frame::layout::{layout, BufferText, LayoutInput};
 use crate::painting::frame::write::{make_room, write_frame, Room};
 use crate::painting::test_screen::TestScreen;
 use pretty_assertions::assert_eq;
@@ -28,8 +28,8 @@ fn prompt_input<'a>(before: &'a str, after: &'a str, width: u16) -> LayoutInput<
         prompt_left: "",
         indicator: "> ",
         continuation: "",
-        before,
-        after,
+        before: BufferText::Drawn(before),
+        after: BufferText::Drawn(after),
         hint: "",
         width,
     }

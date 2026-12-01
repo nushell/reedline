@@ -4,10 +4,8 @@ use crate::core_editor::{ensure_grapheme_boundary_next, ensure_grapheme_boundary
 use crate::terminal_extensions::semantic_prompt::{PromptKind, SemanticPromptMarkers};
 use crate::Prompt;
 
+use super::frame::Span;
 use super::utils::{escape_control, strip_ansi};
-
-/// The continuation drawn after each newline, styled, or none.
-type Continuation<'a> = Option<(&'a Style, &'a str)>;
 
 /// A representation of a buffer with styling, used for doing syntax highlighting
 #[derive(Clone)]
@@ -83,56 +81,46 @@ impl StyledText {
         use_ansi_coloring: bool,
         semantic_markers: Option<&dyn SemanticPromptMarkers>,
     ) -> (String, String) {
-        let prompt_style = Style::new().fg(prompt.get_prompt_multiline_color());
-        let continuation = format_continuation(
-            &prompt.render_prompt_multiline_indicator(),
-            semantic_markers,
-        );
-        self.split_rendered(
-            insertion_point,
-            Some((&prompt_style, &continuation)),
-            use_ansi_coloring,
-        )
-    }
-
-    /// As [`StyledText::render_around_insertion_point`], with every newline
-    /// left bare: no continuation prompt and no semantic markers.
-    ///
-    /// For the frame layout, which draws the continuation itself, so that it
-    /// stays out of the buffer's grapheme count.
-    pub(crate) fn render_buffer_around(
-        &self,
-        insertion_point: usize,
-        use_ansi_coloring: bool,
-    ) -> (String, String) {
-        self.split_rendered(insertion_point, None, use_ansi_coloring)
-    }
-
-    /// Render the buffer split at `insertion_point`, with `continuation`
-    /// after each newline.
-    fn split_rendered(
-        &self,
-        insertion_point: usize,
-        continuation: Continuation<'_>,
-        use_ansi_coloring: bool,
-    ) -> (String, String) {
         let mut current_idx = 0;
         let mut left_string = String::new();
         let mut right_string = String::new();
 
+        let multiline_prompt = prompt.render_prompt_multiline_indicator();
+        let prompt_style = Style::new().fg(prompt.get_prompt_multiline_color());
+
         for pair in &self.buffer {
             if current_idx >= insertion_point {
-                right_string.push_str(&render_pair(pair, continuation));
+                right_string.push_str(&render_as_string(
+                    pair,
+                    &prompt_style,
+                    &multiline_prompt,
+                    semantic_markers,
+                ));
             } else if pair.1.len() + current_idx <= insertion_point {
-                left_string.push_str(&render_pair(pair, continuation));
+                left_string.push_str(&render_as_string(
+                    pair,
+                    &prompt_style,
+                    &multiline_prompt,
+                    semantic_markers,
+                ));
             } else if pair.1.len() + current_idx > insertion_point {
                 let offset = insertion_point - current_idx;
 
                 let left_side = pair.1[..offset].to_string();
                 let right_side = pair.1[offset..].to_string();
 
-                left_string.push_str(&render_pair(&(pair.0, left_side), continuation));
-                right_string.push_str(&render_pair(&(pair.0, right_side), continuation));
+                left_string.push_str(&render_as_string(
+                    &(pair.0, left_side),
+                    &prompt_style,
+                    &multiline_prompt,
+                    semantic_markers,
+                ));
+                right_string.push_str(&render_as_string(
+                    &(pair.0, right_side),
+                    &prompt_style,
+                    &multiline_prompt,
+                    semantic_markers,
+                ));
             }
             current_idx += pair.1.len();
         }
@@ -142,6 +130,55 @@ impl StyledText {
         } else {
             (strip_ansi(&left_string), strip_ansi(&right_string))
         }
+    }
+
+    /// The buffer around `insertion_point` as styled runs of its own text,
+    /// split where [`StyledText::render_around_insertion_point`] splits it.
+    ///
+    /// For the frame layout, which draws what that render writes into the
+    /// string itself: the continuation after each newline, the caret form
+    /// of a control character and the blank a selected newline shows on.
+    /// Left to the layout, none of them is counted as a grapheme of the
+    /// buffer, and the text of a run is the editor's, byte for byte.
+    ///
+    /// The style reaches the layout as the escapes [`Style::paint`] would
+    /// write around each line, none without `use_ansi_coloring`.
+    /// [`Span::newline_shows`] is the one thing a style says besides. It
+    /// holds without coloring too, as the blank is drawn without it.
+    pub(crate) fn render_buffer_around(
+        &self,
+        insertion_point: usize,
+        use_ansi_coloring: bool,
+    ) -> (Vec<Span>, Vec<Span>) {
+        let span = |style: &Style, text: &str| {
+            let (prefix, suffix) = if use_ansi_coloring {
+                (style.prefix().to_string(), style.suffix().to_string())
+            } else {
+                (String::new(), String::new())
+            };
+            Span {
+                prefix,
+                text: text.to_string(),
+                suffix,
+                newline_shows: shows_on_a_blank_cell(style),
+            }
+        };
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        let mut start = 0;
+        for (style, text) in &self.buffer {
+            let end = start + text.len();
+            if start >= insertion_point {
+                after.push(span(style, text));
+            } else if end <= insertion_point {
+                before.push(span(style, text));
+            } else {
+                let (left, right) = text.split_at(insertion_point - start);
+                before.push(span(style, left));
+                after.push(span(style, right));
+            }
+            start = end;
+        }
+        (before, after)
     }
 
     /// Apply the ANSI style formatting to the full string.
@@ -222,21 +259,14 @@ pub(crate) fn continue_hint_lines(
     hint.replace('\n', &continuation)
 }
 
-#[cfg(test)]
 fn render_as_string(
     renderable: &(Style, String),
     prompt_style: &Style,
     multiline_prompt: &str,
     semantic_markers: Option<&dyn SemanticPromptMarkers>,
 ) -> String {
-    let continuation = format_continuation(multiline_prompt, semantic_markers);
-    render_pair(renderable, Some((prompt_style, &continuation)))
-}
-
-/// Render one styled pair, with `continuation` in place of each newline, or
-/// the newline itself without one.
-fn render_pair(renderable: &(Style, String), continuation: Continuation<'_>) -> String {
     let mut rendered = String::new();
+    let formatted_multiline_prompt = format_continuation(multiline_prompt, semantic_markers);
 
     // `split` consumes the `\n`, so a terminator has no glyph left to carry the
     // style and a selection covering it paints nothing. Every piece but the last
@@ -270,11 +300,7 @@ fn render_pair(renderable: &(Style, String), continuation: Continuation<'_>) -> 
         }
 
         if terminated {
-            match continuation {
-                // Starts with the newline, see `format_continuation`.
-                Some((style, text)) => rendered.push_str(&style.paint(text).to_string()),
-                None => rendered.push('\n'),
-            }
+            rendered.push_str(&prompt_style.paint(&formatted_multiline_prompt).to_string());
         }
     }
     rendered
@@ -503,19 +529,48 @@ mod test {
         }
     }
 
-    #[rstest]
-    #[case::lf("ab\ncd")]
-    #[case::crlf("ab\r\ncd")]
-    fn the_buffer_alone_keeps_its_newlines_bare(#[case] text: &str) {
-        let styled = StyledText {
-            buffer: vec![(Style::new(), text.into())],
+    /// What the frame layout gets: the editor's own text, with nothing drawn
+    /// into it. The continuation, the caret form of the `^A` and the blank
+    /// of the selected newline are the layout's to draw, so none of them
+    /// can be taken for a grapheme of the buffer.
+    #[test]
+    fn the_runs_for_the_frame_hold_the_buffer_as_the_editor_has_it() {
+        let sel = Style::new().reverse();
+        let mut styled = StyledText {
+            buffer: vec![(Style::new(), "a\x01 \r\nb".into())],
         };
-        // The cursor after the newline, so the split leaves it whole.
-        let point = text.find('c').unwrap();
+        styled.style_range(2, 5, sel);
+
+        let (before, after) = styled.render_buffer_around(3, true);
+
+        let texts = |spans: &[super::Span]| -> Vec<String> {
+            spans.iter().map(|span| span.text.clone()).collect()
+        };
+        assert_eq!(texts(&before), ["a\x01", " "]);
+        assert_eq!(texts(&after), ["\r\n", "b"]);
+        // Only the selected run shows its newline, and it brings the escapes
+        // `paint` would write.
+        assert!(before[1].newline_shows && after[0].newline_shows);
+        assert!(!before[0].newline_shows && !after[1].newline_shows);
         assert_eq!(
-            styled.render_buffer_around(point, false),
-            ("ab\n".to_string(), "cd".to_string())
+            format!("{}x{}", after[0].prefix, after[0].suffix),
+            sel.paint("x").to_string()
         );
+        assert_eq!(before[0].prefix, "");
+    }
+
+    #[test]
+    fn without_coloring_the_runs_bring_no_escapes_but_still_show_a_newline() {
+        let styled = StyledText {
+            buffer: vec![(Style::new().reverse(), "a\nb".into())],
+        };
+
+        let (before, after) = styled.render_buffer_around(3, false);
+
+        assert!(after.is_empty());
+        assert_eq!(before[0].prefix, "");
+        assert_eq!(before[0].suffix, "");
+        assert!(before[0].newline_shows);
     }
 
     #[test]

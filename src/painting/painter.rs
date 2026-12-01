@@ -2435,6 +2435,12 @@ impl Painter {
     pub(crate) fn screen_rows_for_test(&mut self) -> Vec<String> {
         self.stdout.terminal_screen().rows()
     }
+
+    /// Where a [`W::screen`] terminal has its cursor, as `(column, row)`.
+    #[cfg(test)]
+    pub(crate) fn screen_cursor_for_test(&mut self) -> (u16, u16) {
+        self.stdout.terminal_screen().cursor()
+    }
 }
 
 mod frame;

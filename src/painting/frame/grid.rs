@@ -50,6 +50,10 @@ pub(crate) enum Source {
     /// highlighted and CRLF-coerced, so its bytes are no longer the
     /// editor's, but its graphemes are.
     Buffer(usize),
+    /// The end of the buffer: a cell of no width after its last grapheme,
+    /// which is what a click past the end of the last line finds, and all
+    /// there is to find while the buffer is empty.
+    BufferEnd,
     /// The hint after the buffer. A click on it means the end of the buffer.
     Hint,
     /// An escape sequence kept where it was written, whichever text it was

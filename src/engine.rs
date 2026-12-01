@@ -3644,7 +3644,7 @@ impl Reedline {
         };
         let lines = match &bare_buffer {
             // Drawn in place of the closers, as above.
-            Some((before, _)) if hint_replaces_closers => lines.with_bare_buffer(before, ""),
+            Some((before, _)) if hint_replaces_closers => lines.with_bare_buffer(before, &[]),
             Some((before, after)) => lines.with_bare_buffer(before, after),
             None => lines,
         };
@@ -3962,6 +3962,9 @@ fn closer_offsets_for_hint(
             });
     sound.then_some(offsets)
 }
+
+#[cfg(test)]
+mod frame_tests;
 
 #[cfg(test)]
 mod tests {

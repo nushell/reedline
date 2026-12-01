@@ -9,10 +9,11 @@ use crate::painting::{
         grid::{Cell, Position, Source},
         token::{tokens, Token},
     },
-    utils::{advance_grapheme, TAB_STOP},
+    utils::{advance_grapheme, escape_control, TAB_STOP},
 };
 
 use super::grid::{Frame, Row};
+use unicode_segmentation::UnicodeSegmentation;
 
 /// Lays text out into rows of `width` columns, one `put` at a time.
 ///
@@ -80,17 +81,78 @@ impl Builder {
         self.walk(text, || source);
     }
 
-    /// Append buffer `text`, like [`Builder::put`], with each grapheme
-    /// tagged the next [`Source::Buffer`] index.
+    /// Append buffer `text` that arrives as it is drawn, like
+    /// [`Builder::put`], with each grapheme tagged the next
+    /// [`Source::Buffer`] index.
     ///
     /// `index` is left past the last one, so a later call numbers on from
-    /// there. A newline takes an index but no cell, thus a click maps past
-    /// it; an escape takes a cell but no index, thus it shifts no click; a
-    /// tab takes one index for all its blanks, see [`Builder::tab`].
+    /// there. A newline takes an index and a cell of no width, see
+    /// [`Builder::newline_cell`]; an escape takes a cell but no index, thus
+    /// it shifts no click; a tab takes one index for all its blanks, see
+    /// [`Builder::tab`].
+    ///
+    /// The indices are the editor's only while every grapheme of the buffer
+    /// is drawn as itself. Text holding control characters has to come
+    /// through [`Builder::put_raw`].
     pub(super) fn put_buffer(&mut self, text: &str, index: &mut usize) {
         self.walk(text, || {
             Source::Buffer(std::mem::replace(index, *index + 1))
         });
+    }
+
+    /// Append buffer `text` as the editor holds it, each grapheme tagged
+    /// the next [`Source::Buffer`] index, and `index` left past the last.
+    ///
+    /// Nothing in `text` is an escape sequence. A control character is
+    /// drawn in caret notation, as [`escape_control`] shows it (`^A`,
+    /// `^[`, `M-^X`), and every cell of that form carries the character's
+    /// one index: a click on either half finds the character, and the
+    /// text after it keeps its own count. A tab is its blanks, see
+    /// [`Builder::tab`].
+    ///
+    /// A line break in `text` is drawn as [`Builder::newline_cell`] without
+    /// a visible cell. A caller with more to say about a break, as the
+    /// layout has, puts the text line by line.
+    pub(super) fn put_raw(&mut self, text: &str, index: &mut usize) {
+        for grapheme in text.graphemes(true) {
+            match grapheme {
+                "\n" | "\r\n" => {
+                    self.newline_cell(index, false);
+                    self.newline();
+                }
+                "\t" => self.tab(Source::Buffer(std::mem::replace(index, *index + 1))),
+                _ => {
+                    let source = Source::Buffer(std::mem::replace(index, *index + 1));
+                    for shown in escape_control(grapheme).graphemes(true) {
+                        self.glyph(shown, source);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Draw the cell of a buffer newline on the row the newline ends, with
+    /// the next [`Source::Buffer`] index, without starting the next row.
+    ///
+    /// A newline draws nothing, but it is a place in the buffer: the end of
+    /// its line. Its cell is what a click past the end of the line finds,
+    /// and on an empty line the only buffer cell there is. It has no width,
+    /// unless `shown`: then it is the blank a selection over the newline
+    /// shows on, one column wide like any blank. Either way it is the one
+    /// cell of that newline.
+    pub(super) fn newline_cell(&mut self, index: &mut usize, shown: bool) {
+        let source = Source::Buffer(std::mem::replace(index, *index + 1));
+        if shown {
+            self.glyph(" ", source);
+        } else {
+            self.mark(source);
+        }
+    }
+
+    /// Mark the end of the buffer where the walk stands, as a cell of no
+    /// width tagged [`Source::BufferEnd`].
+    pub(super) fn buffer_end(&mut self) {
+        self.mark(Source::BufferEnd);
     }
 
     /// The walk behind [`Builder::put`] and [`Builder::put_buffer`]:
@@ -102,7 +164,14 @@ impl Builder {
                 Token::Grapheme(g) => {
                     let source = source();
                     match g {
-                        "\n" | "\r\n" => self.newline(),
+                        "\n" | "\r\n" => {
+                            // Only a newline of the buffer is a place a
+                            // click can mean.
+                            if matches!(source, Source::Buffer(_)) {
+                                self.mark(source);
+                            }
+                            self.newline();
+                        }
                         "\t" => self.tab(source),
                         _ => self.glyph(g, source),
                     }
@@ -161,12 +230,24 @@ impl Builder {
     /// the frame writes the bytes in the order the terminal would have
     /// read them. A sequence that arrives while a wrap is owed stays on the
     /// filled row, where the terminal's cursor still is.
-    fn escape(&mut self, seq: &str) {
+    pub(super) fn escape(&mut self, seq: &str) {
         self.ensure_row(self.row);
         self.rows[self.row as usize].cells.push(Cell {
             grapheme: String::from(seq),
             width: 0,
             source: Source::Escape,
+        });
+    }
+
+    /// Leave a cell that draws nothing and takes no column on the row the
+    /// walk stands on, tagged `source`: a place a click can resolve to
+    /// where there is no glyph. Like an escape it stays on a filled row.
+    fn mark(&mut self, source: Source) {
+        self.ensure_row(self.row);
+        self.rows[self.row as usize].cells.push(Cell {
+            grapheme: String::new(),
+            width: 0,
+            source,
         });
     }
 
@@ -178,7 +259,7 @@ impl Builder {
     }
 
     /// Start the next row, opening it even if nothing is drawn on it.
-    fn newline(&mut self) {
+    pub(super) fn newline(&mut self) {
         self.col = 0;
         self.row = self.row.saturating_add(1);
         self.ensure_row(self.row);

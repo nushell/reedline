@@ -1,6 +1,6 @@
 use super::{indices, sources, texts};
 use crate::painting::frame::grid::{Frame, Position, Source};
-use crate::painting::frame::layout::{layout, LayoutInput};
+use crate::painting::frame::layout::{layout, BufferText, LayoutInput, Span};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
@@ -10,8 +10,8 @@ fn input<'a>(before: &'a str, after: &'a str) -> LayoutInput<'a> {
         prompt_left: "",
         indicator: "> ",
         continuation: ": ",
-        before,
-        after,
+        before: BufferText::Drawn(before),
+        after: BufferText::Drawn(after),
         hint: "",
         width: 10,
     }
@@ -28,7 +28,7 @@ fn the_cursor_sits_between_before_and_after() {
     assert_eq!(frame.cursor, Position { row: 0, col: 4 });
     assert_eq!(
         indices(&frame.rows[0]),
-        [None, None, Some(0), Some(1), Some(2), Some(3)]
+        [None, None, Some(0), Some(1), Some(2), Some(3), None]
     );
     assert_eq!(frame.prompt_rows, 1);
 }
@@ -80,8 +80,9 @@ fn the_continuation_follows_each_newline_and_takes_no_index(
 ) {
     let frame = laid_out(before, after);
     assert_eq!(texts(&frame), ["> a", ": b"]);
-    // The newline is index 1, thus `b` is 2 and not 4.
-    assert_eq!(indices(&frame.rows[1]), [None, None, Some(2)]);
+    // The newline is index 1, thus `b` is 2 and not 4. The end of the
+    // buffer follows it, with no index.
+    assert_eq!(indices(&frame.rows[1]), [None, None, Some(2), None]);
 }
 
 #[test]
@@ -95,8 +96,13 @@ fn a_cursor_on_an_empty_line_sits_after_the_continuation() {
 fn the_index_runs_on_from_before_into_after_across_lines() {
     let frame = laid_out("a\nb", "c\nd");
     assert_eq!(texts(&frame), ["> a", ": bc", ": d"]);
-    assert_eq!(indices(&frame.rows[1]), [None, None, Some(2), Some(3)]);
-    assert_eq!(indices(&frame.rows[2]), [None, None, Some(5)]);
+    // Each row but the last ends in its newline's cell.
+    assert_eq!(indices(&frame.rows[0]), [None, None, Some(0), Some(1)]);
+    assert_eq!(
+        indices(&frame.rows[1]),
+        [None, None, Some(2), Some(3), Some(4)]
+    );
+    assert_eq!(indices(&frame.rows[2]), [None, None, Some(5), None]);
 }
 
 #[test]
@@ -108,7 +114,7 @@ fn the_hint_follows_the_buffer_and_takes_no_index() {
     assert_eq!(texts(&frame), ["> abcd"]);
     assert_eq!(
         indices(&frame.rows[0]),
-        [None, None, Some(0), Some(1), None, None]
+        [None, None, Some(0), Some(1), None, None, None]
     );
     // The hint does not move the cursor.
     assert_eq!(frame.cursor, Position { row: 0, col: 4 });
@@ -118,7 +124,7 @@ fn the_hint_follows_the_buffer_and_takes_no_index() {
 /// of the paint has to tag its own cells and no other's.
 #[test]
 fn every_part_tags_its_cells_with_where_they_come_from() {
-    use Source::{Buffer, Continuation, Hint, Indicator, Prompt};
+    use Source::{Buffer, BufferEnd, Continuation, Hint, Indicator, Prompt};
     let frame = layout(&LayoutInput {
         prompt_left: "~ ",
         hint: "h",
@@ -127,11 +133,121 @@ fn every_part_tags_its_cells_with_where_they_come_from() {
     assert_eq!(texts(&frame), ["~ > a", ": bh"]);
     assert_eq!(
         sources(&frame.rows[0]),
-        [Prompt, Prompt, Indicator, Indicator, Buffer(0)]
+        [Prompt, Prompt, Indicator, Indicator, Buffer(0), Buffer(1)]
     );
     assert_eq!(
         sources(&frame.rows[1]),
-        [Continuation, Continuation, Buffer(2), Hint]
+        [Continuation, Continuation, Buffer(2), BufferEnd, Hint]
+    );
+}
+
+/// The editor's text in one plain run.
+fn plain(text: &str) -> Span {
+    Span {
+        text: text.into(),
+        ..Span::default()
+    }
+}
+
+/// `text` as a selected run: styled, and showing its newlines.
+fn selected(text: &str) -> Span {
+    Span {
+        prefix: "\x1b[7m".into(),
+        text: text.into(),
+        suffix: "\x1b[0m".into(),
+        newline_shows: true,
+    }
+}
+
+/// `before` and `after` as runs of the editor's text, under [`input`].
+fn laid_out_runs(before: &[Span], after: &[Span]) -> Frame {
+    layout(&LayoutInput {
+        before: BufferText::Spans(before),
+        after: BufferText::Spans(after),
+        ..input("", "")
+    })
+}
+
+/// An empty line holds only the continuation, which is no place in the
+/// buffer. The newline that ends it is, and its cell is there to be found.
+#[test]
+fn an_empty_line_holds_the_cell_of_the_newline_that_ends_it() {
+    use Source::{Buffer, BufferEnd, Continuation};
+    let frame = laid_out_runs(&[plain("a\n\nb")], &[]);
+    assert_eq!(texts(&frame), ["> a", ": ", ": b"]);
+    assert_eq!(
+        sources(&frame.rows[1]),
+        [Continuation, Continuation, Buffer(2)]
+    );
+    assert_eq!(
+        sources(&frame.rows[2]),
+        [Continuation, Continuation, Buffer(3), BufferEnd]
+    );
+}
+
+/// The blank a selected newline shows on is the newline's cell: it takes
+/// the newline's index and the newline no second one, so the line after
+/// counts on from it.
+#[test]
+fn the_blank_of_a_selected_newline_is_the_newlines_one_cell() {
+    let frame = laid_out_runs(&[plain("ab"), selected("\n"), plain("c")], &[]);
+    assert_eq!(texts(&frame), ["> ab\x1b[7m \x1b[0m", ": c"]);
+    assert_eq!(
+        indices(&frame.rows[0]),
+        [None, None, Some(0), Some(1), None, Some(2), None]
+    );
+    assert_eq!(frame.rows[0].cells[5].width, 1);
+    assert_eq!(indices(&frame.rows[1]), [None, None, Some(3), None]);
+}
+
+/// A space the buffer holds before a selected newline is a grapheme of its
+/// own, and never taken for the newline's blank.
+#[test]
+fn a_trailing_space_of_the_buffer_keeps_its_own_index() {
+    let frame = laid_out_runs(&[selected("a \nb")], &[]);
+    assert_eq!(texts(&frame), ["> \x1b[7ma  \x1b[0m", ": \x1b[7mb\x1b[0m"]);
+    assert_eq!(
+        indices(&frame.rows[0]),
+        [None, None, None, Some(0), Some(1), Some(2), None]
+    );
+    assert_eq!(
+        indices(&frame.rows[1]),
+        [None, None, None, Some(3), None, None]
+    );
+}
+
+/// The style is closed before the line break and opened again after the
+/// continuation, so it never colors the continuation.
+#[test]
+fn a_styled_run_over_two_lines_is_styled_line_by_line() {
+    let run = Span {
+        newline_shows: false,
+        ..selected("a\nb")
+    };
+    let frame = laid_out_runs(&[run], &[]);
+    assert_eq!(texts(&frame), ["> \x1b[7ma\x1b[0m", ": \x1b[7mb\x1b[0m"]);
+}
+
+/// The indices are the editor's whatever the text is drawn as: the caret
+/// form of a control character is one grapheme, as is a CRLF.
+#[test]
+fn runs_count_the_graphemes_the_editor_holds() {
+    let frame = laid_out_runs(&[plain("a\x01b\r\n")], &[plain("c")]);
+    assert_eq!(texts(&frame), ["> a^Ab", ": c"]);
+    assert_eq!(
+        indices(&frame.rows[0]),
+        [None, None, Some(0), Some(1), Some(1), Some(2), Some(3)]
+    );
+    assert_eq!(indices(&frame.rows[1]), [None, None, Some(4), None]);
+    assert_eq!(frame.cursor, Position { row: 1, col: 2 });
+}
+
+#[test]
+fn an_empty_buffer_still_has_its_end_after_the_prompt() {
+    let frame = laid_out("", "");
+    assert_eq!(
+        sources(&frame.rows[0]),
+        [Source::Indicator, Source::Indicator, Source::BufferEnd]
     );
 }
 
@@ -150,6 +266,7 @@ fn an_escape_is_tagged_as_one_whichever_part_it_is_in() {
             Source::Escape,
             Source::Escape,
             Source::Buffer(0),
+            Source::BufferEnd,
             Source::Escape,
             Source::Hint
         ]
