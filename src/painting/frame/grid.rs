@@ -22,7 +22,7 @@ pub(crate) struct Position {
     pub(crate) col: u16,
 }
 
-/// One grapheme on screen.
+/// One grapheme on screen, or one of the blanks a tab is drawn as.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct Cell {
     /// What is drawn. Owned, since a frame is kept after the strings it was
@@ -33,6 +33,9 @@ pub(super) struct Cell {
     /// Which grapheme of the editing buffer this is, counted from the start
     /// of the buffer, newlines included. `None` for everything that is not
     /// buffer text: prompt, hint, padding, menu.
+    ///
+    /// Not one cell per index: a grapheme drawn as several cells gives each
+    /// of them its index, as a tab does with its blanks.
     ///
     /// Not drawn. It is there so a mouse click on this cell can be turned
     /// into a cursor position. A count of graphemes and not a byte offset:

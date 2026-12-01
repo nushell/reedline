@@ -124,3 +124,77 @@ fn a_prompt_ending_in_a_newline_puts_the_buffer_on_its_own_row() {
     assert_eq!(cursor, Position { row: 1, col: 1 });
     assert_eq!(indices(&frame.rows[1]), [Some(0)]);
 }
+
+/// `text` put as buffer text into a builder of width 10, then the frame
+/// with the cursor wherever the walk stopped.
+fn build_buffer(text: &str) -> Frame {
+    let mut builder = Builder::new(10);
+    let mut index = 0;
+    builder.put(text, Some(&mut index));
+    let cursor = builder.position();
+    builder.frame(cursor, 1)
+}
+
+/// A tab is never a cell: a terminal draws nothing for one, and a row is as
+/// wide as its cells.
+#[rstest]
+#[case::from_the_first_column("\ta", "        a", 9)]
+#[case::mid_row("abc\td", "abc     d", 9)]
+#[case::one_column_short_of_a_stop("abcdefg\th", "abcdefg h", 9)]
+fn a_tab_is_the_blanks_up_to_the_next_stop(
+    #[case] text: &str,
+    #[case] row: &str,
+    #[case] width: u16,
+) {
+    let frame = build_buffer(text);
+    assert_eq!(texts(&frame), [row]);
+    assert_eq!(frame.rows[0].width(), width);
+    assert!(frame.rows[0].cells.iter().all(|cell| cell.grapheme != "\t"));
+}
+
+#[test]
+fn every_blank_of_a_tab_carries_the_tabs_index() {
+    let frame = build_buffer("a\tb");
+    let mut expected = vec![Some(0)];
+    expected.extend([Some(1); 7]);
+    expected.push(Some(2));
+    assert_eq!(indices(&frame.rows[0]), expected);
+    // A click on any of its columns finds the tab.
+    assert_eq!(frame.index_at(Position { row: 0, col: 4 }), Some(1));
+}
+
+#[test]
+fn a_tab_in_prompt_text_takes_no_index() {
+    let mut builder = Builder::new(10);
+    builder.put("a\t", None);
+    let frame = builder.frame(Position { row: 0, col: 8 }, 1);
+    assert_eq!(texts(&frame), ["a       "]);
+    assert_eq!(indices(&frame.rows[0]), [None; 8]);
+}
+
+/// The stops are counted on the screen row, so on the row a wrap opened
+/// they start over from its first column.
+#[test]
+fn a_tab_counts_its_stop_on_the_row_it_starts_on() {
+    let frame = build_buffer("abcdefghijkl\tm");
+    assert_eq!(texts(&frame), ["abcdefghij", "kl      m"]);
+    assert_eq!(frame.cursor, Position { row: 1, col: 9 });
+}
+
+#[test]
+fn a_tab_after_a_filled_row_starts_on_the_next_one() {
+    let frame = build_buffer("abcdefghij\tk");
+    assert_eq!(texts(&frame), ["abcdefghij", "        k"]);
+    assert_eq!(indices(&frame.rows[1])[..8], [Some(10); 8]);
+}
+
+/// A terminal would stop the tab on the last column. The blanks wrap like
+/// text instead, and all of them are still the one tab.
+#[test]
+fn a_tab_whose_stop_is_past_the_margin_wraps_its_blanks() {
+    let frame = build_buffer("abcdefghi\tj");
+    assert_eq!(texts(&frame), ["abcdefghi ", "      j"]);
+    assert_eq!(indices(&frame.rows[0])[9], Some(9));
+    assert_eq!(indices(&frame.rows[1])[..6], [Some(9); 6]);
+    assert_eq!(indices(&frame.rows[1])[6], Some(10));
+}

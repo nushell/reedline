@@ -9,7 +9,7 @@ use crate::painting::{
         grid::{Cell, Position},
         token::{tokens, Token},
     },
-    utils::advance_grapheme,
+    utils::{advance_grapheme, TAB_STOP},
 };
 
 use super::grid::{Frame, Row};
@@ -78,7 +78,8 @@ impl Builder {
     /// With `index`, each grapheme takes the next buffer index, and the
     /// counter is left past the last one, so a later `put` numbers on from
     /// there. A newline takes an index but no cell, thus a click maps past
-    /// it; an escape takes a cell but no index, thus it shifts no click.
+    /// it; an escape takes a cell but no index, thus it shifts no click; a
+    /// tab takes one index for all its blanks, see [`Builder::tab`].
     /// Without `index`, as for prompt text, no cell is buffer text.
     pub(super) fn put(&mut self, text: &str, mut index: Option<&mut usize>) {
         for token in tokens(text) {
@@ -88,6 +89,7 @@ impl Builder {
                     let at = index.as_deref_mut().map(|i| std::mem::replace(i, *i + 1));
                     match g {
                         "\n" | "\r\n" => self.newline(),
+                        "\t" => self.tab(at),
                         _ => self.glyph(g, at),
                     }
                 }
@@ -120,6 +122,22 @@ impl Builder {
         });
         self.row = row;
         self.col = col.saturating_add(width);
+    }
+
+    /// Draw a tab as the blanks that reach the next tab stop, counted on
+    /// the row it starts on.
+    ///
+    /// Never as a cell of its own. A terminal only moves its cursor for a
+    /// tab and draws nothing, which breaks the two things a frame relies
+    /// on: every cell draws over its columns, and a row is as wide as its
+    /// cells. Blanks keep both. They wrap at the margin like other text,
+    /// where a terminal would stop the tab on the last column. With `index`
+    /// each of them carries it, so a click anywhere on the tab finds it.
+    fn tab(&mut self, index: Option<usize>) {
+        let blanks = TAB_STOP - usize::from(self.position().col) % TAB_STOP;
+        for _ in 0..blanks {
+            self.glyph(" ", index);
+        }
     }
 
     /// Keep `seq` where it was written, as a cell of no width.

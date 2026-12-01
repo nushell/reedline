@@ -1135,3 +1135,68 @@ fn the_full_prompt_start_goes_out_once_per_prompt() {
     });
     assert_eq!(next_prompt, 1);
 }
+
+// Tabs. A terminal moves its cursor to the next stop for a tab and draws
+// nothing, so the frame lays a tab out as the blanks up to that stop.
+
+/// Text after a tab starts on the tab's stop, counted on the screen row, and
+/// the cursor is placed by the same count.
+#[rstest::rstest]
+#[case::in_the_buffer(30, ("> ", ""), ("a\tb", "c"), &["> a     bc"], (9, 0))]
+#[case::first_in_the_buffer(30, ("> ", ""), ("\ta", ""), &[">       a"], (9, 0))]
+#[case::on_a_stop(30, ("", ""), ("abcdefgh\ti", ""), &["abcdefgh        i"], (17, 0))]
+#[case::in_the_left_prompt(30, ("~\t", "> "), ("ls", ""), &["~       > ls"], (12, 0))]
+#[case::before_a_wrap(10, ("", ""), ("abcd\tefgh", ""), &["abcd    ef", "gh"], (2, 1))]
+#[case::on_a_wrapped_row(
+    10,
+    ("", ""),
+    ("abcdefghijkl\tm", ""),
+    &["abcdefghij", "kl      m"],
+    (9, 1)
+)]
+fn text_after_a_tab_starts_on_the_tabs_stop(
+    #[case] width: u16,
+    #[case] (left, indicator): (&'static str, &'static str),
+    #[case] (before, after): (&str, &str),
+    #[case] rows: &[&str],
+    #[case] cursor: (u16, u16),
+) {
+    let prompt = FixedPrompt::new(left, indicator);
+
+    let [streaming, frame] = both_painters(&[], (width, 6), &|s| s.paint(&prompt, before, after));
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame.0, rows);
+    assert_eq!(frame.1, cursor);
+}
+
+/// A row that now starts with a tab must lose what the paint before had
+/// there: the multiline indicators of a pasted block, once the transient
+/// prompt repaints it without them.
+#[test]
+fn a_tab_leaves_nothing_of_the_paint_before_under_it() {
+    let prompt = FixedPrompt::new("> ", "");
+
+    let [streaming, frame] = both_painters(&[], (30, 6), &|s| {
+        s.paint(&prompt, "def a [] {\n. \techo\n. }", "");
+        s.paint(&prompt, "def a [] {\n\techo\n}", "");
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame.0, ["> def a [] {", "        echo", "}"]);
+    assert_eq!(frame.1, (1, 2));
+}
+
+/// Where the next stop lies past the right margin the two painters differ,
+/// and each is pinned as it is. The streaming painter sends the tab, which a
+/// terminal stops on the last column, so the tab takes no column there and
+/// the text after it runs on. The frame wraps the tab's blanks like text.
+#[test]
+fn a_tab_whose_stop_is_past_the_margin_wraps_in_the_frame_only() {
+    let prompt = FixedPrompt::new("", "");
+
+    let [streaming, frame] = both_painters(&[], (10, 6), &|s| s.paint(&prompt, "abcdefghi\tj", ""));
+
+    assert_eq!(streaming, (vec!["abcdefghij".into()], (0, 1)));
+    assert_eq!(frame, (vec!["abcdefghi".into(), "      j".into()], (7, 1)));
+}
