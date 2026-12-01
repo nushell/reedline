@@ -1873,6 +1873,11 @@ impl Reedline {
         self.completion.release_selection();
         self.completion.note_edit(line, cursor);
         if self.completion.wants_answers() {
+            // A row selector picks from the list as it is.
+            if self.completion.is_open() && self.completion.follow_selector(line, cursor) {
+                self.ask_preview();
+                return;
+            }
             // What is shown fits the new line until its answer lands.
             self.completion.narrow(line, cursor);
             self.ask_completions(false);
@@ -11572,6 +11577,107 @@ mod tests {
         let shown = rl.completion.shown().expect("suggestions");
         let values: Vec<_> = shown.items.iter().map(|item| item.value.as_str()).collect();
         assert_eq!(values, [source]);
+    }
+
+    /// Answers the words starting with the one before the cursor, which they replace.
+    struct Words(&'static [&'static str]);
+
+    impl Completer for Words {
+        fn complete(&mut self, request: Request<'_>, reply: Reply<Completions>) {
+            let before = &request.line[..request.cursor];
+            let start = before.rfind(' ').map_or(0, |space| space + 1);
+            let word = &before[start..];
+            let items: Vec<_> = self
+                .0
+                .iter()
+                .filter(|value| value.starts_with(word))
+                .map(|value| Suggestion {
+                    value: (*value).to_string(),
+                    span: Span::new(start, request.cursor),
+                    ..Suggestion::default()
+                })
+                .collect();
+            reply.send(items.into());
+        }
+    }
+
+    /// An engine with `line` typed, the cursor `back` bytes before its end, and the list of
+    /// [`Words`] open on it.
+    fn engine_with_list(line: &str, back: usize) -> Reedline {
+        let mut rl = Reedline::create()
+            .with_completer(Box::new(Words(&["alpha", "bravo", "charlie", "delta"])))
+            .with_quick_completions(false)
+            .with_partial_completions(false)
+            .with_menu(ReedlineMenu::new("menu"));
+        rl.painter.force_prompt_anchored_for_test(0);
+        type_text(&mut rl, line);
+        let cursor = line.len() - back;
+        send_edit(
+            &mut rl,
+            EditCommand::MoveToPosition {
+                position: cursor,
+                select: false,
+            },
+        );
+        send(&mut rl, ReedlineEvent::Menu("menu".into()));
+        send(&mut rl, ReedlineEvent::Esc);
+        assert_eq!(highlighted(&rl), None);
+        assert!(rl.completion.is_open());
+        rl
+    }
+
+    fn shown_values(rl: &Reedline) -> Vec<&str> {
+        let shown = rl.completion.shown().expect("a list");
+        shown.items.iter().map(|item| item.value.as_str()).collect()
+    }
+
+    /// Typing a row selector after the word keeps the list as it is, highlights the row it
+    /// numbers once it has a number, and taking that row puts it in place of the word and the
+    /// selector (nushell/nushell#19477).
+    #[rstest]
+    #[case::empty_line("", 0, "!2", "charlie")]
+    #[case::after_a_command("cd ", 0, "!0", "cd alpha")]
+    #[case::the_last_row("cd ", 0, "!3", "cd delta")]
+    #[case::text_after_the_cursor("cd  | pwd", 6, "!1", "cd bravo | pwd")]
+    fn a_row_selector_picks_from_the_list(
+        #[case] line: &str,
+        #[case] back: usize,
+        #[case] selector: &str,
+        #[case] taken: &str,
+    ) {
+        let mut rl = engine_with_list(line, back);
+        let rows = shown_values(&rl).join(" ");
+        assert_eq!(rows, "alpha bravo charlie delta");
+
+        for c in selector.chars() {
+            send_edit(&mut rl, EditCommand::InsertChar(c));
+            assert_eq!(shown_values(&rl).join(" "), rows, "after {c:?}");
+        }
+        let index: usize = selector[1..].parse().unwrap();
+        assert_eq!(highlighted(&rl), Some(shown_values(&rl)[index]));
+
+        send(&mut rl, ReedlineEvent::MenuAccept);
+        assert_eq!(rl.current_buffer_contents(), taken);
+    }
+
+    /// A row the list does not have highlights nothing, a `!` with no number yet neither, and
+    /// taking the selector back leaves the list for the word again.
+    #[test]
+    fn a_row_selector_without_a_row_highlights_nothing() {
+        let mut rl = engine_with_list("cd ", 0);
+        for c in "!".chars().chain("9".chars()) {
+            send_edit(&mut rl, EditCommand::InsertChar(c));
+            assert_eq!(highlighted(&rl), None);
+            assert_eq!(shown_values(&rl).len(), 4);
+        }
+        send(&mut rl, ReedlineEvent::MenuAccept);
+        assert_eq!(rl.current_buffer_contents(), "cd !9");
+
+        for _ in 0..2 {
+            send_edit(&mut rl, EditCommand::Backspace);
+        }
+        send_edit(&mut rl, EditCommand::InsertChar('b'));
+        assert_eq!(shown_values(&rl), ["bravo"]);
     }
 
     /// The list's window as the panel drew it, and as the session keeps it.

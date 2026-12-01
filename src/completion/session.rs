@@ -617,6 +617,41 @@ impl Session {
     /// Lifts a dismissal once `commands` leave the word it was made in.
     ///
     /// A Tab still owed is dropped: it was meant for the line before the edit.
+    /// Follows a row selector typed at the end of the word the list completes: `!` and the
+    /// number of a row, as `cd doc!2`, highlights that row, and taking it replaces the selector
+    /// with the word. The list stays as it is while the selector is typed: the selector is no
+    /// text to complete. Rows count from 0, as a numbered list shows them. Returns whether the
+    /// edit was a selector, which asks the completer for nothing.
+    pub(crate) fn follow_selector(&mut self, line: &str, cursor: usize) -> bool {
+        let Some(selector) = row_selector(line, cursor) else {
+            return false;
+        };
+        let Some(shown) = self.shown.as_mut().filter(|shown| {
+            !shown.items.is_empty()
+                && shown
+                    .items
+                    .iter()
+                    .all(|item| item.span.start <= selector.start)
+        }) else {
+            return false;
+        };
+        // What the rows replace now runs through the selector, which taking one removes.
+        for item in std::sync::Arc::make_mut(&mut shown.items) {
+            if item.span.end >= selector.start {
+                item.span.end = cursor;
+            }
+        }
+        let rows = shown.items.len();
+        match selector.index.filter(|&index| index < rows) {
+            Some(index) => self.select(index),
+            None => {
+                self.selected = None;
+                self.pick = None;
+            }
+        }
+        true
+    }
+
     pub(crate) fn note_edit(&mut self, line: &str, cursor: usize) {
         self.tab_pending = false;
         let left_the_word = line[..cursor]
@@ -1084,6 +1119,32 @@ fn common_prefix(line: &str, items: &[Suggestion]) -> Option<Suggestion> {
         span: crate::Span::new(start, end),
         ..Suggestion::default()
     })
+}
+
+/// A row selector right before the cursor: `!`, then the digits of a row or none yet.
+struct RowSelector {
+    /// Where the `!` is.
+    start: usize,
+    /// The row it names, once it names one.
+    index: Option<usize>,
+}
+
+/// The row selector `line` has right before `cursor`, if any. A `!` after another, as in
+/// `!!`, is a history designator.
+fn row_selector(line: &str, cursor: usize) -> Option<RowSelector> {
+    let before = line.get(..cursor)?;
+    let digits = before.trim_end_matches(|c: char| c.is_ascii_digit());
+    let start = digits.strip_suffix('!')?.len();
+    if line[..start].ends_with('!') {
+        return None;
+    }
+    let number = &before[start + 1..];
+    let index = if number.is_empty() {
+        None
+    } else {
+        Some(number.parse().ok()?)
+    };
+    Some(RowSelector { start, index })
 }
 
 #[cfg(test)]
@@ -1714,5 +1775,25 @@ mod tests {
         session.step(1);
         session.accept(&mut editor, true);
         assert_eq!(session.list_offset(), 0);
+    }
+
+    #[rstest::rstest]
+    #[case::bare("!", 1, Some((0, None)))]
+    #[case::numbered("cd !12", 6, Some((3, Some(12))))]
+    #[case::after_a_word("cd doc!2", 8, Some((6, Some(2))))]
+    #[case::before_the_cursor_only("cd !2 x", 7, None)]
+    #[case::cursor_inside("cd !12", 5, Some((3, Some(1))))]
+    #[case::history_designator("!!", 2, None)]
+    #[case::history_designator_numbered("!!2", 3, None)]
+    #[case::no_bang("cd 12", 5, None)]
+    #[case::other_text_after_it("a!=", 3, None)]
+    #[case::too_large("!99999999999999999999999", 24, None)]
+    fn a_row_selector_is_a_bang_and_digits_before_the_cursor(
+        #[case] line: &str,
+        #[case] cursor: usize,
+        #[case] expected: Option<(usize, Option<usize>)>,
+    ) {
+        let found = row_selector(line, cursor).map(|selector| (selector.start, selector.index));
+        assert_eq!(found, expected);
     }
 }

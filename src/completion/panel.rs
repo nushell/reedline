@@ -199,6 +199,9 @@ impl Default for PanelStyle {
 #[derive(Debug, Default)]
 pub struct DefaultPanel {
     style: PanelStyle,
+    /// Whether each row of the list shows its number, which a row selector such as `!2`
+    /// typed after the word picks.
+    numbered: bool,
     /// What the list remembers of the answer it draws.
     listing: Listing,
     /// The items the list drew in the last render.
@@ -241,6 +244,15 @@ impl DefaultPanel {
             style,
             ..Self::default()
         }
+    }
+
+    /// Shows the number of each row of the list before it, counted from 0, the number a row
+    /// selector typed after the word picks: `!2` highlights the row numbered 2, and taking it
+    /// puts it in place of the word and the selector. Selectors work without the numbers too.
+    #[must_use]
+    pub fn with_numbers(mut self, numbered: bool) -> Self {
+        self.numbered = numbered;
+        self
     }
 
     /// The rows of `preview` that fit `room` rows, scrolled to its offset, with the fold plainly
@@ -327,6 +339,13 @@ impl DefaultPanel {
             .unwrap_or(0);
         let value_cols = listing.value_cols.max(value_cols).min(view.width / 2);
         listing.value_cols = value_cols;
+        // The numbers line up on the widest, the last row's.
+        let digits = if self.numbered {
+            (items.len() - 1).to_string().len()
+        } else {
+            0
+        };
+        let gutter = u16::try_from(digits).map_or(0, |digits| digits + u16::from(digits > 0));
 
         let mut lines: Vec<String> = shown
             .iter()
@@ -334,6 +353,10 @@ impl DefaultPanel {
             .map(|(offset, item)| {
                 let selected = view.selected == Some(first + offset);
                 let mut line = String::from(if selected { "> " } else { "  " });
+                if self.numbered {
+                    let number = format!("{:>digits$} ", first + offset);
+                    line.push_str(&paint(style(self.style.description), &number));
+                }
                 let value_style = if selected {
                     style(self.style.selected)
                 } else {
@@ -344,7 +367,7 @@ impl DefaultPanel {
                 line.push_str(&value);
                 line.extend(std::iter::repeat_n(' ', usize::from(value_cols - cols)));
                 if let Some(description) = &item.description {
-                    let room = view.width.saturating_sub(value_cols + 4);
+                    let room = view.width.saturating_sub(value_cols + 4 + gutter);
                     // Less than a few columns would be an ellipsis alone.
                     let description = cut(&escape_row(&one_line(description)), room);
                     if room >= MIN_DESCRIPTION && !description.is_empty() {
@@ -799,6 +822,24 @@ mod tests {
             Some(Style::new().underline()),
         );
         assert_eq!(shown, expected);
+    }
+
+    /// With numbers on, each row of the list shows the number a row selector picks it by,
+    /// lined up on the widest, and its description still fits.
+    #[test]
+    fn numbered_rows_show_the_number_a_selector_picks() {
+        let values: Vec<String> = (0..12).map(|index| format!("v{index}")).collect();
+        let values: Vec<&str> = values.iter().map(String::as_str).collect();
+        let items = completions(&values);
+        let mut panel = DefaultPanel::default().with_numbers(true);
+        let rows = panel.render(&view(&items, Some(1), 12));
+        assert!(rows[0].starts_with("   0 v0 "), "{rows:?}");
+        assert!(rows[1].starts_with(">  1 v1 "), "{rows:?}");
+        assert!(rows[0].trim_end().ends_with("about v0"), "{rows:?}");
+        assert!(rows.iter().all(|row| text_width(row) <= 40), "{rows:?}");
+
+        let plain = DefaultPanel::default().render(&view(&items, Some(1), 12));
+        assert!(plain[0].starts_with("  v0 "), "{plain:?}");
     }
 
     /// A description is one row: its line breaks, a `\r\n` included, show as
