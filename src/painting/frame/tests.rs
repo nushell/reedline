@@ -1,6 +1,6 @@
 //! Tests for the frame painter, one module per source file beside this one.
 
-use crate::painting::frame::grid::{Frame, Row};
+use crate::painting::frame::grid::{Frame, Row, Source};
 
 mod builder;
 mod grid;
@@ -17,7 +17,19 @@ fn texts(frame: &Frame) -> Vec<String> {
         .collect()
 }
 
-/// The buffer index of each cell in `row`.
+/// The buffer index of each cell in `row`, `None` for a cell that is not
+/// buffer text.
 fn indices(row: &Row) -> Vec<Option<usize>> {
-    row.cells.iter().map(|c| c.index).collect()
+    sources(row)
+        .into_iter()
+        .map(|source| match source {
+            Source::Buffer(index) => Some(index),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The source of each cell in `row`.
+fn sources(row: &Row) -> Vec<Source> {
+    row.cells.iter().map(|c| c.source).collect()
 }

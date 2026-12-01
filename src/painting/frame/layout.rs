@@ -1,7 +1,10 @@
 //! What one paint draws, as the painter has it, and the layout that turns
 //! it into a [`Frame`].
 
-use super::{builder::Builder, grid::Frame};
+use super::{
+    builder::Builder,
+    grid::{Frame, Source},
+};
 
 /// Everything [`layout`] draws, in the strings the painter already holds.
 ///
@@ -30,8 +33,8 @@ pub(crate) struct LayoutInput<'a> {
 /// Lay `input` out into a frame `input.width` columns wide.
 pub(crate) fn layout(input: &LayoutInput<'_>) -> Frame {
     let mut builder = Builder::new(input.width.max(1));
-    builder.put(input.prompt_left, None);
-    builder.put(input.indicator, None);
+    builder.put(input.prompt_left, Source::Prompt);
+    builder.put(input.indicator, Source::Indicator);
 
     let prompt_rows = builder.rows_drawn();
 
@@ -41,7 +44,7 @@ pub(crate) fn layout(input: &LayoutInput<'_>) -> Frame {
     let cursor = builder.position();
 
     put_buffer(&mut builder, input.after, input.continuation, &mut index);
-    builder.put(input.hint, None);
+    builder.put(input.hint, Source::Hint);
 
     builder.frame(cursor, prompt_rows)
 }
@@ -50,9 +53,9 @@ pub(crate) fn layout(input: &LayoutInput<'_>) -> Frame {
 /// every newline.
 fn put_buffer(builder: &mut Builder, text: &str, continuation: &str, index: &mut usize) {
     for line in text.split_inclusive('\n') {
-        builder.put(line, Some(index));
+        builder.put_buffer(line, index);
         if line.ends_with('\n') {
-            builder.put(continuation, None);
+            builder.put(continuation, Source::Continuation);
         }
     }
 }

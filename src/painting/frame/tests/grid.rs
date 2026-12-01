@@ -1,4 +1,4 @@
-use crate::painting::frame::grid::{Cell, Frame, Position, Row};
+use crate::painting::frame::grid::{Cell, Frame, Position, Row, Source};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 use unicode_segmentation::UnicodeSegmentation;
@@ -13,7 +13,7 @@ fn row(text: &str, first: Option<usize>) -> Row {
         .map(|(i, grapheme)| Cell {
             grapheme: grapheme.to_owned(),
             width: grapheme.width() as u16,
-            index: first.map(|first| first + i),
+            source: first.map_or(Source::Prompt, |first| Source::Buffer(first + i)),
         })
         .collect();
     Row { cells }
@@ -58,18 +58,15 @@ fn column_of_is_where_a_cell_starts(#[case] cell: usize, #[case] expected: u16) 
 }
 
 #[rstest]
-#[case::prompt(0, None)]
-#[case::prompt_end(1, None)]
-#[case::first_buffer_cell(2, Some(0))]
-#[case::wide_cell_left_half(3, Some(1))]
-#[case::wide_cell_right_half(4, Some(1))]
-#[case::after_the_wide_cell(5, Some(2))]
+#[case::prompt(0, Some(Source::Prompt))]
+#[case::prompt_end(1, Some(Source::Prompt))]
+#[case::first_buffer_cell(2, Some(Source::Buffer(0)))]
+#[case::wide_cell_left_half(3, Some(Source::Buffer(1)))]
+#[case::wide_cell_right_half(4, Some(Source::Buffer(1)))]
+#[case::after_the_wide_cell(5, Some(Source::Buffer(2)))]
 #[case::past_the_text(6, None)]
-fn index_at_names_the_buffer_grapheme_under_a_column(
-    #[case] column: u16,
-    #[case] expected: Option<usize>,
-) {
-    assert_eq!(prompt_row("aあb").index_at(column), expected);
+fn source_at_names_the_cell_under_a_column(#[case] column: u16, #[case] expected: Option<Source>) {
+    assert_eq!(prompt_row("aあb").source_at(column), expected);
 }
 
 #[test]
@@ -80,9 +77,15 @@ fn a_frame_looks_a_column_up_on_its_row() {
         prompt_rows: 1,
     };
     assert_eq!(frame.height(), 2);
-    assert_eq!(frame.index_at(Position { row: 0, col: 2 }), Some(0));
-    assert_eq!(frame.index_at(Position { row: 1, col: 1 }), Some(4));
-    assert_eq!(frame.index_at(Position { row: 2, col: 0 }), None);
+    assert_eq!(
+        frame.source_at(Position { row: 0, col: 2 }),
+        Some(Source::Buffer(0))
+    );
+    assert_eq!(
+        frame.source_at(Position { row: 1, col: 1 }),
+        Some(Source::Buffer(4))
+    );
+    assert_eq!(frame.source_at(Position { row: 2, col: 0 }), None);
 }
 
 /// The viewport scrolls down just far enough to show the cursor's row, so

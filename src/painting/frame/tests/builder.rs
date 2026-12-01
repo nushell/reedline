@@ -1,6 +1,6 @@
 use super::{indices, texts};
 use crate::painting::frame::builder::Builder;
-use crate::painting::frame::grid::{Frame, Position};
+use crate::painting::frame::grid::{Frame, Position, Source};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
@@ -8,7 +8,7 @@ use rstest::rstest;
 /// with the cursor wherever the walk stopped.
 fn build(text: &str) -> Frame {
     let mut builder = Builder::new(4);
-    builder.put(text, None);
+    builder.put(text, Source::Prompt);
     let cursor = builder.position();
     builder.frame(cursor, 1)
 }
@@ -21,7 +21,7 @@ fn text_wraps_at_the_width() {
 #[test]
 fn a_filled_row_leaves_the_wrap_pending() {
     let mut builder = Builder::new(4);
-    builder.put("abcd", None);
+    builder.put("abcd", Source::Prompt);
     // The next grapheme would start the next row, but nothing opened it.
     assert_eq!(builder.position(), Position { row: 1, col: 0 });
     let frame = builder.frame(Position { row: 0, col: 3 }, 1);
@@ -41,7 +41,7 @@ fn the_frame_opens_the_row_a_pending_wrap_puts_the_cursor_on() {
 fn a_newline_breaks_the_row_and_takes_one_index(#[case] text: &str) {
     let mut builder = Builder::new(4);
     let mut index = 0;
-    builder.put(text, Some(&mut index));
+    builder.put_buffer(text, &mut index);
     let frame = builder.frame(Position { row: 1, col: 2 }, 1);
     assert_eq!(texts(&frame), ["ab", "cd"]);
     assert_eq!(indices(&frame.rows[0]), [Some(0), Some(1)]);
@@ -63,9 +63,9 @@ fn a_wide_grapheme_that_does_not_fit_starts_the_next_row() {
 fn the_index_runs_on_across_puts_and_skips_prompt_text() {
     let mut builder = Builder::new(8);
     let mut index = 0;
-    builder.put("> ", None);
-    builder.put("ab", Some(&mut index));
-    builder.put("cd", Some(&mut index));
+    builder.put("> ", Source::Prompt);
+    builder.put_buffer("ab", &mut index);
+    builder.put_buffer("cd", &mut index);
     let frame = builder.frame(Position { row: 0, col: 6 }, 1);
     assert_eq!(
         indices(&frame.rows[0]),
@@ -78,7 +78,7 @@ fn the_index_runs_on_across_puts_and_skips_prompt_text() {
 fn an_escape_stays_in_place_at_no_width_and_takes_no_index() {
     let mut builder = Builder::new(4);
     let mut index = 0;
-    builder.put("a\x1b[31mb", Some(&mut index));
+    builder.put_buffer("a\x1b[31mb", &mut index);
     let frame = builder.frame(Position { row: 0, col: 2 }, 1);
     let row = &frame.rows[0];
     assert_eq!(texts(&frame), ["a\x1b[31mb"]);
@@ -108,7 +108,7 @@ fn an_escape_does_not_count_toward_the_wrap() {
 #[case::a_wrapped_row("abcde", 2)]
 fn rows_drawn_leaves_out_the_row_a_last_newline_opened(#[case] text: &str, #[case] expected: u16) {
     let mut builder = Builder::new(4);
-    builder.put(text, None);
+    builder.put(text, Source::Prompt);
     assert_eq!(builder.rows_drawn(), expected);
 }
 
@@ -116,8 +116,8 @@ fn rows_drawn_leaves_out_the_row_a_last_newline_opened(#[case] text: &str, #[cas
 fn a_prompt_ending_in_a_newline_puts_the_buffer_on_its_own_row() {
     let mut builder = Builder::new(4);
     let mut index = 0;
-    builder.put("> \n", None);
-    builder.put("x", Some(&mut index));
+    builder.put("> \n", Source::Prompt);
+    builder.put_buffer("x", &mut index);
     let cursor = builder.position();
     let frame = builder.frame(cursor, 1);
     assert_eq!(texts(&frame), ["> ", "x"]);
@@ -130,7 +130,7 @@ fn a_prompt_ending_in_a_newline_puts_the_buffer_on_its_own_row() {
 fn build_buffer(text: &str) -> Frame {
     let mut builder = Builder::new(10);
     let mut index = 0;
-    builder.put(text, Some(&mut index));
+    builder.put_buffer(text, &mut index);
     let cursor = builder.position();
     builder.frame(cursor, 1)
 }
@@ -160,13 +160,16 @@ fn every_blank_of_a_tab_carries_the_tabs_index() {
     expected.push(Some(2));
     assert_eq!(indices(&frame.rows[0]), expected);
     // A click on any of its columns finds the tab.
-    assert_eq!(frame.index_at(Position { row: 0, col: 4 }), Some(1));
+    assert_eq!(
+        frame.source_at(Position { row: 0, col: 4 }),
+        Some(Source::Buffer(1))
+    );
 }
 
 #[test]
 fn a_tab_in_prompt_text_takes_no_index() {
     let mut builder = Builder::new(10);
-    builder.put("a\t", None);
+    builder.put("a\t", Source::Prompt);
     let frame = builder.frame(Position { row: 0, col: 8 }, 1);
     assert_eq!(texts(&frame), ["a       "]);
     assert_eq!(indices(&frame.rows[0]), [None; 8]);

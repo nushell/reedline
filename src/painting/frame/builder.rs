@@ -6,7 +6,7 @@
 
 use crate::painting::{
     frame::{
-        grid::{Cell, Position},
+        grid::{Cell, Position, Source},
         token::{tokens, Token},
     },
     utils::{advance_grapheme, TAB_STOP},
@@ -73,24 +73,38 @@ impl Builder {
         }
     }
 
-    /// Append `text`, wrapping at the width and breaking rows at newlines.
+    /// Append `text` that is not the buffer's, as `source`: wrapping at the
+    /// width and breaking rows at newlines. Every cell it draws is tagged
+    /// `source`, but for the escapes, which are [`Source::Escape`].
+    pub(super) fn put(&mut self, text: &str, source: Source) {
+        self.walk(text, || source);
+    }
+
+    /// Append buffer `text`, like [`Builder::put`], with each grapheme
+    /// tagged the next [`Source::Buffer`] index.
     ///
-    /// With `index`, each grapheme takes the next buffer index, and the
-    /// counter is left past the last one, so a later `put` numbers on from
+    /// `index` is left past the last one, so a later call numbers on from
     /// there. A newline takes an index but no cell, thus a click maps past
     /// it; an escape takes a cell but no index, thus it shifts no click; a
     /// tab takes one index for all its blanks, see [`Builder::tab`].
-    /// Without `index`, as for prompt text, no cell is buffer text.
-    pub(super) fn put(&mut self, text: &str, mut index: Option<&mut usize>) {
+    pub(super) fn put_buffer(&mut self, text: &str, index: &mut usize) {
+        self.walk(text, || {
+            Source::Buffer(std::mem::replace(index, *index + 1))
+        });
+    }
+
+    /// The walk behind [`Builder::put`] and [`Builder::put_buffer`]:
+    /// `source` is asked once for every grapheme of `text`.
+    fn walk(&mut self, text: &str, mut source: impl FnMut() -> Source) {
         for token in tokens(text) {
             match token {
                 Token::Escape(seq) => self.escape(seq),
                 Token::Grapheme(g) => {
-                    let at = index.as_deref_mut().map(|i| std::mem::replace(i, *i + 1));
+                    let source = source();
                     match g {
                         "\n" | "\r\n" => self.newline(),
-                        "\t" => self.tab(at),
-                        _ => self.glyph(g, at),
+                        "\t" => self.tab(source),
+                        _ => self.glyph(g, source),
                     }
                 }
             }
@@ -112,13 +126,13 @@ impl Builder {
 
     /// Draw one grapheme where [`advance_grapheme`] puts it, which may be
     /// the next row, and step past its width.
-    fn glyph(&mut self, grapheme: &str, index: Option<usize>) {
+    fn glyph(&mut self, grapheme: &str, source: Source) {
         let ((row, col), width) = advance_grapheme((self.row, self.col), grapheme, self.width);
         self.ensure_row(row);
         self.rows[row as usize].cells.push(Cell {
             grapheme: String::from(grapheme),
             width,
-            index,
+            source,
         });
         self.row = row;
         self.col = col.saturating_add(width);
@@ -131,12 +145,13 @@ impl Builder {
     /// tab and draws nothing, which breaks the two things a frame relies
     /// on: every cell draws over its columns, and a row is as wide as its
     /// cells. Blanks keep both. They wrap at the margin like other text,
-    /// where a terminal would stop the tab on the last column. With `index`
-    /// each of them carries it, so a click anywhere on the tab finds it.
-    fn tab(&mut self, index: Option<usize>) {
+    /// where a terminal would stop the tab on the last column. Each of them
+    /// carries the tab's `source`, so a click anywhere on a tab of the
+    /// buffer finds it.
+    fn tab(&mut self, source: Source) {
         let blanks = TAB_STOP - usize::from(self.position().col) % TAB_STOP;
         for _ in 0..blanks {
-            self.glyph(" ", index);
+            self.glyph(" ", source);
         }
     }
 
@@ -151,7 +166,7 @@ impl Builder {
         self.rows[self.row as usize].cells.push(Cell {
             grapheme: String::from(seq),
             width: 0,
-            index: None,
+            source: Source::Escape,
         });
     }
 

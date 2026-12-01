@@ -10,9 +10,10 @@
 //! index:     -   -   0   1    2      which buffer grapheme it is
 //! ```
 //!
-//! [`Row::column_of`] turns a slot into a column, [`Row::index_at`] a
-//! column into a buffer index. A place in the whole frame, row and column
-//! together, is a [`Position`].
+//! [`Row::column_of`] turns a slot into a column, [`Row::source_at`] a
+//! column into the [`Source`] of the cell drawn there, which holds the
+//! buffer index. A place in the whole frame, row and column together, is a
+//! [`Position`].
 
 /// A place in the frame: `row` counted from the frame's first row,
 /// `col` from the left edge.
@@ -22,26 +23,50 @@ pub(crate) struct Position {
     pub(crate) col: u16,
 }
 
+/// Where a cell comes from: which part of the paint drew it.
+///
+/// Everything about what a cell is comes from here, so that a mouse click
+/// on it can be turned into what it means: a place in the buffer, the end
+/// of it, or nothing. The row a cell is on says nothing of that.
+///
+/// Only what the layout draws has a variant. The right prompt and the menu,
+/// whose cells will name the item they show, get theirs with the packages
+/// that draw them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Source {
+    /// The left prompt.
+    Prompt,
+    /// The prompt indicator, or the history search one.
+    Indicator,
+    /// The multiline indicator drawn after a newline of the buffer.
+    Continuation,
+    /// A grapheme of the editing buffer, counted from the start of the
+    /// buffer, newlines included.
+    ///
+    /// Not one cell per grapheme: a grapheme drawn as several cells gives
+    /// each of them its count, as a tab does with its blanks.
+    ///
+    /// A count of graphemes and not a byte offset: the buffer text arrives
+    /// highlighted and CRLF-coerced, so its bytes are no longer the
+    /// editor's, but its graphemes are.
+    Buffer(usize),
+    /// The hint after the buffer. A click on it means the end of the buffer.
+    Hint,
+    /// An escape sequence kept where it was written, whichever text it was
+    /// in. It takes no column, so no click finds it.
+    Escape,
+}
+
 /// One grapheme on screen, or one of the blanks a tab is drawn as.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Cell {
     /// What is drawn. Owned, since a frame is kept after the strings it was
     /// laid out from are gone, for the next paint to compare against.
     pub(super) grapheme: String,
     /// Columns the grapheme takes: 2 for a wide character, 1 for most.
     pub(super) width: u16,
-    /// Which grapheme of the editing buffer this is, counted from the start
-    /// of the buffer, newlines included. `None` for everything that is not
-    /// buffer text: prompt, hint, padding, menu.
-    ///
-    /// Not one cell per index: a grapheme drawn as several cells gives each
-    /// of them its index, as a tab does with its blanks.
-    ///
-    /// Not drawn. It is there so a mouse click on this cell can be turned
-    /// into a cursor position. A count of graphemes and not a byte offset:
-    /// the buffer text arrives highlighted and CRLF-coerced, so its bytes
-    /// are no longer the editor's, but its graphemes are.
-    pub(super) index: Option<usize>,
+    /// Where the cell comes from. Not drawn.
+    pub(super) source: Source,
 }
 
 /// One screen row: its cells from left to right.
@@ -68,16 +93,18 @@ impl Row {
         self.cells.iter().take(slot).map(|c| c.width).sum()
     }
 
-    /// The buffer index of the cell drawn at `column`.
+    /// The source of the cell drawn at `column`, `None` when no cell
+    /// reaches that column.
     ///
-    /// `None` when the cell there is not buffer text, or no cell reaches
-    /// that column. A wide cell answers for each column it covers.
-    pub(super) fn index_at(&self, column: u16) -> Option<usize> {
-        let mut start = 0;
+    /// Found by adding up widths, since `column` is no slot: an escape is a
+    /// cell of no width, which no column finds, and a wide cell answers for
+    /// each column it covers.
+    pub(super) fn source_at(&self, column: u16) -> Option<Source> {
+        let mut start = 0u16;
         for cell in &self.cells {
-            let end = start + cell.width;
+            let end = start.saturating_add(cell.width);
             if (start..end).contains(&column) {
-                return cell.index;
+                return Some(cell.source);
             }
             start = end;
         }
@@ -117,9 +144,10 @@ impl Frame {
         u16::try_from(self.rows.len()).unwrap_or(u16::MAX)
     }
 
-    /// The buffer index of the cell drawn at `at`, for click mapping.
-    pub(crate) fn index_at(&self, at: Position) -> Option<usize> {
-        self.rows.get(at.row as usize)?.index_at(at.col)
+    /// The source of the cell drawn at `at`, for click mapping. `None`
+    /// where the frame draws nothing.
+    pub(crate) fn source_at(&self, at: Position) -> Option<Source> {
+        self.rows.get(at.row as usize)?.source_at(at.col)
     }
 
     /// The first row to show when only `screen_rows` rows fit.

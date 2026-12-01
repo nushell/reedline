@@ -1,5 +1,5 @@
-use super::{indices, texts};
-use crate::painting::frame::grid::{Frame, Position};
+use super::{indices, sources, texts};
+use crate::painting::frame::grid::{Frame, Position, Source};
 use crate::painting::frame::layout::{layout, LayoutInput};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
@@ -112,6 +112,48 @@ fn the_hint_follows_the_buffer_and_takes_no_index() {
     );
     // The hint does not move the cursor.
     assert_eq!(frame.cursor, Position { row: 0, col: 4 });
+}
+
+/// What a click on a cell means comes from its source alone, so each part
+/// of the paint has to tag its own cells and no other's.
+#[test]
+fn every_part_tags_its_cells_with_where_they_come_from() {
+    use Source::{Buffer, Continuation, Hint, Indicator, Prompt};
+    let frame = layout(&LayoutInput {
+        prompt_left: "~ ",
+        hint: "h",
+        ..input("a\nb", "")
+    });
+    assert_eq!(texts(&frame), ["~ > a", ": bh"]);
+    assert_eq!(
+        sources(&frame.rows[0]),
+        [Prompt, Prompt, Indicator, Indicator, Buffer(0)]
+    );
+    assert_eq!(
+        sources(&frame.rows[1]),
+        [Continuation, Continuation, Buffer(2), Hint]
+    );
+}
+
+#[test]
+fn an_escape_is_tagged_as_one_whichever_part_it_is_in() {
+    let frame = layout(&LayoutInput {
+        indicator: "\x1b[1m>\x1b[0m",
+        hint: "\x1b[2mh",
+        ..input("\x1b[31ma", "")
+    });
+    assert_eq!(
+        sources(&frame.rows[0]),
+        [
+            Source::Escape,
+            Source::Indicator,
+            Source::Escape,
+            Source::Escape,
+            Source::Buffer(0),
+            Source::Escape,
+            Source::Hint
+        ]
+    );
 }
 
 #[test]
