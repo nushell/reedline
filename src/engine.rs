@@ -1944,7 +1944,8 @@ impl Reedline {
                 // whoever takes input by the time it is its turn: once one
                 // of them has left the search, the rest are for the line.
                 let mut latest_signal = EventStatus::Inapplicable;
-                for event in events {
+                let mut events = events.into_iter();
+                while let Some(event) = events.next() {
                     // An edit the search has no use for leaves it and is
                     // dropped. In a list that is the wrong reading: vi and
                     // helix send `Enter` from normal mode behind an edit that
@@ -1961,7 +1962,10 @@ impl Reedline {
                     match self.handle_event(prompt, event)? {
                         EventStatus::Handled => latest_signal = EventStatus::Handled,
                         EventStatus::Inapplicable => {}
-                        EventStatus::Exits(signal) => return Ok(EventStatus::Exits(signal)),
+                        EventStatus::Exits(signal) => {
+                            self.switch_modes_after_exit(events);
+                            return Ok(EventStatus::Exits(signal));
+                        }
                     }
                 }
                 Ok(latest_signal)
@@ -2085,6 +2089,22 @@ impl Reedline {
             | ReedlineEvent::MenuPageNext
             | ReedlineEvent::MenuPagePrevious
             | ReedlineEvent::SwitchMode(_) => Ok(EventStatus::Inapplicable),
+        }
+    }
+
+    /// Run what is left of a `Multiple` once one of its events has ended the
+    /// read: the `SwitchMode` events and nothing else.
+    ///
+    /// The exit already decided what goes back to the host, so an edit after
+    /// it would land in the buffer of the next prompt and a second exit would
+    /// replace the first. A mode switch is the one thing still worth doing,
+    /// since a binding like `[ExecuteHostCommand, SwitchMode]` means to come
+    /// back from the command in that mode (#1070).
+    fn switch_modes_after_exit(&mut self, rest: impl Iterator<Item = ReedlineEvent>) {
+        for event in rest {
+            if matches!(event, ReedlineEvent::SwitchMode(_)) {
+                self.change_edit_mode(event);
+            }
         }
     }
 
@@ -2483,8 +2503,8 @@ impl Reedline {
             }
             ReedlineEvent::Multiple(events) => {
                 let mut latest_signal = EventStatus::Inapplicable;
-                let mut exit_signal = None;
-                for event in events {
+                let mut events = events.into_iter();
+                while let Some(event) = events.next() {
                     match self.handle_editor_event(prompt, event)? {
                         EventStatus::Handled => {
                             latest_signal = EventStatus::Handled;
@@ -2493,16 +2513,10 @@ impl Reedline {
                             // NO OP
                         }
                         EventStatus::Exits(signal) => {
-                            // Keep the first exit; later exits are dropped so
-                            // a Submit is not overwritten by a trailing host
-                            // command.
-                            exit_signal.get_or_insert(signal);
+                            self.switch_modes_after_exit(events);
+                            return Ok(EventStatus::Exits(signal));
                         }
                     }
-                }
-
-                if let Some(signal) = exit_signal {
-                    return Ok(EventStatus::Exits(signal));
                 }
 
                 Ok(latest_signal)
@@ -6322,6 +6336,84 @@ mod tests {
             PromptEditMode::Helix(PromptHelixMode::Normal)
         );
         drive_until_signal(&mut rl, &[ctrl('v')]);
+        assert_eq!(
+            rl.prompt_edit_mode(),
+            PromptEditMode::Vi(PromptViMode::Normal)
+        );
+    }
+
+    /// The shape from #1070: come back from a host command in normal mode.
+    #[test]
+    fn a_mode_switch_after_an_exit_in_a_list_still_runs() {
+        let mut rl = seam_engine(Box::new(crate::Vi::default()));
+        assert_eq!(
+            rl.prompt_edit_mode(),
+            PromptEditMode::Vi(PromptViMode::Insert),
+            "setup"
+        );
+
+        let status = send(
+            &mut rl,
+            ReedlineEvent::Multiple(vec![
+                ReedlineEvent::ExecuteHostCommand("cd foo".into()),
+                ReedlineEvent::SwitchMode(PromptEditMode::Vi(PromptViMode::Normal)),
+            ]),
+        );
+
+        assert!(
+            matches!(&status, EventStatus::Exits(Signal::HostCommand(command)) if command == "cd foo"),
+            "{status:?}"
+        );
+        assert_eq!(
+            rl.prompt_edit_mode(),
+            PromptEditMode::Vi(PromptViMode::Normal)
+        );
+    }
+
+    /// The exit has decided what the host gets. An edit after it would show up
+    /// in the next prompt's buffer, and a second exit would clear the line the
+    /// host command is meant to come back to.
+    #[test]
+    fn nothing_but_a_mode_switch_runs_after_an_exit_in_a_list() {
+        let mut rl = seam_engine(Box::new(crate::Emacs::default()));
+        rl.run_edit_commands(&[EditCommand::InsertString("echo hi".into())]);
+
+        let status = send(
+            &mut rl,
+            ReedlineEvent::Multiple(vec![
+                ReedlineEvent::ExecuteHostCommand("cd foo".into()),
+                ReedlineEvent::Edit(vec![EditCommand::InsertChar('!')]),
+                ReedlineEvent::CtrlC,
+            ]),
+        );
+
+        assert!(
+            matches!(&status, EventStatus::Exits(Signal::HostCommand(command)) if command == "cd foo"),
+            "{status:?}"
+        );
+        assert_eq!(rl.current_buffer_contents(), "echo hi");
+    }
+
+    /// The history search takes a list one event at a time as well, and an
+    /// exit from it leaves the same rest.
+    #[test]
+    fn a_mode_switch_after_an_exit_from_history_search_still_runs() {
+        let mut rl = engine_in_history_search(Box::new(crate::Vi::default()));
+
+        let status = send(
+            &mut rl,
+            ReedlineEvent::Multiple(vec![
+                ReedlineEvent::CtrlC,
+                ReedlineEvent::Edit(vec![EditCommand::InsertChar('!')]),
+                ReedlineEvent::SwitchMode(PromptEditMode::Vi(PromptViMode::Normal)),
+            ]),
+        );
+
+        assert!(
+            matches!(status, EventStatus::Exits(Signal::CtrlC(_))),
+            "{status:?}"
+        );
+        assert_eq!(rl.current_buffer_contents(), "");
         assert_eq!(
             rl.prompt_edit_mode(),
             PromptEditMode::Vi(PromptViMode::Normal)
