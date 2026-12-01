@@ -2623,13 +2623,29 @@ impl Reedline {
     }
 
     fn handle_mouse_click(&mut self, column: u16, row: u16) -> Result<()> {
+        if self.input_mode != InputMode::Regular {
+            return Ok(());
+        }
+
+        // After a frame paint the frame says what is under the pointer, and
+        // there is no snapshot to ask: that paint dropped it.
+        if self.mouse_click_mode.is_enabled() {
+            let buffer = self.editor.get_buffer();
+            if let Some(target) = self.painter.click_in_frame(column, row, buffer) {
+                if let Some(offset) = target {
+                    self.editor.edit_buffer(
+                        |buf| buf.set_insertion_point(offset),
+                        UndoBehavior::MoveCursor,
+                    );
+                }
+                return Ok(());
+            }
+        }
+
         let snapshot = match &self.last_render_snapshot {
             Some(snapshot) => snapshot,
             None => return Ok(()),
         };
-        if self.input_mode != InputMode::Regular {
-            return Ok(());
-        }
 
         // Try to select the entry under the pointer if a menu is active
         if snapshot.menu_active {
@@ -3736,18 +3752,19 @@ impl Reedline {
             &self.cursor_shapes,
         )?;
 
-        if self.mouse_click_mode.is_enabled() {
-            if let Some(layout) = &self.painter.last_layout {
+        // A snapshot of this paint or none: a frame paint leaves no layout,
+        // and the snapshot of an earlier paint is of a screen it drew over.
+        self.last_render_snapshot = match &self.painter.last_layout {
+            Some(layout) if self.mouse_click_mode.is_enabled() => {
                 let buffer = self.editor.get_buffer();
                 let (raw_before, raw_after) = buffer.split_at(cursor_position_in_buffer);
-                self.last_render_snapshot = Some(
+                Some(
                     self.painter
                         .render_snapshot(&lines, menu, raw_before, raw_after, layout),
-                );
+                )
             }
-        } else {
-            self.last_render_snapshot = None;
-        }
+            _ => None,
+        };
 
         Ok(())
     }

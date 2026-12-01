@@ -8,9 +8,35 @@
 
 use nu_ansi_term::Style;
 
-use crate::painting::frame::{layout, make_room, write_frame, Frame, LayoutInput};
+use crate::painting::frame::{
+    click_offset, layout, make_room, write_frame, Frame, Hit, LayoutInput, Position,
+};
 
 use super::*;
+
+/// The frame of the last paint and where it is on screen, kept to turn a
+/// click on a screen cell into the cell of the frame drawn there.
+///
+/// It says where things are only for as long as the screen still shows that
+/// paint, and nothing tells the painter when it stops: a resize, external
+/// output above the prompt, a host command. So the frame is kept together
+/// with the state it was drawn in, the anchor row and the screen size, and
+/// [`Painter::painted_frame`], the one way to it, hands it out only while
+/// the painter still holds that state. Whatever draws outside a paint
+/// already has to move or invalidate the anchor for the next paint to land
+/// right (see [`PromptStartRow`]), thus it needs no second thing to
+/// remember here. The next paint itself replaces the frame or, drawn by
+/// the streaming painter, drops it: [`Painter::repaint_buffer`] takes it
+/// before either painter runs.
+pub(super) struct PaintedFrame {
+    frame: Frame,
+    /// The first frame row shown.
+    top: u16,
+    /// The screen row that row was drawn on, which is the prompt's anchor.
+    anchor: u16,
+    /// Columns and rows of the screen it was drawn on.
+    size: (u16, u16),
+}
 
 /// The prompt's own parts as the layout draws them, colored while coloring
 /// is on. Escapes stay in the strings: the layout keeps each where it was
@@ -120,6 +146,12 @@ impl Painter {
 
             write_frame(&frame, top, room.anchor, width, height, &mut self.stdout)?;
             self.record_frame_exit(&frame, lines, height);
+            self.painted_frame = Some(PaintedFrame {
+                frame,
+                top,
+                anchor: room.anchor,
+                size: (width, height),
+            });
 
             let shape = cursor_config
                 .as_ref()
@@ -135,6 +167,59 @@ impl Painter {
         painted.and(ended)
     }
 
+    /// The frame of the last paint, while the screen still shows it: the
+    /// last paint was a frame paint, and the anchor and the screen size are
+    /// the ones it was drawn with. See [`PaintedFrame`].
+    ///
+    /// An anchor that is only [`PromptStartRow::Stale`] still counts while
+    /// it names the same row. An idle callback leaves it stale on every
+    /// poll, and stale says the row has to be checked before the next
+    /// paint, not that it moved.
+    fn painted_frame(&self) -> Option<&PaintedFrame> {
+        let painted = self.painted_frame.as_ref()?;
+        let anchored = matches!(
+            self.prompt_start_row,
+            PromptStartRow::Verified(row) | PromptStartRow::Stale(row) if row == painted.anchor
+        );
+        (anchored && self.terminal_size == painted.size).then_some(painted)
+    }
+
+    /// What the last frame paint drew on the screen cell `(column, row)`,
+    /// `None` where it drew nothing, off the screen, and when the last
+    /// paint was not a frame paint or is no longer what the screen shows.
+    pub(super) fn frame_hit(&self, column: u16, row: u16) -> Option<Hit> {
+        let painted = self.painted_frame()?;
+        let (width, height) = painted.size;
+        if column >= width || row >= height {
+            return None;
+        }
+        let below_anchor = row.checked_sub(painted.anchor)?;
+        painted.frame.hit(Position {
+            row: painted.top.checked_add(below_anchor)?,
+            col: column,
+        })
+    }
+
+    /// The byte of `buffer` a click on the screen cell `(column, row)` puts
+    /// the cursor on, mapped through the frame of the last paint.
+    ///
+    /// The outer `None` says the screen does not show a frame paint, and
+    /// the click is for the streaming painter's layout to map. The inner
+    /// one says the click is on nothing the cursor can go to: the prompt,
+    /// the continuation, an empty part of the screen.
+    pub(crate) fn click_in_frame(
+        &self,
+        column: u16,
+        row: u16,
+        buffer: &str,
+    ) -> Option<Option<usize>> {
+        self.painted_frame()?;
+        Some(
+            self.frame_hit(column, row)
+                .and_then(|hit| click_offset(hit, buffer)),
+        )
+    }
+
     /// Keep what the exit and suspend paths read after a frame paint, as
     /// `repaint_buffer` keeps it after its own.
     fn record_frame_exit(&mut self, frame: &Frame, lines: &PromptLines, height: u16) {
@@ -142,8 +227,8 @@ impl Painter {
         self.large_buffer = frame.height() > height;
         // No right prompt reaches a frame paint yet.
         self.exit_right_prompt = None;
-        // Click mapping reads the streaming layout, which a frame paint does
-        // not make: clicks do nothing until it reads the frame.
+        // The streaming layout of an earlier paint is no longer on screen.
+        // Clicks map through the frame, see `Painter::click_in_frame`.
         self.last_layout = None;
         let after_cursor = lines
             .exit_after_cursor

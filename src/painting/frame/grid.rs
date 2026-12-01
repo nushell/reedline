@@ -13,7 +13,7 @@
 //! [`Row::column_of`] turns a slot into a column, [`Row::source_at`] a
 //! column into the [`Source`] of the cell drawn there, which holds the
 //! buffer index. A place in the whole frame, row and column together, is a
-//! [`Position`].
+//! [`Position`], and [`Frame::hit`] says what is drawn there.
 
 /// A place in the frame: `row` counted from the frame's first row,
 /// `col` from the left edge.
@@ -59,6 +59,16 @@ pub(crate) enum Source {
     /// An escape sequence kept where it was written, whichever text it was
     /// in. It takes no column, so no click finds it.
     Escape,
+}
+
+/// What a [`Position`] in the frame points at, as [`Frame::hit`] finds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Hit {
+    /// A cell drawn on that column.
+    On(Source),
+    /// Nothing: the position is past the end of its row, whose last cell
+    /// is this one.
+    After(Source),
 }
 
 /// One grapheme on screen, or one of the blanks a tab is drawn as.
@@ -114,6 +124,24 @@ impl Row {
         }
         None
     }
+
+    /// What `column` points at on this row: the cell drawn there, or past
+    /// the row's end its last cell. `None` on a row that draws nothing.
+    ///
+    /// The last cell is looked for among the cells of no width too, since
+    /// the cell of a newline and the end of the buffer are such cells, and
+    /// past the end of a row is where a click finds them. An escape is
+    /// never it: it is no part of any text.
+    pub(super) fn hit(&self, column: u16) -> Option<Hit> {
+        self.source_at(column).map(Hit::On).or_else(|| {
+            self.cells
+                .iter()
+                .rev()
+                .map(|cell| cell.source)
+                .find(|source| *source != Source::Escape)
+                .map(Hit::After)
+        })
+    }
 }
 
 /// Everything one paint draws, laid out and not yet written: the rows from
@@ -148,10 +176,10 @@ impl Frame {
         u16::try_from(self.rows.len()).unwrap_or(u16::MAX)
     }
 
-    /// The source of the cell drawn at `at`, for click mapping. `None`
-    /// where the frame draws nothing.
-    pub(crate) fn source_at(&self, at: Position) -> Option<Source> {
-        self.rows.get(at.row as usize)?.source_at(at.col)
+    /// What `at` points at, for click mapping: see [`Row::hit`]. `None`
+    /// below the last row and on a row that draws nothing.
+    pub(crate) fn hit(&self, at: Position) -> Option<Hit> {
+        self.rows.get(at.row as usize)?.hit(at.col)
     }
 
     /// The first row to show when only `screen_rows` rows fit.

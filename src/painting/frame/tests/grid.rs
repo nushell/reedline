@@ -1,4 +1,4 @@
-use crate::painting::frame::grid::{Cell, Frame, Position, Row, Source};
+use crate::painting::frame::grid::{Cell, Frame, Hit, Position, Row, Source};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 use unicode_segmentation::UnicodeSegmentation;
@@ -78,14 +78,63 @@ fn a_frame_looks_a_column_up_on_its_row() {
     };
     assert_eq!(frame.height(), 2);
     assert_eq!(
-        frame.source_at(Position { row: 0, col: 2 }),
-        Some(Source::Buffer(0))
+        frame.hit(Position { row: 0, col: 2 }),
+        Some(Hit::On(Source::Buffer(0)))
     );
     assert_eq!(
-        frame.source_at(Position { row: 1, col: 1 }),
-        Some(Source::Buffer(4))
+        frame.hit(Position { row: 1, col: 1 }),
+        Some(Hit::On(Source::Buffer(4)))
     );
-    assert_eq!(frame.source_at(Position { row: 2, col: 0 }), None);
+    assert_eq!(frame.hit(Position { row: 2, col: 0 }), None);
+}
+
+/// A cell of no width, tagged `source`: an escape, or a place in the buffer
+/// that draws nothing.
+fn mark(source: Source) -> Cell {
+    Cell {
+        grapheme: String::new(),
+        width: 0,
+        source,
+    }
+}
+
+/// An escape is a cell too, so the cell on screen column `x` is not
+/// `cells[x]`. The lookup adds up widths and steps over it.
+#[test]
+fn a_cell_of_no_width_shifts_no_column() {
+    let mut row = row("ab", Some(0));
+    row.cells.insert(0, mark(Source::Escape));
+    row.cells.insert(2, mark(Source::Escape));
+    assert_eq!(row.hit(0), Some(Hit::On(Source::Buffer(0))));
+    assert_eq!(row.hit(1), Some(Hit::On(Source::Buffer(1))));
+}
+
+/// Past the end of a row the lookup answers with the row's last cell, which
+/// may have no width, but never with an escape.
+#[rstest]
+#[case::a_grapheme(&[], Some(Hit::After(Source::Buffer(1))))]
+#[case::the_cell_of_a_newline(&[Source::Buffer(2)], Some(Hit::After(Source::Buffer(2))))]
+#[case::an_escape_after_it(
+    &[Source::BufferEnd, Source::Escape],
+    Some(Hit::After(Source::BufferEnd))
+)]
+fn past_the_end_of_a_row_is_after_its_last_cell(
+    #[case] marks: &[Source],
+    #[case] expected: Option<Hit>,
+) {
+    let mut row = row("ab", Some(0));
+    row.cells.extend(marks.iter().copied().map(mark));
+    assert_eq!(row.hit(2), expected);
+    assert_eq!(row.hit(u16::MAX), expected);
+}
+
+#[test]
+fn a_row_that_draws_nothing_is_hit_nowhere() {
+    assert_eq!(Row::default().hit(0), None);
+    let escapes = Row {
+        cells: vec![mark(Source::Escape)],
+    };
+    assert_eq!(escapes.hit(0), None);
 }
 
 /// The viewport scrolls down just far enough to show the cursor's row, so

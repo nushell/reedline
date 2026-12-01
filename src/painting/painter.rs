@@ -655,6 +655,10 @@ pub struct Painter {
     /// replaces the streaming one: the switch goes away with the streaming
     /// painter.
     paints_frames: bool,
+    /// The frame the last paint drew, for click mapping. `None` after a
+    /// paint by the streaming painter, which leaves `last_layout` instead.
+    /// Read through `Painter::painted_frame`, which knows when it is stale.
+    painted_frame: Option<frame::PaintedFrame>,
 }
 
 impl Painter {
@@ -684,6 +688,7 @@ impl Painter {
             #[cfg(test)]
             cursor_queries: 0,
             paints_frames: false,
+            painted_frame: None,
         }
     }
 
@@ -1256,6 +1261,10 @@ impl Painter {
         use_ansi_coloring: bool,
         cursor_config: &Option<CursorConfig>,
     ) -> Result<()> {
+        // Whichever painter draws this paint, the frame of the one before is
+        // not what the screen shows after it.
+        self.painted_frame = None;
+
         // Taken first, so a paint that reserves none, as history search's
         // does, never inherits the rows of the one before.
         let reserved_status_rows = std::mem::take(&mut self.status_rows);

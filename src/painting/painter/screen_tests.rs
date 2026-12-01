@@ -1200,3 +1200,98 @@ fn a_tab_whose_stop_is_past_the_margin_wraps_in_the_frame_only() {
     assert_eq!(streaming, (vec!["abcdefghij".into()], (0, 1)));
     assert_eq!(frame, (vec!["abcdefghi".into(), "      j".into()], (7, 1)));
 }
+
+// Clicks through the frame. The painter keeps the frame of the last paint
+// with the anchor and the screen size it was drawn for, and answers from it
+// only while it still holds both.
+
+/// A session that paints frames, with `> ab` and `cd` painted below one row
+/// of host output.
+fn frame_session() -> Session {
+    let mut session = Session::after_output(20, 6, &["out"]);
+    session.painter.set_paints_frames(true);
+    session.paint(&FixedPrompt::new("> ", ""), "ab\ncd", "");
+    session
+}
+
+#[test]
+fn a_screen_cell_maps_to_the_frame_cell_drawn_on_it() {
+    use crate::painting::frame::{Hit, Source};
+    let session = frame_session();
+
+    // The frame starts on the anchor row, below the host's output.
+    assert_eq!(session.painter.frame_hit(2, 0), None);
+    assert_eq!(
+        session.painter.frame_hit(2, 1),
+        Some(Hit::On(Source::Buffer(0)))
+    );
+    assert_eq!(
+        session.painter.frame_hit(1, 2),
+        Some(Hit::On(Source::Buffer(4)))
+    );
+    assert_eq!(session.painter.frame_hit(0, 3), None);
+    assert_eq!(session.painter.frame_hit(20, 1), None);
+    assert_eq!(session.painter.frame_hit(0, 6), None);
+}
+
+/// A frame taller than the screen is drawn from its row `top`, so the first
+/// screen row is not the frame's first.
+#[test]
+fn a_screen_cell_maps_through_the_first_frame_row_shown() {
+    use crate::painting::frame::{Hit, Source};
+    let mut session = Session::new(10, 3, 0);
+    session.painter.set_paints_frames(true);
+
+    session.paint(&FixedPrompt::new("> ", ""), "1\n2\n3\n4\n5", "");
+
+    assert_eq!(session.screen.rows(), ["3", "4", "5"]);
+    assert_eq!(
+        session.painter.frame_hit(0, 0),
+        Some(Hit::On(Source::Buffer(4)))
+    );
+    assert_eq!(session.painter.frame_hit(0, 3), None);
+}
+
+/// Whatever draws outside a paint moves or invalidates the anchor, and a
+/// paint replaces the frame, so none of them has to say that the frame it
+/// left behind is stale.
+#[rstest::rstest]
+#[case::external_output(|s: &mut Session| s.commit(&["message"]))]
+#[case::a_resize(|s: &mut Session| s.painter.handle_resize(20, 6))]
+#[case::a_resize_the_terminal_does_not_report_where(|s: &mut Session| {
+    s.painter.handle_resize(30, 6);
+    s.painter.prompt_start_row = PromptStartRow::Stale(1);
+})]
+#[case::a_new_prompt_on_another_row(|s: &mut Session| {
+    s.host_output(b"\r\n\r\n\r\n");
+    s.painter
+        .initialize_prompt_position_with_size((20, 6), None)
+        .expect("no anchor");
+})]
+#[case::a_paint_by_the_streaming_painter(|s: &mut Session| {
+    s.paint(&FixedPrompt::new("> ", "").with_right("R", false), "ab\ncd", "");
+})]
+fn the_frame_of_a_paint_is_not_asked_once_something_else_drew(#[case] then: fn(&mut Session)) {
+    let mut session = frame_session();
+    assert!(session.painter.frame_hit(2, 1).is_some());
+
+    then(&mut session);
+
+    assert_eq!(session.painter.frame_hit(2, 1), None);
+    assert_eq!(session.painter.click_in_frame(2, 1, "ab\ncd"), None);
+}
+
+/// An idle callback leaves the anchor stale on every poll. The row is the
+/// same and the screen still shows the frame, so clicks keep working.
+#[test]
+fn an_anchor_that_is_only_stale_keeps_the_frame() {
+    let mut session = frame_session();
+
+    session.painter.invalidate_prompt_start_row();
+
+    assert_eq!(
+        session.painter.click_in_frame(3, 1, "ab\ncd"),
+        Some(Some(1))
+    );
+    assert_eq!(session.painter.click_in_frame(0, 1, "ab\ncd"), Some(None));
+}

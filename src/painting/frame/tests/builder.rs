@@ -1,6 +1,6 @@
 use super::{indices, texts};
 use crate::painting::frame::builder::Builder;
-use crate::painting::frame::grid::{Frame, Position, Source};
+use crate::painting::frame::grid::{Frame, Hit, Position, Source};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
@@ -278,8 +278,8 @@ fn every_blank_of_a_tab_carries_the_tabs_index() {
     assert_eq!(indices(&frame.rows[0]), expected);
     // A click on any of its columns finds the tab.
     assert_eq!(
-        frame.source_at(Position { row: 0, col: 4 }),
-        Some(Source::Buffer(1))
+        frame.hit(Position { row: 0, col: 4 }),
+        Some(Hit::On(Source::Buffer(1)))
     );
 }
 

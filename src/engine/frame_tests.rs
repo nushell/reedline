@@ -1,16 +1,45 @@
 //! The frame painter against the streaming one through the whole engine:
 //! the buffer highlighted, selected and rendered as `buffer_paint` renders
 //! it, painted on a test screen. While the frame painter replaces the
-//! streaming one, both must leave the same screen, so these assert on what
-//! the screen shows, never on the bytes emitted.
+//! streaming one, both must leave the same screen and put a click on the
+//! same grapheme, so these assert on what the screen shows and where the
+//! cursor goes, never on the bytes emitted.
+//!
+//! Where the streaming painter maps a click wrongly, the frame is pinned to
+//! the right answer and the streaming painter to what it does, apart.
 
 use super::*;
 use pretty_assertions::assert_eq;
+use rstest::rstest;
 use std::borrow::Cow;
 
-/// A prompt of fixed strings: `> `, no indicator, and `: ` after each
-/// newline of the buffer.
-struct Fixed;
+/// A prompt of fixed strings: `> ` on the left, no indicator, and
+/// `continuation` after each newline of the buffer.
+#[derive(Default)]
+struct Fixed {
+    continuation: &'static str,
+    right: &'static str,
+}
+
+/// [`Fixed`] with nothing after a newline, where the streaming painter maps
+/// clicks on every line as the frame does.
+const BARE: Fixed = Fixed {
+    continuation: "",
+    right: "",
+};
+
+/// [`Fixed`] with `: ` after each newline.
+const CONTINUED: Fixed = Fixed {
+    continuation: ": ",
+    right: "",
+};
+
+/// [`BARE`] with a right prompt, which the frame cannot draw yet: a paint of
+/// it falls back to the streaming painter.
+const WITH_RIGHT: Fixed = Fixed {
+    continuation: "",
+    right: "R",
+};
 
 impl Prompt for Fixed {
     fn render_prompt_left(&self) -> Cow<'_, str> {
@@ -18,7 +47,7 @@ impl Prompt for Fixed {
     }
 
     fn render_prompt_right(&self) -> Cow<'_, str> {
-        "".into()
+        self.right.into()
     }
 
     fn render_prompt_indicator(&self, _prompt_mode: PromptEditMode) -> Cow<'_, str> {
@@ -26,7 +55,7 @@ impl Prompt for Fixed {
     }
 
     fn render_prompt_multiline_indicator(&self) -> Cow<'_, str> {
-        ": ".into()
+        self.continuation.into()
     }
 
     fn render_prompt_history_search_indicator(
@@ -34,6 +63,30 @@ impl Prompt for Fixed {
         _history_search: PromptHistorySearch,
     ) -> Cow<'_, str> {
         "? ".into()
+    }
+}
+
+/// Hints `self.0` after whatever the buffer holds.
+struct FixedHint(&'static str);
+
+impl Hinter for FixedHint {
+    fn handle(
+        &mut self,
+        _line: &str,
+        _pos: usize,
+        _history: &dyn History,
+        _use_ansi_coloring: bool,
+        _cwd: &str,
+    ) -> String {
+        self.0.to_string()
+    }
+
+    fn complete_hint(&self) -> String {
+        self.0.to_string()
+    }
+
+    fn next_hint_token(&self) -> String {
+        self.0.to_string()
     }
 }
 
@@ -62,13 +115,50 @@ fn insert(rl: &mut Reedline, text: &str) {
     rl.run_edit_commands(&[EditCommand::InsertString(text.into())]);
 }
 
-/// Repaint and return what the screen shows: its rows and the cursor.
-fn paint(rl: &mut Reedline) -> (Vec<String>, (u16, u16)) {
-    rl.repaint(&Fixed).expect("repaint failed");
+/// Make `text` the buffer with the cursor on byte `cursor`, away from where
+/// a click is expected to put it.
+fn set_buffer(rl: &mut Reedline, text: &str, cursor: usize) {
+    rl.editor
+        .set_buffer(text.to_string(), UndoBehavior::CreateUndoPoint);
+    rl.editor.edit_buffer(
+        |buffer| buffer.set_insertion_point(cursor),
+        UndoBehavior::MoveCursor,
+    );
+}
+
+/// Repaint under `prompt` and return what the screen shows: its rows and
+/// the cursor.
+fn paint(rl: &mut Reedline, prompt: &Fixed) -> (Vec<String>, (u16, u16)) {
+    rl.repaint(prompt).expect("repaint failed");
     (
         rl.painter.screen_rows_for_test(),
         rl.painter.screen_cursor_for_test(),
     )
+}
+
+/// Left-click the screen cell `(column, row)` and return the byte the
+/// cursor is on after it.
+fn click(rl: &mut Reedline, (column, row): (u16, u16)) -> usize {
+    rl.handle_event(
+        &BARE,
+        ReedlineEvent::Mouse {
+            column,
+            row,
+            button: MouseButton::Left,
+        },
+    )
+    .expect("the click failed");
+    rl.editor.insertion_point()
+}
+
+/// Paint `text` under `prompt` with the cursor on byte `cursor`, click
+/// `at`, and return where the cursor went, through each painter.
+fn click_through_both(prompt: &Fixed, text: &str, cursor: usize, at: (u16, u16)) -> [usize; 2] {
+    both_painters((20, 6), |rl| {
+        set_buffer(rl, text, cursor);
+        paint(rl, prompt);
+        click(rl, at)
+    })
 }
 
 /// A control character shows as its caret form through either painter, and
@@ -77,7 +167,7 @@ fn paint(rl: &mut Reedline) -> (Vec<String>, (u16, u16)) {
 fn a_control_character_draws_as_its_caret_form_through_both_painters() {
     let [streaming, frame] = both_painters((20, 6), |rl| {
         insert(rl, "a\x01b\n\x1b[2Kc");
-        paint(rl)
+        paint(rl, &CONTINUED)
     });
 
     assert_eq!(frame, streaming);
@@ -88,7 +178,7 @@ fn a_control_character_draws_as_its_caret_form_through_both_painters() {
 /// A selection over a newline shows on a blank at the end of the line. The
 /// blank takes a column, which the cursor of a line that fills the screen
 /// width tells: it pushes the row over.
-#[rstest::rstest]
+#[rstest]
 #[case::plain(false)]
 #[case::colored(true)]
 fn a_selected_newline_takes_its_blank_through_both_painters(#[case] colors: bool) {
@@ -96,8 +186,241 @@ fn a_selected_newline_takes_its_blank_through_both_painters(#[case] colors: bool
         rl.use_ansi_coloring = colors;
         insert(rl, "abcd\nef");
         rl.run_edit_commands(&[EditCommand::SelectAll]);
-        paint(rl)
+        paint(rl, &CONTINUED)
     });
 
     assert_eq!(frame, streaming);
+}
+
+/// Clicks both painters put on the same grapheme. Each buffer is drawn from
+/// column 2, after `> `, and nothing follows a newline.
+#[rstest]
+#[case::the_second_line("ab\ncd\nef", (1, 1), 4)]
+#[case::the_third_line("ab\ncd\nef", (0, 2), 6)]
+#[case::the_left_half_of_a_caret_form("a\x01b\ncd", (3, 0), 1)]
+#[case::the_right_half_of_a_caret_form("a\x01b\ncd", (4, 0), 1)]
+#[case::after_a_control_character("a\x01b\ncd", (5, 0), 2)]
+#[case::the_line_after_a_control_character("a\x01b\ncd", (1, 1), 5)]
+#[case::the_left_half_of_a_wide_grapheme("aあb", (3, 0), 1)]
+#[case::the_right_half_of_a_wide_grapheme("aあb", (4, 0), 1)]
+#[case::after_a_wide_grapheme("aあb", (5, 0), 4)]
+#[case::past_the_end_of_the_last_line("ab\ncd", (10, 1), 5)]
+fn a_click_lands_on_the_same_grapheme_through_both_painters(
+    #[case] text: &str,
+    #[case] at: (u16, u16),
+    #[case] expected: usize,
+) {
+    let [streaming, frame] = click_through_both(&BARE, text, 0, at);
+
+    assert_eq!(frame, expected);
+    assert_eq!(streaming, frame);
+}
+
+/// The prompt and the rows below the buffer are no place in it. A click
+/// there leaves the cursor, parked on byte 1, where it is.
+#[rstest]
+#[case::the_prompt((0, 0))]
+#[case::below_the_buffer((0, 3))]
+#[case::below_the_screen((0, 40))]
+#[case::right_of_the_screen((40, 0))]
+fn a_click_outside_the_buffer_does_nothing_through_both_painters(#[case] at: (u16, u16)) {
+    let [streaming, frame] = click_through_both(&BARE, "ab\ncd", 1, at);
+
+    assert_eq!(frame, 1);
+    assert_eq!(streaming, frame);
+}
+
+/// The streaming painter maps a click by walking the buffer as if nothing
+/// were drawn after a newline, so under a continuation every line but the
+/// first is off by its width. The frame knows which cells are the
+/// continuation's.
+#[rstest]
+// `d` is on column 3. The streaming painter finds nothing there.
+#[case::the_second_line("ab\ncd\nef", (3, 1), 4, 0)]
+#[case::the_third_line("ab\ncd\nef", (2, 2), 6, 8)]
+// The continuation itself is no place in the buffer. The streaming painter
+// takes its first column for `c`.
+#[case::the_continuation("ab\ncd", (0, 1), 0, 3)]
+fn under_a_continuation_only_the_frame_finds_the_grapheme_clicked(
+    #[case] text: &str,
+    #[case] at: (u16, u16),
+    #[case] expected: usize,
+    #[case] streaming_lands_on: usize,
+) {
+    let [streaming, frame] = click_through_both(&CONTINUED, text, 0, at);
+
+    assert_eq!(frame, expected);
+    assert_eq!(streaming, streaming_lands_on);
+}
+
+/// A newline is a place in the buffer, the end of its line, and the frame
+/// gives it a cell. The streaming painter walks past it, so a click there
+/// does nothing, and the cursor stays on byte 0.
+#[rstest]
+#[case::past_the_end_of_a_line("ab\ncd", (10, 0), 2)]
+#[case::on_an_empty_line("ab\n\ncd", (0, 1), 3)]
+#[case::past_the_start_of_an_empty_line("ab\n\ncd", (7, 1), 3)]
+fn only_the_frame_puts_a_click_at_the_end_of_a_line(
+    #[case] text: &str,
+    #[case] at: (u16, u16),
+    #[case] expected: usize,
+) {
+    let [streaming, frame] = click_through_both(&BARE, text, 0, at);
+
+    assert_eq!(frame, expected);
+    assert_eq!(streaming, 0);
+}
+
+/// The blank a selected newline shows on is the newline: a click on it goes
+/// to the end of that line, and one on the line below is not pushed along
+/// by it. The streaming painter finds nothing on the blank.
+#[test]
+fn a_click_on_the_blank_of_a_selected_newline_goes_to_the_end_of_its_line() {
+    let run = |at: (u16, u16)| {
+        both_painters((20, 6), |rl| {
+            set_buffer(rl, "ab\ncd", 0);
+            rl.run_edit_commands(&[EditCommand::SelectAll]);
+            paint(rl, &BARE);
+            click(rl, at)
+        })
+    };
+
+    let [streaming, frame] = run((4, 0));
+    assert_eq!(frame, 2);
+    assert_eq!(streaming, 5, "the cursor `SelectAll` left at the end");
+
+    let [streaming, frame] = run((1, 1));
+    assert_eq!(frame, 4);
+    assert_eq!(streaming, frame);
+}
+
+/// A real space before a selected newline is a grapheme of its own, next to
+/// the newline's blank.
+#[test]
+fn a_trailing_space_is_not_taken_for_the_blank_of_a_selected_newline() {
+    let run = |at: (u16, u16)| {
+        let [_, frame] = both_painters((20, 6), |rl| {
+            set_buffer(rl, "ab \ncd", 0);
+            rl.run_edit_commands(&[EditCommand::SelectAll]);
+            paint(rl, &BARE);
+            click(rl, at)
+        });
+        frame
+    };
+
+    assert_eq!(run((4, 0)), 2, "the space");
+    assert_eq!(run((5, 0)), 3, "the newline's blank");
+}
+
+/// The hint is not in the buffer. A click on it means the end of the buffer.
+#[test]
+fn a_click_on_the_hint_goes_to_the_end_of_the_buffer() {
+    let [streaming, frame] = both_painters((20, 6), |rl| {
+        rl.hinter = Some(Box::new(FixedHint("cd")));
+        set_buffer(rl, "ab", 0);
+        let (rows, _) = paint(rl, &BARE);
+        assert_eq!(rows[0], "> abcd");
+        click(rl, (5, 0))
+    });
+
+    assert_eq!(frame, 2);
+    assert_eq!(streaming, frame);
+}
+
+/// A buffer taller than the screen shows its last rows. A click maps
+/// through the rows that are on screen, not the ones scrolled out.
+#[rstest]
+#[case::the_first_row_shown((0, 0), 4)]
+#[case::the_row_below((0, 1), 6)]
+fn a_click_after_the_buffer_scrolled_finds_the_row_on_screen(
+    #[case] at: (u16, u16),
+    #[case] expected: usize,
+) {
+    let [streaming, frame] = both_painters((20, 3), |rl| {
+        set_buffer(rl, "1\n2\n3\n4\n5", 9);
+        let (rows, _) = paint(rl, &BARE);
+        assert_eq!(rows, ["3", "4", "5"]);
+        // Away from the row clicked, without a repaint.
+        rl.editor.edit_buffer(
+            |buffer| buffer.set_insertion_point(0),
+            UndoBehavior::MoveCursor,
+        );
+        click(rl, at)
+    });
+
+    assert_eq!(frame, expected);
+    assert_eq!(streaming, frame);
+}
+
+/// A paint the frame cannot draw goes through the streaming painter, and a
+/// click after it has to map through that paint, not through the frame of
+/// the one before: `z` of the second buffer, where the first one had the
+/// end of its line.
+#[test]
+fn a_click_after_a_paint_that_fell_back_maps_through_the_streaming_layout() {
+    let [streaming, frame] = both_painters((20, 6), |rl| {
+        set_buffer(rl, "ab\ncd", 0);
+        paint(rl, &BARE);
+        set_buffer(rl, "wxyz", 0);
+        paint(rl, &WITH_RIGHT);
+        click(rl, (5, 0))
+    });
+
+    assert_eq!(frame, 3);
+    assert_eq!(streaming, frame);
+}
+
+/// The reverse: after a frame paint the layout the streaming painter left
+/// is no longer on screen. Mapped through it, the click on `b` would name
+/// byte 2 of `wxyz`, which is inside the `あ`.
+#[test]
+fn a_click_after_a_frame_paint_does_not_map_through_an_older_streaming_layout() {
+    let [streaming, frame] = both_painters((20, 6), |rl| {
+        set_buffer(rl, "wxyz", 0);
+        paint(rl, &WITH_RIGHT);
+        set_buffer(rl, "あb\ncd", 7);
+        paint(rl, &BARE);
+        click(rl, (4, 0))
+    });
+
+    assert_eq!(frame, 3);
+    assert_eq!(streaming, frame);
+}
+
+/// The engine keeps a snapshot for the streaming painter's click mapping.
+/// It has to go with the paint it was made from.
+#[test]
+fn a_frame_paint_drops_the_snapshot_of_the_streaming_paint_before_it() {
+    let mut rl = engine(true, (20, 6));
+    set_buffer(&mut rl, "ab", 0);
+
+    paint(&mut rl, &WITH_RIGHT);
+    assert!(rl.last_render_snapshot.is_some());
+
+    paint(&mut rl, &BARE);
+    assert!(rl.last_render_snapshot.is_none());
+}
+
+/// No position is too far out to click on, and wherever a click lands, the
+/// cursor stays on a grapheme of the buffer.
+#[rstest]
+#[case::an_empty_buffer("")]
+#[case::lines_and_an_empty_one("ab\n\ncd")]
+#[case::wide_control_and_tab("aあ\x01\tb\r\nc")]
+#[case::taller_than_the_screen("1\n2\n3\n4\n5\n6\n7\n8")]
+fn a_click_anywhere_leaves_the_cursor_on_a_grapheme(#[case] text: &str) {
+    let mut rl = engine(true, (10, 4));
+    rl.hinter = Some(Box::new(FixedHint(" hint\nmore")));
+    let far = [u16::MAX - 1, u16::MAX];
+    for row in (0..8).chain(far) {
+        for column in (0..14).chain(far) {
+            set_buffer(&mut rl, text, text.len());
+            paint(&mut rl, &CONTINUED);
+            let cursor = click(&mut rl, (column, row));
+            assert!(
+                text.is_char_boundary(cursor) && cursor <= text.len(),
+                "({column}, {row}) put the cursor on byte {cursor} of {text:?}"
+            );
+        }
+    }
 }
