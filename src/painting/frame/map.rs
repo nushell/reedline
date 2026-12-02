@@ -22,6 +22,7 @@ impl Source {
             Source::RightPrompt => 'R',
             Source::Escape => '^',
             Source::Mark => 'M',
+            Source::Menu => 'N',
         }
     }
 }
@@ -42,9 +43,9 @@ impl Frame {
     /// screen column has the letter of the cell that covers it, a wide
     /// grapheme on both its columns: `P` prompt, `I` indicator, `C`
     /// continuation, `B` buffer, `H` hint, `S` status line, `F` footer,
-    /// `R` right prompt, and `.` for a column no cell covers, which is the
-    /// gap before the right prompt. Past the last cell of a row there is
-    /// nothing, and the line ends.
+    /// `R` right prompt, `N` menu, and `.` for a column no cell covers,
+    /// which is the gap before the right prompt. Past the last cell of a
+    /// row there is nothing, and the line ends.
     ///
     /// A cell of no width takes no column, so it is on a line of its own,
     /// under the column the next cell starts on: `^` an escape that is kept

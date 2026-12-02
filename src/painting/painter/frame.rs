@@ -216,7 +216,7 @@ impl Painter {
         let footer = reserved_rows_text(footer, reserved_footer_rows, use_ansi_coloring);
         let (before, after) = lines.frame_buffer();
         let width = self.screen_width();
-        let lay_out = |marks: &Option<PaintMarks>| {
+        let lay_out = |marks: &Option<PaintMarks>, height: u16| {
             layout(&LayoutInput {
                 prompt_left: &parts.left,
                 indicator: &parts.indicator,
@@ -229,19 +229,22 @@ impl Painter {
                 prompt_right: &parts.right,
                 right_prompt_on_last_line: *right_prompt_on_last_line,
                 marks: marks.as_ref().map(PaintMarks::borrowed),
+                menu: None,
                 width,
+                height,
             })
         };
 
         let mut marks = self.paint_marks();
-        let mut frame = lay_out(&marks);
+        let height = self.screen_height();
+        let mut frame = lay_out(&marks, height);
 
         // As `repaint_buffer` starts, with the frame's own row counts. The
         // layout above is pure, so the reset and the hide are still the
         // first bytes out. Everything that asks the terminal runs in there,
         // before anything is drawn. Its reconcile can grow the height, which
         // changes the rows shown, so they are worked out again after.
-        let shown = frame.viewport(self.screen_height());
+        let shown = frame.viewport(height);
         self.begin_paint(
             frame.prompt_rows(),
             frame
@@ -255,12 +258,12 @@ impl Painter {
         // the full prompt start is due again. The marks take no column, so
         // the frame laid out again has the rows and the cursor of the first.
         let marks_now = self.paint_marks();
+        let height = self.screen_height();
         if marks_now != marks {
             marks = marks_now;
-            frame = lay_out(&marks);
+            frame = lay_out(&marks, height);
         }
 
-        let height = self.screen_height();
         let shown = frame.viewport(height);
         let visible = shown.end.saturating_sub(shown.start);
 

@@ -8,6 +8,7 @@ mod click;
 mod grid;
 mod layout;
 mod map;
+mod menu;
 mod style;
 mod token;
 mod write;

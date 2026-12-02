@@ -261,7 +261,20 @@ impl Builder {
             prompt_rows,
             status: height..height,
             footer: height..height,
+            menu: None,
         }
+    }
+
+    /// Drop every row from row `rows` down, with all that was put on them,
+    /// and leave the walk on the last row kept.
+    ///
+    /// For what an open menu displaces: the text below the cursor's row,
+    /// and a status line or a footer that turned out to leave the menu no
+    /// room. Rows put after this start from where [`Builder::put_rows`] is
+    /// told to.
+    pub(super) fn keep_rows(&mut self, rows: u16) {
+        self.rows.truncate(usize::from(rows).max(1));
+        self.row = self.row.min(rows.saturating_sub(1));
     }
 
     /// Draw one grapheme where [`advance_grapheme`] puts it, which may be

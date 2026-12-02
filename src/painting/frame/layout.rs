@@ -3,8 +3,9 @@
 
 use super::{
     builder::Builder,
-    grid::{Aside, Frame, Position, Source},
+    grid::{Aside, Frame, MenuArea, Position, Row, Source},
 };
+use crate::painting::utils::fit_status_rows;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// A run of the buffer in one style, as the editor holds it.
@@ -51,6 +52,28 @@ pub(crate) struct Marks<'a> {
     pub(crate) continuation: &'a str,
     /// Before the right prompt.
     pub(crate) right: &'a str,
+}
+
+/// An open menu as the layout needs it: the rows it asks for, and a way to
+/// have it drawn once the layout knows the rows it gets.
+///
+/// A menu is a function from its area to cells. The layout chooses the
+/// area, calls `draw` with it, and lays the text that comes back out as
+/// cells of that area, see [`layout`]. Nothing here is a menu itself, so
+/// the layout stays free of whatever a menu needs to draw.
+#[derive(Clone, Copy)]
+pub(crate) struct MenuSlot<'a> {
+    /// Rows the menu books, `Menu::menu_required_lines`. The status line
+    /// and the footer are drawn only where they leave these free, and the
+    /// area has them while the screen does.
+    pub(crate) wanted: u16,
+    /// Rows of the menu that stay on screen whatever the block above it
+    /// takes, `Menu::min_rows`. No more than it books.
+    pub(crate) min: u16,
+    /// The menu drawn into an area of so many rows and columns, as text:
+    /// its rows separated by `\n`, colored by escape sequences, as
+    /// `Menu::menu_string` returns it. Rows past the area are not drawn.
+    pub(crate) draw: &'a dyn Fn(u16, u16) -> String,
 }
 
 /// One side of the buffer, before the cursor or after it.
@@ -110,8 +133,13 @@ pub(crate) struct LayoutInput<'a> {
     pub(crate) right_prompt_on_last_line: bool,
     /// The semantic prompt markers, `None` when the terminal gets none.
     pub(crate) marks: Option<Marks<'a>>,
+    /// The open menu, `None` without one.
+    pub(crate) menu: Option<MenuSlot<'a>>,
     /// Columns of the screen.
     pub(crate) width: u16,
+    /// Rows of the screen. Only a menu needs them: its area is what the
+    /// screen has left below the cursor's row.
+    pub(crate) height: u16,
 }
 
 /// Lay `input` out into a frame `input.width` columns wide.
@@ -127,9 +155,32 @@ pub(crate) struct LayoutInput<'a> {
 /// cursor's when nothing is drawn below it, as after a line that fills the
 /// width. An empty last line of the buffer is a row of the block too.
 ///
-/// One builder walks all of it but the right prompt, so the style in
-/// effect runs through the parts in that order, as it does in what the
-/// streaming painter prints. See [`LayoutInput`].
+/// One builder walks all of it but the right prompt and the menu, so the
+/// style in effect runs through the parts in that order, as it does in what
+/// the streaming painter prints. See [`LayoutInput`].
+///
+/// # With a menu
+///
+/// ```text
+/// prompt  indicator  buffer ...           down to the cursor's row
+/// status                                  while the menu keeps its rows
+/// footer
+/// menu                                    its area
+/// ```
+///
+/// An open menu takes the place of everything below the cursor's row. The
+/// rows of the buffer below it are not drawn, nor is the hint. The status
+/// line and the footer go between the cursor's row and the menu, and only
+/// with a row to spare below the rows the menu books: the footer gives way
+/// first, then the status line, see [`MenuSlot::rows_above`].
+///
+/// The menu's area starts on the row after those and is as wide as the
+/// screen. It is asked for the rows the screen has from there down, the
+/// frame drawn from the top row, and for its [`MenuSlot::min`] where the
+/// block leaves fewer: those stay, and [`Frame::viewport`] gives up rows
+/// above the cursor's for them. What the menu draws is laid out by a
+/// builder of its own, so its styles are its own, and cut to the rows it
+/// was asked for.
 pub(crate) fn layout(input: &LayoutInput<'_>) -> Frame {
     // Every part by name, so that one added to the input and not drawn
     // here does not compile.
@@ -145,7 +196,9 @@ pub(crate) fn layout(input: &LayoutInput<'_>) -> Frame {
         prompt_right,
         right_prompt_on_last_line,
         marks,
+        menu,
         width,
+        height,
     } = *input;
 
     let mut builder = Builder::new(width.max(1));
@@ -180,11 +233,36 @@ pub(crate) fn layout(input: &LayoutInput<'_>) -> Frame {
 
     put_buffer(&mut builder, after, continuation, &mut count);
     builder.buffer_end();
-    builder.put(hint, Source::Hint);
 
-    let block_rows = builder.row().max(cursor.row).saturating_add(1);
-    let status = builder.put_rows(block_rows, status, Source::Status);
-    let footer = builder.put_rows(status.end, footer, Source::Footer);
+    let block_rows = match menu {
+        // A menu opens below the cursor's row, over whatever follows it.
+        Some(_) => {
+            let rows = cursor.row.saturating_add(1);
+            builder.keep_rows(rows);
+            rows
+        }
+        None => {
+            builder.put(hint, Source::Hint);
+            builder.row().max(cursor.row).saturating_add(1)
+        }
+    };
+    let mut status = builder.put_rows(block_rows, status, Source::Status);
+    let mut footer = builder.put_rows(status.end, footer, Source::Footer);
+    if let Some(menu) = menu {
+        // How many rows each takes is known only now that they are put.
+        let rows = |range: &std::ops::Range<u16>| range.end.saturating_sub(range.start);
+        let (status_rows, footer_rows) =
+            menu.rows_above(height, block_rows, rows(&status), rows(&footer));
+        if footer_rows < rows(&footer) {
+            builder.keep_rows(footer.start);
+            footer = footer.start..footer.start;
+        }
+        if status_rows < rows(&status) {
+            builder.keep_rows(status.start);
+            status = status.start..status.start;
+            footer = status.clone();
+        }
+    }
 
     // A row the text wrapped off has no room, whatever its cells leave.
     let prompt_right = match builder.wraps(right_row) {
@@ -194,6 +272,9 @@ pub(crate) fn layout(input: &LayoutInput<'_>) -> Frame {
     let mut frame = builder.frame(cursor, prompt_rows);
     frame.status = status;
     frame.footer = footer;
+    if let Some(menu) = menu {
+        put_menu(&mut frame, menu, width, height);
+    }
     let right_mark = marks.map(|marks| marks.right);
     put_right_prompt(
         &mut frame,
@@ -203,6 +284,81 @@ pub(crate) fn layout(input: &LayoutInput<'_>) -> Frame {
         width,
     );
     frame
+}
+
+impl MenuSlot<'_> {
+    /// The rows of a status line and of a footer that are drawn above this
+    /// menu, of the `status` and `footer` rows they take, below a block of
+    /// `block` rows on a screen of `height`.
+    ///
+    /// Both need a row to spare below the rows the menu books, as they
+    /// need one below the block without a menu. The footer gives way
+    /// first, see [`fit_status_rows`].
+    ///
+    /// ```text
+    /// a block of 1 row, a menu that books 3, a status line of 1, a footer of 1
+    ///   screen of 7  ->  (1, 1)   both, and a row to spare
+    ///   screen of 6  ->  (1, 0)   the footer gives way
+    ///   screen of 5  ->  (0, 0)   and the status line
+    /// ```
+    fn rows_above(self, height: u16, block: u16, status: u16, footer: u16) -> (u16, u16) {
+        let room = height
+            .saturating_sub(block)
+            .saturating_sub(self.wanted)
+            .saturating_sub(1);
+        fit_status_rows(status, footer, room)
+    }
+}
+
+/// Lay `text` out as a frame of its own, `width` columns wide and no more
+/// than `rows` rows tall, and return its rows, every cell tagged `source`.
+/// Empty `text` has no rows.
+///
+/// By a builder of its own: it starts plain whatever the frame it goes into
+/// has on, a style it leaves on stays inside it, and a tab counts from its
+/// own first column. Text wider than `width` wraps, and what then runs past
+/// `rows` is cut.
+fn sub_frame(text: &str, source: Source, width: u16, rows: u16) -> Vec<Row> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut builder = Builder::new(width.max(1));
+    builder.put(text, source);
+    let mut drawn = builder.frame(Position::default(), 1).rows;
+    drawn.truncate(usize::from(rows));
+    drawn
+}
+
+/// Put `menu` on rows of its own below the last row of `frame`, as wide as
+/// the screen, and record the area. See [`layout`].
+///
+/// The area has the rows the menu books where the screen has them, also
+/// those the menu draws nothing on, and every row it draws beyond them.
+fn put_menu(frame: &mut Frame, menu: MenuSlot<'_>, width: u16, height: u16) {
+    let first = frame.height();
+    // The cursor's row has to stay with them, so never the whole screen.
+    let min = menu.min.min(menu.wanted).min(height.saturating_sub(1));
+    let asked = height.saturating_sub(first).max(min);
+    let text = (menu.draw)(asked, width);
+    // A line break after the last row opens no row.
+    let mut rows = sub_frame(
+        text.trim_end_matches(['\r', '\n']),
+        Source::Menu,
+        width,
+        asked,
+    );
+    let booked = usize::from(menu.wanted.min(asked));
+    if rows.len() < booked {
+        rows.resize_with(booked, Row::default);
+    }
+    frame.rows.extend(rows);
+    frame.menu = Some(MenuArea {
+        rows: first..frame.height(),
+        column: 0,
+        width,
+        asked,
+        min,
+    });
 }
 
 /// Put the right prompt on row `row` of `frame`, up against the margin of a

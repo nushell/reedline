@@ -31,7 +31,9 @@ fn colored<'a>(before: BufferText<'a>, after: BufferText<'a>) -> LayoutInput<'a>
         prompt_right: "",
         right_prompt_on_last_line: false,
         marks: None,
+        menu: None,
         width: 20,
+        height: 24,
     }
 }
 

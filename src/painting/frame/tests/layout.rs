@@ -19,7 +19,9 @@ fn input<'a>(before: &'a str, after: &'a str) -> LayoutInput<'a> {
         prompt_right: "",
         right_prompt_on_last_line: false,
         marks: None,
+        menu: None,
         width: 10,
+        height: 24,
     }
 }
 

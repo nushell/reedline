@@ -36,7 +36,9 @@ fn prompt_input<'a>(before: &'a str, after: &'a str, width: u16) -> LayoutInput<
         prompt_right: "",
         right_prompt_on_last_line: false,
         marks: None,
+        menu: None,
         width,
+        height: 24,
     }
 }
 

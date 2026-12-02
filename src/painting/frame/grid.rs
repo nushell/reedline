@@ -35,8 +35,7 @@ pub(crate) struct Position {
 /// on it can be turned into what it means: a place in the buffer, the end
 /// of it, or nothing. The row a cell is on says nothing of that.
 ///
-/// Only what the layout draws has a variant. The menu, whose cells will
-/// name the item they show, gets its own with the package that draws it.
+/// Only what the layout draws has a variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Source {
     /// The left prompt.
@@ -79,6 +78,11 @@ pub(crate) enum Source {
     /// and apart from them so that the marks of a frame can be told from
     /// the other sequences kept in it.
     Mark,
+    /// A menu, on the rows of its [`MenuArea`]. Which entry of the menu a
+    /// cell shows it does not say: the menu drew its rows as text, and only
+    /// the menu knows what is where in them. A click is answered from the
+    /// area, see [`Frame::hit`].
+    Menu,
 }
 
 /// What a [`Position`] in the frame points at, as [`Frame::hit`] finds it.
@@ -151,6 +155,44 @@ pub(crate) struct RightPrompt {
     /// ends in: its cells in their styles, without its semantic mark,
     /// which the exit path does not send again.
     pub(crate) text: String,
+}
+
+/// The rectangle of a frame that a menu is drawn in.
+///
+/// ```text
+/// > ls -l
+/// status
+/// item1  item2        rows 2..4, from column 0, as wide as the screen
+/// item3  item4
+/// ```
+///
+/// A menu is a function from its area to cells: the layout chooses the
+/// rectangle, asks the menu for that many rows and puts what it draws there.
+/// The rectangle is the menu's whether or not a cell covers a place in it,
+/// so a click on the blank end of one of its rows is still a click on the
+/// menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MenuArea {
+    /// The rows of the frame it takes.
+    pub(crate) rows: Range<u16>,
+    /// The column it starts on.
+    pub(crate) column: u16,
+    /// Columns it takes.
+    pub(crate) width: u16,
+    /// Rows the menu was asked to draw at most, which is what it has to be
+    /// told again to say which entry is on one of them.
+    pub(crate) asked: u16,
+    /// How many of `rows`, from the first, have to stay on screen with the
+    /// cursor's row. See [`Frame::viewport`].
+    pub(crate) min: u16,
+}
+
+impl MenuArea {
+    /// Whether `at` is inside the rectangle.
+    fn contains(&self, at: Position) -> bool {
+        let columns = self.column..self.column.saturating_add(self.width);
+        self.rows.contains(&at.row) && columns.contains(&at.col)
+    }
 }
 
 /// One screen row: its cells from left to right.
@@ -247,6 +289,9 @@ pub(crate) struct Frame {
     /// The rows of the prompt footer, after the status line's. Empty
     /// without one.
     pub(super) footer: Range<u16>,
+    /// Where the menu is drawn, `None` without one. Its rows follow the
+    /// footer's.
+    pub(super) menu: Option<MenuArea>,
 }
 
 impl Frame {
@@ -264,6 +309,11 @@ impl Frame {
     /// The rows of the prompt footer, empty without one.
     pub(crate) fn footer_rows(&self) -> Range<u16> {
         self.footer.clone()
+    }
+
+    /// The rectangle the menu is drawn in, `None` without a menu.
+    pub(crate) fn menu_area(&self) -> Option<&MenuArea> {
+        self.menu.as_ref()
     }
 
     /// Where the cursor goes.
@@ -321,7 +371,14 @@ impl Frame {
 
     /// What `at` points at, for click mapping: see [`Row::hit`]. `None`
     /// below the last row and on a row that draws nothing.
+    ///
+    /// Anywhere inside the [`MenuArea`] the answer is the menu, also where
+    /// none of its cells is: the rectangle is the menu's, and which entry
+    /// is at a place in it only the menu can say.
     pub(crate) fn hit(&self, at: Position) -> Option<Hit> {
+        if self.menu.as_ref().is_some_and(|area| area.contains(at)) {
+            return Some(Hit::On(Source::Menu));
+        }
         self.rows.get(at.row as usize)?.hit(at.col)
     }
 
@@ -363,8 +420,37 @@ impl Frame {
     ///
     /// With no screen at all the answer is empty, and starts on the
     /// cursor's row.
+    ///
+    /// # With a menu
+    ///
+    /// The first [`MenuArea::min`] rows of the menu have to stay as well,
+    /// below the cursor's row. The layout has seen to the rest already,
+    /// since it needs the screen's height to choose the menu's area: the
+    /// status line and the footer are in the frame only where they leave
+    /// the menu its rows, nothing of the block is below the cursor's row,
+    /// and the menu was asked for no more rows than fit. What is left to
+    /// give up here are rows of the block above the cursor's, from the top,
+    /// and only for the menu's minimum:
+    ///
+    /// ```text
+    /// a block of 6 rows with the cursor on the last, a menu of 2 that
+    /// both have to stay
+    ///   screen of 9  ->  0..8   all of it
+    ///   screen of 5  ->  3..8   rows 0 to 2 are skipped
+    /// ```
+    ///
+    /// On a screen too short for the cursor's row and that minimum, the
+    /// cursor's row stays and the menu is cut from the bottom.
     pub(crate) fn viewport(&self, screen_rows: u16) -> Range<u16> {
         let rows = |range: &Range<u16>| range.end.saturating_sub(range.start);
+        if let Some(menu) = &self.menu {
+            let must_show = menu
+                .rows
+                .start
+                .saturating_add(menu.min.min(rows(&menu.rows)));
+            let top = must_show.saturating_sub(screen_rows).min(self.cursor.row);
+            return top..self.height().min(top.saturating_add(screen_rows));
+        }
         let block = self.block_rows();
 
         let room = screen_rows.saturating_sub(block).saturating_sub(1);

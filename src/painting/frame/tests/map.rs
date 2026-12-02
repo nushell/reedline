@@ -26,7 +26,9 @@ fn mapped(buffer: &str, rest: impl Fn(&mut LayoutInput)) -> String {
         prompt_right: "",
         right_prompt_on_last_line: false,
         marks: None,
+        menu: None,
         width: 12,
+        height: 24,
     };
     rest(&mut input);
     layout(&input).region_map()

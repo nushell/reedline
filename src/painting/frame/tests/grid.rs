@@ -41,6 +41,7 @@ fn frame(block: u16, cursor_row: u16, status: u16, footer: u16) -> Frame {
         prompt_rows: 1,
         status: block..block + status,
         footer: block + status..block + status + footer,
+        menu: None,
     }
 }
 

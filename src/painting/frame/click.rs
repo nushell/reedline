@@ -21,7 +21,12 @@ use super::grid::{Hit, Source};
 /// prompt, indicator, continuation nothing
 /// status line, footer             nothing
 /// right prompt                    nothing
+/// menu                            nothing
 /// ```
+///
+/// A click on a menu picks one of its entries and is no place in the
+/// buffer. Whoever asks has to take it to the menu before coming here, with
+/// the row inside the frame's [`MenuArea`](super::grid::MenuArea).
 ///
 /// A row of the buffer that is no end of a line ends in a grapheme that
 /// wrapped, with a column left over where a wide one did not fit. A click
@@ -54,7 +59,8 @@ pub(crate) fn click_offset(hit: Hit, buffer: &str) -> Option<usize> {
             | Source::Footer
             | Source::RightPrompt
             | Source::Escape
-            | Source::Mark,
+            | Source::Mark
+            | Source::Menu,
         )
         | Hit::After(
             Source::Prompt
@@ -64,7 +70,8 @@ pub(crate) fn click_offset(hit: Hit, buffer: &str) -> Option<usize> {
             | Source::Footer
             | Source::RightPrompt
             | Source::Escape
-            | Source::Mark,
+            | Source::Mark
+            | Source::Menu,
         ) => None,
     }
 }
