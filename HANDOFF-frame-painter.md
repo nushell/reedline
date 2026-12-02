@@ -223,12 +223,12 @@ an erase kept in a prompt string acts on the style it was written in.
 `Builder::escape` is the one door, and `Builder::escapes` takes the
 prefix and suffix of a `Span` through it, sequence by sequence.
 
-**Where a style ends.** Only where the text ends it. One style runs
-through the block in the order the streaming painter prints: left prompt,
-indicator, buffer with its continuations, hint, status line, footer. So
-the frame leaks exactly where the streaming painter's bytes do, and the
-resets are in the strings the painter hands over (`PromptParts`,
-`reserved_rows_text`):
+**Where a style ends.** Where the text ends it, and where rows of another
+source start. One style runs through the block in the order the streaming
+painter prints: left prompt, indicator, buffer with its continuations,
+hint. The status line and the footer each start plain
+(`Builder::put_rows`). The resets inside the block are in the strings the
+painter hands over (`PromptParts`, `reserved_rows_text`):
 
 | Boundary | What ends the style | Same as streaming |
 |---|---|---|
@@ -237,14 +237,22 @@ resets are in the strings the painter hands over (`PromptParts`,
 | buffer line to continuation | the run's own suffix | yes |
 | continuation to buffer | the reset in the painted continuation | yes |
 | buffer to hint | nothing | yes |
-| hint to status line | nothing | yes |
-| status line to footer | the reset `reserved_rows_text` adds | no: streaming sends one reset after both |
+| hint to status line | `put_rows` starts plain | no: streaming carries the hint's style on |
+| status line to footer | `put_rows` starts plain, and the reset `reserved_rows_text` adds | no: streaming sends one reset after both |
 | right prompt | laid out by a builder of its own, starts plain, ends in its reset | no: streaming draws it in what the left prompt left on |
 
-v1 started the status block plain (`put_block` reset its tracker). v2
-does not: hint to status line leaks in both painters today and
-`a_style_the_hint_leaves_open_reaches_the_status_line_through_both_painters`
-pins it. One line in `Builder::put_rows` changes that if wanted.
+The status block starting plain was decided on 2026-12-03 (Martin: the
+leak from the hint "sounds like a bug"), as v1 had it with `put_block`.
+`only_the_streaming_painter_takes_a_style_the_hint_leaves_open_into_the_status_line`
+pins both painters. The three "no" rows are bug fixes that stand.
+
+**A change of style sends only what was added** when the new style starts
+with the one drawn (`CellStyle::write_change_to`). Sequences are appended
+until a reset, so without it a prompt that changes color per path segment
+and never resets, nushell's default, sent every earlier color again at
+each change: about twice the streaming painter's bytes on an eight segment
+path. Found by running nushell in a pty, not by a test: the screen is the
+same either way.
 
 With coloring off no reset is added anywhere, so a color a host leaves on
 in its prompt string runs on through the buffer in both painters.
@@ -729,21 +737,25 @@ depends on what was written before it.
   continuation.
 - A paint whose marks changed in `begin_paint` is laid out twice. Only
   after a re-anchor onto another row, so not per keystroke.
-- A frame painted on `TERM=dumb` still places the cursor with moves. Not
-  new, and not looked into: `frame_can_paint` does not ask.
+- `TERM=dumb` needs no fallback. Probed on 2026-12-02, ten paints on both
+  painters: the same screen in all, and the cursor right in the frame where
+  the streaming painter leaves it after its last print (mid line, a hint,
+  a status line, a multi-line buffer). Both still send cursor moves and
+  clears there, and both put the prompt on the bottom row for want of a
+  cursor query. The probe was not kept as tests yet.
 - The engine sizes `status_room` from `PromptLines::required_lines`, the
   streaming painter's estimate, also for a frame paint. Where the estimate
   is a row short (an empty last line) the frame may give up a footer the
   engine thought had room.
-- A style the hint leaves on reaches the status line, in both painters.
-  Kept for parity, see "Where a style ends". v1 started the block plain.
 - Styles a host put into its strings are sent with coloring off and on
   `TERM=dumb`, as before. Whether to strip them is undecided.
 - An SGR sequence that resets in the middle (`ESC[1;0;31m`) is appended
   like any other. Right on screen, since the whole run of sequences is
   replayed, but the style does not compare equal to plain red.
-- A style that never resets grows by every sequence, and each row sends
-  all of it again. Not seen in a real prompt.
+- A style that never resets grows by every sequence, and each row that
+  starts in it sends all of it. nushell's default prompt does this within
+  one row, which the tail rule above covers; a prompt that carries such a
+  style over many rows would still pay per row.
 - `Room` has no doc of its own; `make_room`'s covers both fields.
 - **Prompt scroll over ssh to Windows: fix committed, not yet confirmed.**
   Daren's recording (macOS, `ssh` to Windows, nu 0.117.1, two-row prompt
