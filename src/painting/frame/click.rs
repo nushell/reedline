@@ -53,7 +53,8 @@ pub(crate) fn click_offset(hit: Hit, buffer: &str) -> Option<usize> {
             | Source::Status
             | Source::Footer
             | Source::RightPrompt
-            | Source::Escape,
+            | Source::Escape
+            | Source::Mark,
         )
         | Hit::After(
             Source::Prompt
@@ -62,7 +63,8 @@ pub(crate) fn click_offset(hit: Hit, buffer: &str) -> Option<usize> {
             | Source::Status
             | Source::Footer
             | Source::RightPrompt
-            | Source::Escape,
+            | Source::Escape
+            | Source::Mark,
         ) => None,
     }
 }

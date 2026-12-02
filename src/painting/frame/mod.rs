@@ -13,7 +13,7 @@ pub(crate) use click::click_offset;
 #[cfg(test)]
 pub(crate) use grid::Source;
 pub(crate) use grid::{Frame, Hit, Position};
-pub(crate) use layout::{layout, BufferText, LayoutInput, Span};
+pub(crate) use layout::{layout, BufferText, LayoutInput, Marks, Span};
 #[cfg(test)]
 pub(crate) use map::region_map_of;
 pub(crate) use write::{make_room, write_frame};

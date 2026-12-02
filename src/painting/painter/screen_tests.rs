@@ -1090,9 +1090,13 @@ fn after_a_resize_a_frame_taller_than_the_screen_scrolls_nothing() {
 /// the fresh line scrolls. Repaints mark the prompt with `P`, which does not
 /// move the cursor. A new prompt, a resize, an external message or a
 /// re-anchor to another row sends `A` again, for the row the prompt is on now.
-#[test]
-fn the_full_prompt_start_goes_out_once_per_prompt() {
+///
+/// Through either painter: both choose the marker with
+/// `Painter::primary_prompt_marker`.
+#[rstest::rstest]
+fn the_full_prompt_start_goes_out_once_per_prompt(#[values(false, true)] frames: bool) {
     let mut session = Session::new(20, 10, 3);
+    session.painter.set_paints_frames(frames);
     session
         .painter
         .set_semantic_markers(Some(crate::Osc133Markers::boxed()));
@@ -1143,6 +1147,7 @@ fn the_full_prompt_start_goes_out_once_per_prompt() {
         s.paint(&prompt, "", "");
     });
     assert_eq!(next_prompt, 1);
+    assert_eq!(session.painter.painted_frame.is_some(), frames);
 }
 
 // Tabs. A terminal moves its cursor to the next stop for a tab and draws
@@ -1996,5 +2001,340 @@ fn a_click_on_the_right_prompt_lands_nowhere() {
             Some(None),
             "column {column}"
         );
+    }
+}
+
+// The semantic markers as cells of the frame. `vt100` drops OSC 133, so no
+// screen shows where they went: these read the bytes each painter sends, as
+// the markers in order with the text after each.
+
+/// The markers each painter sends for `paint`, with the text between them:
+/// see [`crate::painting::semantic_marks`]. The frame has to draw the last
+/// paint itself.
+fn marks_through_both(
+    markers: fn() -> Box<dyn SemanticPromptMarkers>,
+    (width, height): (u16, u16),
+    paint: &dyn Fn(&mut Session),
+) -> [Vec<(String, String)>; 2] {
+    [false, true].map(|frames| {
+        let mut session = Session::new(width, height, 0);
+        session.painter.set_semantic_markers(Some(markers()));
+        session.painter.set_paints_frames(frames);
+        paint(&mut session);
+        assert_eq!(
+            session.painter.painted_frame.is_some(),
+            frames,
+            "the frame painter did not draw the paint it was asked for"
+        );
+        crate::painting::semantic_marks(session.painter.stdout.captured())
+    })
+}
+
+/// [`marks_through_both`] with OSC 133 on 20 columns.
+fn osc133_through_both(paint: &dyn Fn(&mut Session)) -> [Vec<(String, String)>; 2] {
+    marks_through_both(crate::Osc133Markers::boxed, (20, 6), paint)
+}
+
+/// Markers and the text after each, as [`crate::painting::semantic_marks`]
+/// returns them.
+fn marks(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(mark, text)| ((*mark).to_owned(), (*text).to_owned()))
+        .collect()
+}
+
+const PROMPT_START: &str = "133;A;k=i";
+const PROMPT_AGAIN: &str = "133;P;k=i";
+const RIGHT_START: &str = "133;P;k=r";
+const INPUT_START: &str = "133;B";
+
+/// One paint of a new prompt: the full prompt start first, the right
+/// prompt's marker directly before the right prompt, and the input start
+/// after the whole prompt and directly before the buffer.
+#[rstest::rstest]
+#[case::a_prompt_and_a_buffer(
+    ("> ", ""), None, ("hi", ""), "",
+    &[(PROMPT_START, "> "), (INPUT_START, "hi")]
+)]
+#[case::an_indicator_and_a_hint(
+    ("~ ", "> "), None, ("hi", ""), " there",
+    &[(PROMPT_START, "~ > "), (INPUT_START, "hi there")]
+)]
+#[case::an_empty_buffer(
+    ("> ", ""), None, ("", ""), "",
+    &[(PROMPT_START, "> "), (INPUT_START, "")]
+)]
+#[case::the_cursor_inside_the_buffer(
+    ("> ", ""), None, ("h", "i"), "",
+    &[(PROMPT_START, "> "), (INPUT_START, "hi")]
+)]
+#[case::a_right_prompt(
+    ("> ", ""), Some(false), ("hi", ""), "",
+    &[(PROMPT_START, "> "), (RIGHT_START, "RIGHT"), (INPUT_START, "hi")]
+)]
+#[case::a_right_prompt_on_the_last_row(
+    ("abc\n", "> "), Some(true), ("hi", ""), "",
+    &[(PROMPT_START, "abc> "), (RIGHT_START, "RIGHT"), (INPUT_START, "hi")]
+)]
+#[case::a_right_prompt_without_room(
+    ("> ", ""), Some(false), ("0123456789abcd", ""), "",
+    &[(PROMPT_START, "> "), (INPUT_START, "0123456789abcd")]
+)]
+#[case::a_buffer_of_two_lines_handed_over_drawn(
+    ("> ", ""), None, ("ab\ncd", ""), "",
+    &[(PROMPT_START, "> "), (INPUT_START, "abcd")]
+)]
+fn the_frame_sends_the_markers_the_streaming_painter_does(
+    #[case] (left, indicator): (&'static str, &'static str),
+    #[case] right_on_last_line: Option<bool>,
+    #[case] (before, after): (&str, &str),
+    #[case] hint: &str,
+    #[case] expected: &[(&str, &str)],
+) {
+    let prompt = match right_on_last_line {
+        Some(on_last_line) => FixedPrompt::new(left, indicator).with_right("RIGHT", on_last_line),
+        None => FixedPrompt::new(left, indicator),
+    };
+
+    let [streaming, frame] = osc133_through_both(&|s| {
+        let lines = PromptLines::new(&prompt, PromptEditMode::Default, None, before, after, hint);
+        s.painter
+            .repaint_buffer(&prompt, &lines, PromptEditMode::Default, None, false, &None)
+            .expect("repaint_buffer failed");
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame, marks(expected));
+}
+
+/// A prompt of two rows with the right prompt on the first. Both painters
+/// send the same markers in the same order, and the right prompt's marker
+/// directly before the right prompt. The streaming painter prints the whole
+/// left prompt first and jumps back up for the right prompt. The frame
+/// writes row by row, so the second row of the prompt follows the right
+/// prompt, and is written while the right prompt's marker is the last one.
+#[test]
+fn a_right_prompt_above_the_last_prompt_row_is_written_in_row_order_by_the_frame() {
+    let prompt = FixedPrompt::new("abc\n", "> ").with_right("RIGHT", false);
+
+    let [streaming, frame] = osc133_through_both(&|s| s.paint(&prompt, "hi", ""));
+
+    assert_eq!(
+        streaming,
+        marks(&[
+            (PROMPT_START, "abc> "),
+            (RIGHT_START, "RIGHT"),
+            (INPUT_START, "hi")
+        ])
+    );
+    assert_eq!(
+        frame,
+        marks(&[
+            (PROMPT_START, "abc"),
+            (RIGHT_START, "RIGHT> "),
+            (INPUT_START, "hi")
+        ])
+    );
+}
+
+/// Keystrokes repaint a prompt that is marked already: the full start goes
+/// out once, and every paint after it sends the repaint marker in its
+/// place. Each paint ends on the input start, so what is typed next counts
+/// as input.
+#[test]
+fn keystroke_repaints_send_the_repaint_marker_through_both_painters() {
+    let prompt = FixedPrompt::new("> ", "").with_right("RIGHT", false);
+
+    let [streaming, frame] = osc133_through_both(&|s| {
+        for typed in ["a", "ab", "abc"] {
+            s.paint(&prompt, typed, "");
+        }
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(
+        frame,
+        marks(&[
+            (PROMPT_START, "> "),
+            (RIGHT_START, "RIGHT"),
+            (INPUT_START, "a"),
+            (PROMPT_AGAIN, "> "),
+            (RIGHT_START, "RIGHT"),
+            (INPUT_START, "ab"),
+            (PROMPT_AGAIN, "> "),
+            (RIGHT_START, "RIGHT"),
+            (INPUT_START, "abc"),
+        ])
+    );
+}
+
+/// OSC 633 has no repaint marker of its own, so its prompt start goes out
+/// on every paint, through the frame as through the streaming painter.
+#[test]
+fn markers_without_a_repaint_marker_send_their_prompt_start_on_every_paint() {
+    let prompt = FixedPrompt::new("> ", "");
+
+    let [streaming, frame] = marks_through_both(crate::Osc633Markers::boxed, (20, 6), &|s| {
+        s.paint(&prompt, "a", "");
+        s.paint(&prompt, "ab", "");
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(
+        frame,
+        marks(&[
+            ("633;A;k=i", "> "),
+            ("633;B", "a"),
+            ("633;A;k=i", "> "),
+            ("633;B", "ab"),
+        ])
+    );
+}
+
+/// The status line and the footer are rows below the buffer and bring no
+/// marker of their own.
+#[test]
+fn the_status_line_and_the_footer_bring_no_marker() {
+    let prompt = FixedPrompt::new("> ", "");
+
+    let [streaming, frame] = osc133_through_both(&|s| {
+        s.paint_with_footer(&prompt, "hi", "", "status", "footer", None, false);
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(
+        frame,
+        marks(&[(PROMPT_START, "> "), (INPUT_START, "histatusfooter")])
+    );
+}
+
+/// A buffer taller than the screen, drawn from below the prompt: the row
+/// with the prompt's marker is not written, so no prompt start goes out,
+/// and it stays due. The input start does go out, ahead of the rows that
+/// are written, since those are input. Once the first row is on screen it
+/// gets the full prompt start, for the first time and thus not the repaint
+/// marker.
+#[test]
+fn a_prompt_above_the_screen_keeps_its_prompt_start_for_when_it_is_drawn() {
+    let prompt = FixedPrompt::new("> ", "");
+
+    let [streaming, frame] = marks_through_both(crate::Osc133Markers::boxed, (20, 3), &|s| {
+        s.paint(&prompt, "1\n2\n3\n4\n5", "");
+        s.paint(&prompt, "1\n2\n3\n4\n5x", "");
+        s.paint(&prompt, "1", "\n2\n3\n4\n5x");
+        s.paint(&prompt, "1y", "\n2\n3\n4\n5x");
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(
+        frame,
+        marks(&[
+            (INPUT_START, "345"),
+            (INPUT_START, "345x"),
+            (PROMPT_START, "> "),
+            (INPUT_START, "123"),
+            (PROMPT_AGAIN, "> "),
+            (INPUT_START, "1y23"),
+        ])
+    );
+}
+
+/// Markers are cells of no width: with them on, the screen and the cursor
+/// are what they are without, and a click finds the same grapheme.
+#[rstest::rstest]
+#[case::a_right_prompt(("> ", ""), ("hi", ""))]
+#[case::a_prompt_of_two_rows(("abc\n", "> "), ("hi", ""))]
+#[case::a_line_that_fills_the_width(("> ", ""), ("0123456789abcdefgh", ""))]
+#[case::a_line_that_wraps(("> ", ""), ("0123456789abcdefghijkl", "mn"))]
+#[case::a_prompt_that_fills_the_width(("0123456789abcdefgh", "> "), ("hi", ""))]
+fn markers_move_nothing_on_screen(
+    #[case] (left, indicator): (&'static str, &'static str),
+    #[case] (before, after): (&str, &str),
+) {
+    let prompt = FixedPrompt::new(left, indicator).with_right("RIGHT", true);
+    let buffer = [before, after].concat();
+    let painted = |markers: bool| {
+        let mut session = Session::new(20, 6, 0);
+        session.painter.set_paints_frames(true);
+        if markers {
+            session
+                .painter
+                .set_semantic_markers(Some(crate::Osc133Markers::boxed()));
+        }
+        session.paint(&prompt, before, after);
+        assert!(session.painter.painted_frame.is_some());
+        let clicks: Vec<_> = (0..4)
+            .flat_map(|row| (0..20).map(move |column| (column, row)))
+            .map(|(column, row)| session.painter.click_in_frame(column, row, &buffer))
+            .collect();
+        (session.screen.rows(), session.screen.cursor(), clicks)
+    };
+
+    assert_eq!(painted(true), painted(false));
+}
+
+/// The region map of a marked frame: where each marker sits. Which marker
+/// an `M` is, its place tells and the bytes confirm.
+#[test]
+fn the_markers_are_cells_of_the_frame_before_what_they_mark() {
+    use crate::painting::frame::region_map_of;
+    let mut session = Session::new(20, 6, 0);
+    session.painter.set_paints_frames(true);
+    session
+        .painter
+        .set_semantic_markers(Some(crate::Osc133Markers::boxed()));
+    let prompt = FixedPrompt::new("~ ", "> ").with_right("RIGHT", false);
+
+    session.paint(&prompt, "hi", "");
+
+    assert_eq!(
+        session.painter.frame_map_for_test(),
+        Some(region_map_of(
+            "
+             0 |~ > hi         RIGHT|
+               |PPIIBB.........RRRRR|
+               |M   M $        M|
+            "
+        ))
+    );
+    assert_eq!(
+        crate::painting::semantic_marks(session.painter.stdout.captured()),
+        marks(&[
+            (PROMPT_START, "~ > "),
+            (RIGHT_START, "RIGHT"),
+            (INPUT_START, "hi")
+        ])
+    );
+}
+
+/// The input start reaches the terminal with the cursor on the buffer's
+/// first column, also on the row that has the right prompt: OSC 633 takes
+/// where the command starts from it. So the frame moves back from the
+/// right prompt before it sends the marker, as the streaming painter
+/// restores the cursor.
+#[test]
+fn the_input_start_is_sent_from_the_buffers_first_column() {
+    let prompt = FixedPrompt::new("> ", "").with_right("RIGHT", false);
+
+    for frames in [false, true] {
+        let mut session = Session::new(20, 6, 0);
+        session.painter.set_paints_frames(frames);
+        session
+            .painter
+            .set_semantic_markers(Some(crate::Osc133Markers::boxed()));
+        session.paint(&prompt, "hi", "");
+        assert_eq!(session.painter.painted_frame.is_some(), frames);
+
+        let sent = session.painter.stdout.captured();
+        let marker = b"\x1b]133;B\x1b\\";
+        let at = sent
+            .windows(marker.len())
+            .position(|bytes| bytes == marker)
+            .expect("an input start");
+        let mut screen = TestScreen::new(20, 6);
+        screen.feed(&sent[..at]);
+        assert_eq!(screen.cursor(), (2, 0), "frames: {frames}");
+        assert_eq!(screen.row(0), "> ".to_owned() + &" ".repeat(13) + "RIGHT");
     }
 }

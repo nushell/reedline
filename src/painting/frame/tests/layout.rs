@@ -1,6 +1,6 @@
 use super::{indices, sources, texts};
 use crate::painting::frame::grid::{Frame, Position, Source};
-use crate::painting::frame::layout::{layout, BufferText, LayoutInput, Span};
+use crate::painting::frame::layout::{layout, BufferText, LayoutInput, Marks, Span};
 use crate::painting::frame::region_map_of;
 use pretty_assertions::assert_eq;
 use rstest::rstest;
@@ -18,6 +18,7 @@ fn input<'a>(before: &'a str, after: &'a str) -> LayoutInput<'a> {
         footer: "",
         prompt_right: "",
         right_prompt_on_last_line: false,
+        marks: None,
         width: 10,
     }
 }
@@ -657,4 +658,195 @@ fn the_gap_before_the_right_prompt_is_past_the_end_of_the_row() {
     assert_eq!(hit(15), Some(Hit::On(Source::RightPrompt)));
     assert_eq!(hit(19), Some(Hit::On(Source::RightPrompt)));
     assert_eq!(hit(20), Some(Hit::After(Source::BufferEnd)));
+}
+
+// The semantic marks: cells of no width, each where the streaming painter
+// prints its marker.
+
+/// Short stand-ins for the four markers, so a row's text shows which is
+/// where.
+const MARKS: Marks<'static> = Marks {
+    prompt: "\x1b]A\x07",
+    input: "\x1b]B\x07",
+    continuation: "\x1b]S\x07",
+    right: "\x1b]R\x07",
+};
+
+/// The frame of `buffer` before the cursor under `~ ` as the prompt, `> `
+/// as the indicator, `: ` as the continuation and `R` as the right prompt
+/// on 12 columns, with [`MARKS`], once `rest` has changed what the test is
+/// about.
+fn with_marks(buffer: &str, rest: impl Fn(&mut LayoutInput)) -> Frame {
+    let run = [plain(buffer)];
+    let mut input = LayoutInput {
+        prompt_left: "~ ",
+        before: BufferText::Spans(&run),
+        prompt_right: "R",
+        marks: Some(MARKS),
+        width: 12,
+        ..input("", "")
+    };
+    rest(&mut input);
+    layout(&input)
+}
+
+/// One mark before the prompt, one where the input starts, one before the
+/// right prompt, and around each continuation the pair that says a prompt
+/// starts again and the input goes on.
+#[test]
+fn every_mark_is_a_cell_of_no_width_where_it_applies() {
+    let frame = with_marks("a\nb", |_| {});
+    assert_eq!(
+        frame.region_map(),
+        region_map_of(
+            "
+             0 |~ > a      R|
+               |PPIIB......R|
+               |M   MB     M|
+             1 |: b|
+               |CCB|
+               |M M$|
+            "
+        )
+    );
+    assert_eq!(
+        texts(&frame),
+        ["\x1b]A\x07~ > \x1b]B\x07a", "\x1b]S\x07: \x1b]B\x07b"]
+    );
+    assert_eq!(
+        frame.right_prompt().map(|right| right.text),
+        Some("R".into())
+    );
+}
+
+/// The marks take no column: with them every cell is on the column it has
+/// without, the cursor too, and the right prompt is hidden by the same
+/// row.
+#[rstest]
+#[case::a_short_line("ab")]
+#[case::two_lines("ab\ncd")]
+#[case::a_line_up_to_the_right_prompt("0123456")]
+#[case::a_line_into_the_right_prompt("01234567")]
+#[case::a_line_that_wraps("0123456789ab")]
+fn marks_move_no_cell_and_no_cursor(#[case] buffer: &str) {
+    let marked = with_marks(buffer, |_| {});
+    let bare = with_marks(buffer, |input| input.marks = None);
+
+    let without_mark_lines = |frame: &Frame| {
+        frame
+            .region_map()
+            .lines()
+            .filter(|line| !line.contains('M'))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        without_mark_lines(&marked)[..2],
+        without_mark_lines(&bare)[..2]
+    );
+    assert_eq!(marked.cursor, bare.cursor);
+    assert_eq!(marked.height(), bare.height());
+    assert_eq!(
+        marked.right_prompt().map(|right| right.at),
+        bare.right_prompt().map(|right| right.at)
+    );
+    for row in 0..marked.height() {
+        for col in 0..14 {
+            let at = Position { row, col };
+            assert_eq!(marked.hit(at), bare.hit(at), "{at:?}");
+        }
+    }
+}
+
+/// The mark that the input starts follows the whole prompt, on the row the
+/// buffer starts on, and the right prompt is written before it whichever
+/// row it is on.
+#[rstest]
+#[case::the_right_prompt_on_the_first_row(
+    false,
+    "
+     0 |~/dir      R|
+       |PPPPP......R|
+       |M          M|
+     1 |> a|
+       |IIB|
+       |  M$|
+    "
+)]
+#[case::the_right_prompt_on_the_last_row(
+    true,
+    "
+     0 |~/dir|
+       |PPPPP|
+       |M|
+     1 |> a        R|
+       |IIB........R|
+       |  M$       M|
+    "
+)]
+fn the_input_mark_follows_a_prompt_of_several_rows(
+    #[case] on_last_line: bool,
+    #[case] expected: &str,
+) {
+    let frame = with_marks("a", |input| {
+        input.prompt_left = "~/dir\n";
+        input.right_prompt_on_last_line = on_last_line;
+    });
+    assert_eq!(frame.region_map(), region_map_of(expected));
+    let row = usize::from(on_last_line);
+    assert_eq!(
+        frame.rows[row].aside.as_ref().map(|aside| aside.after),
+        Some(frame.rows[row].cells.len() - if on_last_line { 3 } else { 0 })
+    );
+}
+
+/// Text that arrives drawn gets no continuation and no mark for one. The
+/// marks of the prompt are there all the same.
+#[test]
+fn drawn_text_gets_no_continuation_mark() {
+    let frame = with_marks("", |input| {
+        input.before = BufferText::Drawn("a\nb");
+        input.prompt_right = "";
+    });
+    assert_eq!(texts(&frame), ["\x1b]A\x07~ > \x1b]B\x07a", "b"]);
+}
+
+/// A hidden right prompt leaves no mark of its own behind.
+#[test]
+fn a_right_prompt_without_room_brings_no_mark() {
+    let frame = with_marks("0123456789", |_| {});
+    assert_eq!(frame.right_prompt(), None);
+    assert!(!texts(&frame).concat().contains(MARKS.right));
+}
+
+/// What the terminal was last told when a row starts, for a paint that
+/// starts below the first row: the input mark from the prompt's last row
+/// on, the mark of the prompt before.
+#[test]
+fn the_mark_above_a_row_is_the_last_one_of_the_rows_before_it() {
+    let frame = with_marks("a\nb\nc", |input| input.prompt_left = "~/dir\n");
+    assert_eq!(texts(&frame).len(), 4);
+    assert_eq!(frame.mark_above(0), None);
+    assert_eq!(frame.mark_above(1), Some(MARKS.prompt));
+    assert_eq!(frame.mark_above(2), Some(MARKS.input));
+    assert_eq!(frame.mark_above(3), Some(MARKS.input));
+    let bare = with_marks("a\nb", |input| input.marks = None);
+    assert_eq!(bare.mark_above(1), None);
+}
+
+/// A click past the end of a row finds the row's last cell of text, never
+/// a mark: on an empty buffer that is its end, after the input mark.
+#[test]
+fn a_mark_is_never_what_a_click_past_the_row_finds() {
+    use crate::painting::frame::grid::Hit;
+    let frame = with_marks("", |input| input.prompt_right = "");
+    assert_eq!(texts(&frame), ["\x1b]A\x07~ > \x1b]B\x07"]);
+    assert_eq!(
+        frame.hit(Position { row: 0, col: 9 }),
+        Some(Hit::After(Source::BufferEnd))
+    );
+    assert_eq!(
+        frame.hit(Position { row: 0, col: 0 }),
+        Some(Hit::On(Source::Prompt))
+    );
 }

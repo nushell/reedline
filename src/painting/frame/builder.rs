@@ -299,6 +299,18 @@ impl Builder {
         });
     }
 
+    /// Keep the semantic marker `seq` where the walk stands, as a cell of
+    /// no width tagged [`Source::Mark`]. Like an escape it stays on a
+    /// filled row.
+    pub(super) fn semantic_mark(&mut self, seq: &str) {
+        self.ensure_row(self.row);
+        self.rows[self.row as usize].cells.push(Cell {
+            grapheme: String::from(seq),
+            width: 0,
+            source: Source::Mark,
+        });
+    }
+
     /// Leave a cell that draws nothing and takes no column on the row the
     /// walk stands on, tagged `source`: a place a click can resolve to
     /// where there is no glyph. Like an escape it stays on a filled row.

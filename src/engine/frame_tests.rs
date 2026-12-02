@@ -631,3 +631,233 @@ fn a_paint_with_hints_hidden_draws_no_status_line_or_footer() {
     assert_eq!(frame, streaming);
     assert_eq!(frame.0[..2], ["> ab", ""]);
 }
+
+// The semantic markers through the whole engine, which is where the buffer
+// gets its continuation: the streaming painter is handed it in the text,
+// markers included, and the frame lays it out itself. The test screen drops
+// OSC 133, so these read the bytes sent, as the markers in order with the
+// text after each.
+
+/// The markers each painter sends while `run` paints with OSC 133 on,
+/// colored or not: see [`crate::painting::semantic_marks`].
+fn marks_through_both(colors: bool, run: impl Fn(&mut Reedline)) -> [Vec<(String, String)>; 2] {
+    both_painters((20, 6), |rl| {
+        rl.use_ansi_coloring = colors;
+        rl.painter
+            .set_semantic_markers(Some(crate::Osc133Markers::boxed()));
+        run(rl);
+        assert_eq!(painted_a_frame(rl), rl.painter.paints_frames());
+        crate::painting::semantic_marks(rl.painter.captured_for_test())
+    })
+}
+
+/// Markers and the text after each, as [`crate::painting::semantic_marks`]
+/// returns them.
+fn marks(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(mark, text)| ((*mark).to_owned(), (*text).to_owned()))
+        .collect()
+}
+
+/// Every line of the buffer after the first starts with the marker of a
+/// continuation prompt, then the multiline indicator, then the input start.
+/// The cursor may be anywhere: the markers are the same.
+#[rstest]
+#[case::the_cursor_at_the_end(8)]
+#[case::the_cursor_on_the_first_line(1)]
+#[case::the_cursor_before_a_newline(2)]
+#[case::the_cursor_after_a_newline(3)]
+fn every_line_after_the_first_starts_with_a_continuation_marker(#[case] cursor: usize) {
+    let [streaming, frame] = marks_through_both(true, |rl| {
+        set_buffer(rl, "ab\ncd\nef", cursor);
+        paint(rl, &CONTINUED);
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(
+        frame,
+        marks(&[
+            ("133;A;k=i", "> "),
+            ("133;B", "ab"),
+            ("133;A;k=s", ": "),
+            ("133;B", "cd"),
+            ("133;A;k=s", ": "),
+            ("133;B", "ef"),
+        ])
+    );
+}
+
+/// A prompt without a multiline indicator still marks each line as one
+/// that continues.
+#[test]
+fn a_continuation_is_marked_also_when_it_draws_nothing() {
+    let [streaming, frame] = marks_through_both(true, |rl| {
+        insert(rl, "ab\ncd");
+        paint(rl, &BARE);
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(
+        frame,
+        marks(&[
+            ("133;A;k=i", "> "),
+            ("133;B", "ab"),
+            ("133;A;k=s", ""),
+            ("133;B", "cd"),
+        ])
+    );
+}
+
+/// Where the markers of a buffer of two lines sit in the frame: the prompt
+/// start before the prompt, the input start before the first grapheme of
+/// each line, and the continuation's marker at the start of its row.
+#[test]
+fn the_markers_of_a_continuation_are_cells_around_it() {
+    use crate::painting::region_map_of;
+    let mut rl = engine(true, (20, 6));
+    rl.painter
+        .set_semantic_markers(Some(crate::Osc133Markers::boxed()));
+    insert(&mut rl, "ab\ncd");
+
+    paint(&mut rl, &CONTINUED);
+
+    assert_eq!(
+        rl.painter.frame_map_for_test(),
+        Some(region_map_of(
+            "
+             0 |> ab|
+               |PPBB|
+               |M M B|
+             1 |: cd|
+               |CCBB|
+               |M M $|
+            "
+        ))
+    );
+}
+
+/// Without coloring the streaming painter strips every escape sequence
+/// from the buffer it was handed, and the markers of the continuation with
+/// them, while it still sends the ones it writes itself. The frame keeps
+/// them: whether a line continues does not depend on colors.
+#[test]
+fn only_the_frame_marks_a_continuation_without_coloring() {
+    let [streaming, frame] = marks_through_both(false, |rl| {
+        insert(rl, "ab\ncd");
+        paint(rl, &CONTINUED);
+    });
+
+    assert_eq!(
+        streaming,
+        marks(&[("133;A;k=i", "> "), ("133;B", "ab: cd")])
+    );
+    assert_eq!(
+        frame,
+        marks(&[
+            ("133;A;k=i", "> "),
+            ("133;B", "ab"),
+            ("133;A;k=s", ": "),
+            ("133;B", "cd"),
+        ])
+    );
+}
+
+/// A hint of several lines gets its continuation from the engine, markers
+/// included, and both painters send what it holds.
+#[test]
+fn a_hint_of_several_lines_carries_its_markers_through_both_painters() {
+    let [streaming, frame] = marks_through_both(true, |rl| {
+        rl.hinter = Some(Box::new(FixedHint("c\nd")));
+        insert(rl, "ab");
+        paint(rl, &CONTINUED);
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(
+        frame,
+        marks(&[
+            ("133;A;k=i", "> "),
+            ("133;B", "abc"),
+            ("133;A;k=s", ": "),
+            ("133;B", "d"),
+        ])
+    );
+}
+
+/// History search draws its match as it is: the prompt's markers, and none
+/// for the lines of the match.
+#[test]
+fn a_history_match_brings_no_continuation_marker_through_both_painters() {
+    let [streaming, frame] = marks_through_both(true, |rl| {
+        rl.history
+            .save(HistoryItem::from_command_line("ab\ncd"))
+            .expect("saving to the history failed");
+        rl.enter_history_search();
+        rl.run_history_commands(&[EditCommand::InsertChar('c')])
+            .expect("typing the query failed");
+        paint(rl, &CONTINUED);
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame, marks(&[("133;A;k=i", "> ? "), ("133;B", "abcd")]));
+}
+
+/// What a shell like nushell paints on every keystroke: a right prompt,
+/// colors, and OSC 133 with click events. All of it goes through the
+/// frame, none of it falls back to the streaming painter, and it leaves
+/// the screen, the cursor and the markers the streaming painter does.
+#[test]
+fn a_paint_with_a_right_prompt_and_osc_133_is_a_frame_paint() {
+    let [streaming, frame] = both_painters((20, 6), |rl| {
+        rl.use_ansi_coloring = true;
+        rl.painter
+            .set_semantic_markers(Some(Osc133ClickEventsMarkers::boxed()));
+        rl.hinter = Some(Box::new(FixedHint("d")));
+        let (mut screens, mut frame_paints) = (Vec::new(), Vec::new());
+        for typed in ["a", "b", "\n", "c"] {
+            insert(rl, typed);
+            screens.push(paint(rl, &WITH_RIGHT));
+            frame_paints.push(painted_a_frame(rl));
+        }
+        let sent = crate::painting::semantic_marks(rl.painter.captured_for_test());
+        (screens, frame_paints, sent)
+    });
+
+    assert_eq!(frame.1, [true; 4]);
+    assert_eq!(streaming.1, [false; 4]);
+
+    assert_eq!(frame.0, streaming.0);
+    assert_eq!(
+        frame.0[3],
+        (
+            vec![
+                "> ab               R".to_owned(),
+                "cd".into(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ],
+            (1, 1)
+        )
+    );
+
+    assert_eq!(frame.2, streaming.2);
+    let full_starts = frame
+        .2
+        .iter()
+        .filter(|(mark, _)| mark.starts_with("133;A;k=i"))
+        .count();
+    assert_eq!(full_starts, 1);
+    assert_eq!(
+        frame.2[frame.2.len() - 5..],
+        marks(&[
+            ("133;P;k=i", "> "),
+            ("133;P;k=r", "R"),
+            ("133;B", "ab"),
+            ("133;A;k=s;click_events=1", ""),
+            ("133;B", "cd"),
+        ])[..]
+    );
+}

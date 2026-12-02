@@ -29,6 +29,29 @@ pub(crate) struct Span {
     pub(crate) newline_shows: bool,
 }
 
+/// The semantic prompt markers of one paint, as the escape sequences the
+/// terminal gets. The layout puts each where the streaming painter prints
+/// it, as a cell of no width.
+///
+/// ```text
+/// prompt  left prompt  indicator  [right  right prompt]  input  buffer
+/// continuation  multiline indicator  input  buffer ...
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Marks<'a> {
+    /// Before the first cell of the prompt. Which one, the full start of a
+    /// prompt or the marker of a repaint, is the painter's to choose: it
+    /// knows whether the terminal holds the mark of this prompt already.
+    pub(crate) prompt: &'a str,
+    /// Where the input starts: after the prompt with its right prompt, and
+    /// after each continuation.
+    pub(crate) input: &'a str,
+    /// Before the continuation that follows a newline of the buffer.
+    pub(crate) continuation: &'a str,
+    /// Before the right prompt.
+    pub(crate) right: &'a str,
+}
+
 /// One side of the buffer, before the cursor or after it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum BufferText<'a> {
@@ -36,8 +59,8 @@ pub(crate) enum BufferText<'a> {
     /// the history search hands its match over. Its graphemes are counted
     /// as they are drawn, so the indices are the editor's only while
     /// nothing in it was escaped. It is drawn as it is, with no
-    /// continuation after its newlines, as the streaming painter draws
-    /// such a match.
+    /// continuation after its newlines and no mark, as the streaming
+    /// painter draws such a match.
     Drawn(&'a str),
     /// The editor's own text in styled runs, whose graphemes are the
     /// editor's whatever they are drawn as.
@@ -77,6 +100,8 @@ pub(crate) struct LayoutInput<'a> {
     /// `Prompt::right_prompt_on_last_line`: whether the right prompt goes
     /// on the row the buffer starts on, and not on the prompt's first.
     pub(crate) right_prompt_on_last_line: bool,
+    /// The semantic prompt markers, `None` when the terminal gets none.
+    pub(crate) marks: Option<Marks<'a>>,
     /// Columns of the screen.
     pub(crate) width: u16,
 }
@@ -107,10 +132,14 @@ pub(crate) fn layout(input: &LayoutInput<'_>) -> Frame {
         footer,
         prompt_right,
         right_prompt_on_last_line,
+        marks,
         width,
     } = *input;
 
     let mut builder = Builder::new(width.max(1));
+    if let Some(marks) = marks {
+        builder.semantic_mark(marks.prompt);
+    }
     builder.put(prompt_left, Source::Prompt);
     builder.put(indicator, Source::Indicator);
 
@@ -124,8 +153,15 @@ pub(crate) fn layout(input: &LayoutInput<'_>) -> Frame {
         0
     };
     let right_after = builder.cells_on(right_row);
+    if let Some(marks) = marks {
+        builder.semantic_mark(marks.input);
+    }
 
     let mut count = Count::of(before, after);
+    let continuation = Continuation {
+        text: continuation,
+        marks,
+    };
 
     put_buffer(&mut builder, before, continuation, &mut count);
     let cursor = builder.position();
@@ -146,7 +182,14 @@ pub(crate) fn layout(input: &LayoutInput<'_>) -> Frame {
     let mut frame = builder.frame(cursor, prompt_rows);
     frame.status = status;
     frame.footer = footer;
-    put_right_prompt(&mut frame, prompt_right, right_row, right_after, width);
+    let right_mark = marks.map(|marks| marks.right);
+    put_right_prompt(
+        &mut frame,
+        (right_mark, prompt_right),
+        right_row,
+        right_after,
+        width,
+    );
     frame
 }
 
@@ -169,11 +212,21 @@ pub(crate) fn layout(input: &LayoutInput<'_>) -> Frame {
 ///
 /// The right prompt is one row. A tab in it is the blanks to the next
 /// stop counted from its own first column, since where it starts depends
-/// on how wide it is. Only its first line is drawn.
-fn put_right_prompt(frame: &mut Frame, text: &str, row: u16, after: usize, width: u16) {
+/// on how wide it is. Only its first line is drawn. Its semantic `mark`,
+/// when there is one, is the first of its cells.
+fn put_right_prompt(
+    frame: &mut Frame,
+    (mark, text): (Option<&str>, &str),
+    row: u16,
+    after: usize,
+    width: u16,
+) {
     // On a row of its own that nothing wraps on, so its tabs count from
     // its first column.
     let mut builder = Builder::new(u16::MAX);
+    if let Some(mark) = mark {
+        builder.semantic_mark(mark);
+    }
     builder.put(text, Source::RightPrompt);
     let Some(cells) = builder
         .frame(Position::default(), 1)
@@ -260,9 +313,36 @@ impl Count {
     }
 }
 
+/// What follows each newline of the editor's text: the multiline indicator,
+/// between the mark of a continuation prompt and the mark that the input
+/// goes on, when the terminal gets marks.
+#[derive(Clone, Copy)]
+struct Continuation<'a> {
+    text: &'a str,
+    marks: Option<Marks<'a>>,
+}
+
+impl Continuation<'_> {
+    /// Put it where the walk stands, which is the start of a row.
+    fn put(self, builder: &mut Builder) {
+        if let Some(marks) = self.marks {
+            builder.semantic_mark(marks.continuation);
+        }
+        builder.put(self.text, Source::Continuation);
+        if let Some(marks) = self.marks {
+            builder.semantic_mark(marks.input);
+        }
+    }
+}
+
 /// Put buffer `text`, numbered on from `count`, with `continuation` after
 /// every newline of the editor's own text.
-fn put_buffer(builder: &mut Builder, text: BufferText<'_>, continuation: &str, count: &mut Count) {
+fn put_buffer(
+    builder: &mut Builder,
+    text: BufferText<'_>,
+    continuation: Continuation<'_>,
+    count: &mut Count,
+) {
     match text {
         // Finished text gets nothing added: what follows its newlines is in
         // it already, or was left out on purpose.
@@ -287,7 +367,7 @@ fn put_buffer(builder: &mut Builder, text: BufferText<'_>, continuation: &str, c
 /// The `\r` of a CRLF is the line break's own and draws nothing; the break
 /// is one grapheme of the buffer either way, also when its `\r` ended the
 /// run before and was drawn there as `^M`.
-fn put_span(builder: &mut Builder, span: &Span, continuation: &str, count: &mut Count) {
+fn put_span(builder: &mut Builder, span: &Span, continuation: Continuation<'_>, count: &mut Count) {
     for line in span.text.split_inclusive('\n') {
         let (text, terminated) = match line.strip_suffix('\n') {
             Some(text) => (text.strip_suffix('\r').unwrap_or(text), true),
@@ -313,7 +393,7 @@ fn put_span(builder: &mut Builder, span: &Span, continuation: &str, count: &mut 
         }
         if terminated {
             builder.newline();
-            builder.put(continuation, Source::Continuation);
+            continuation.put(builder);
         }
     }
 }

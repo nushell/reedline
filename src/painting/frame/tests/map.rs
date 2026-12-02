@@ -24,6 +24,7 @@ fn mapped(buffer: &str, rest: impl Fn(&mut LayoutInput)) -> String {
         footer: "",
         prompt_right: "",
         right_prompt_on_last_line: false,
+        marks: None,
         width: 12,
     };
     rest(&mut input);

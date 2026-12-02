@@ -10,7 +10,7 @@ use nu_ansi_term::Style;
 use std::{borrow::Cow, ops::Range};
 
 use crate::painting::frame::{
-    click_offset, layout, make_room, write_frame, Frame, Hit, LayoutInput, Position,
+    click_offset, layout, make_room, write_frame, Frame, Hit, LayoutInput, Marks, Position,
 };
 
 use super::*;
@@ -92,6 +92,27 @@ impl PromptParts {
     }
 }
 
+/// The semantic markers of one paint, as the sequences the layout puts into
+/// the frame. See [`Painter::paint_marks`].
+#[derive(PartialEq, Eq)]
+struct PaintMarks {
+    prompt: String,
+    input: String,
+    continuation: String,
+    right: String,
+}
+
+impl PaintMarks {
+    fn borrowed(&self) -> Marks<'_> {
+        Marks {
+            prompt: &self.prompt,
+            input: &self.input,
+            continuation: &self.continuation,
+            right: &self.right,
+        }
+    }
+}
+
 /// The status line or the footer as the layout draws it: `text` when it
 /// has `rows` set aside, nothing without, since a paint that reserved none
 /// draws none whatever its lines carry.
@@ -110,13 +131,30 @@ fn reserved_rows_text(text: &str, rows: u16, use_ansi_coloring: bool) -> Cow<'_,
 impl Painter {
     /// Whether this paint can go through the frame layout, which draws the
     /// prompt with its right prompt, the buffer, the hint, the status line
-    /// and the footer.
+    /// and the footer, and sends the semantic markers.
     ///
-    /// What it cannot draw yet is named here: a menu and the semantic
-    /// markers. [`Painter::repaint_frame`] names every part of
-    /// the lines it is handed, so a new one cannot go undrawn unnoticed.
+    /// What it cannot draw yet is named here: a menu.
+    /// [`Painter::repaint_frame`] names every part of the lines it is
+    /// handed, so a new one cannot go undrawn unnoticed.
     pub(super) fn frame_can_paint(&self, menu: Option<&ReedlineMenu>) -> bool {
-        self.paints_frames && menu.is_none() && self.semantic_markers.is_none()
+        self.paints_frames && menu.is_none()
+    }
+
+    /// The semantic markers a frame painted now carries, `None` while
+    /// markers are off.
+    ///
+    /// The one before the prompt is [`Painter::primary_prompt_marker`]'s
+    /// choice, as in the streaming painter: the full prompt start for a
+    /// prompt the terminal holds no mark of, the repaint marker after. So
+    /// the answer changes when the prompt is found on another row.
+    fn paint_marks(&self) -> Option<PaintMarks> {
+        let markers = self.semantic_markers.as_deref()?;
+        Some(PaintMarks {
+            prompt: self.primary_prompt_marker()?,
+            input: markers.command_input_start().into_owned(),
+            continuation: markers.prompt_start(PromptKind::Secondary).into_owned(),
+            right: markers.prompt_start(PromptKind::Right).into_owned(),
+        })
     }
 
     /// Lay the paint out as a frame and draw it from the anchor row.
@@ -175,22 +213,26 @@ impl Painter {
         let status = reserved_rows_text(status, reserved_status_rows, use_ansi_coloring);
         let footer = reserved_rows_text(footer, reserved_footer_rows, use_ansi_coloring);
         let (before, after) = lines.frame_buffer();
-        let input = LayoutInput {
-            prompt_left: &parts.left,
-            indicator: &parts.indicator,
-            continuation: &parts.continuation,
-            before,
-            after,
-            hint,
-            status: &status,
-            footer: &footer,
-            prompt_right: &parts.right,
-            right_prompt_on_last_line: *right_prompt_on_last_line,
-            width: self.screen_width(),
+        let width = self.screen_width();
+        let lay_out = |marks: &Option<PaintMarks>| {
+            layout(&LayoutInput {
+                prompt_left: &parts.left,
+                indicator: &parts.indicator,
+                continuation: &parts.continuation,
+                before,
+                after,
+                hint,
+                status: &status,
+                footer: &footer,
+                prompt_right: &parts.right,
+                right_prompt_on_last_line: *right_prompt_on_last_line,
+                marks: marks.as_ref().map(PaintMarks::borrowed),
+                width,
+            })
         };
 
-        let width = input.width;
-        let frame = layout(&input);
+        let mut marks = self.paint_marks();
+        let mut frame = lay_out(&marks);
 
         // As `repaint_buffer` starts, with the frame's own row counts. The
         // layout above is pure, so the reset and the hide are still the
@@ -207,6 +249,15 @@ impl Painter {
                 .saturating_add(1),
         )?;
 
+        // The reconcile can also find the prompt on another row, and then
+        // the full prompt start is due again. The marks take no column, so
+        // the frame laid out again has the rows and the cursor of the first.
+        let marks_now = self.paint_marks();
+        if marks_now != marks {
+            marks = marks_now;
+            frame = lay_out(&marks);
+        }
+
         let height = self.screen_height();
         let shown = frame.viewport(height);
         let visible = shown.end.saturating_sub(shown.start);
@@ -220,6 +271,16 @@ impl Painter {
             }
             self.prompt_start_row.mark_verified(room.anchor);
 
+            // A frame drawn from below the prompt skips the row that says
+            // where the input starts. The rows it does draw are input, so
+            // the terminal is told ahead of them, as the streaming painter
+            // tells it whatever of the prompt is left on screen. A prompt
+            // start that was skipped is not sent: it belongs to its row.
+            if let Some(marks) = &marks {
+                if frame.mark_above(shown.start) == Some(marks.input.as_str()) {
+                    self.stdout.queue(Print(&marks.input))?;
+                }
+            }
             write_frame(
                 &frame,
                 shown.clone(),
@@ -228,6 +289,11 @@ impl Painter {
                 height,
                 &mut self.stdout,
             )?;
+            // Only a paint that wrote the first row sent the prompt's
+            // marker. Until one does, the full prompt start stays due.
+            if marks.is_some() && shown.contains(&0) && room.anchor < height {
+                self.prompt_marked = true;
+            }
             self.record_frame_exit(&frame, &shown, room.anchor, lines, height);
             self.painted_frame = Some(PaintedFrame {
                 frame,

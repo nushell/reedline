@@ -19,6 +19,7 @@ impl Source {
             Source::Footer => 'F',
             Source::RightPrompt => 'R',
             Source::Escape => '^',
+            Source::Mark => 'M',
         }
     }
 }
@@ -44,10 +45,12 @@ impl Frame {
     /// nothing, and the line ends.
     ///
     /// A cell of no width takes no column, so it is on a line of its own,
-    /// under the column the next cell starts on: `^` an escape, `B` the
-    /// cell of a newline, `$` the end of the buffer. Several of them
-    /// before the same column go on further lines, in the order they are
-    /// written. A row without any has no such line.
+    /// under the column the next cell starts on: `^` an escape, `M` a
+    /// semantic mark, `B` the cell of a newline, `$` the end of the buffer.
+    /// Which mark an `M` is, its place says: before the prompt, before the
+    /// right prompt or a continuation, or where the input starts. Several
+    /// of them before the same column go on further lines, in the order
+    /// they are written. A row without any has no such line.
     ///
     /// Every line ends in `|` right after what it holds, so a blank at the
     /// end of a row shows.

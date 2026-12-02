@@ -69,6 +69,12 @@ pub(crate) enum Source {
     /// An escape sequence kept where it was written, whichever text it was
     /// in. It takes no column, so no click finds it.
     Escape,
+    /// A semantic prompt marker (OSC 133 or 633), which tells the terminal
+    /// what the cells written after it are: prompt, right prompt or input.
+    /// An escape sequence like any other to a click and to the columns,
+    /// and apart from them only so that the marks of a frame can be told
+    /// from its colors.
+    Mark,
 }
 
 /// What a [`Position`] in the frame points at, as [`Frame::hit`] finds it.
@@ -131,7 +137,8 @@ pub(crate) struct RightPrompt {
     pub(crate) at: Position,
     /// Columns it takes.
     pub(crate) width: u16,
-    /// What is drawn there, its escapes included.
+    /// What is drawn there, its escapes included but not its semantic
+    /// mark, which the exit path does not send again.
     pub(crate) text: String,
 }
 
@@ -190,8 +197,8 @@ impl Row {
     ///
     /// The last cell is looked for among the cells of no width too, since
     /// the cell of a newline and the end of the buffer are such cells, and
-    /// past the end of a row is where a click finds them. An escape is
-    /// never it: it is no part of any text. Nor is a cell of an [`Aside`],
+    /// past the end of a row is where a click finds them. An escape or a
+    /// mark is never it: neither is part of any text. Nor is a cell of an [`Aside`],
     /// which the row's text does not end with.
     pub(super) fn hit(&self, column: u16) -> Option<Hit> {
         self.source_at(column).map(Hit::On).or_else(|| {
@@ -199,7 +206,7 @@ impl Row {
                 .iter()
                 .rev()
                 .map(|cell| cell.source)
-                .find(|source| *source != Source::Escape)
+                .find(|source| !matches!(source, Source::Escape | Source::Mark))
                 .map(Hit::After)
         })
     }
@@ -271,10 +278,29 @@ impl Frame {
                 text: aside
                     .cells
                     .iter()
+                    .filter(|cell| cell.source != Source::Mark)
                     .map(|cell| cell.grapheme.as_str())
                     .collect(),
             })
         })
+    }
+
+    /// The semantic mark the terminal was last sent when row `row` starts,
+    /// had every row above it been written: the last one among their
+    /// cells. `None` without marks, and for the first row.
+    ///
+    /// For a paint that starts below the first row, as one of a buffer
+    /// taller than the screen. The rows it skips hold the mark that says
+    /// the input starts, and the terminal has to be told before the first
+    /// cell of the buffer it does get.
+    pub(crate) fn mark_above(&self, row: u16) -> Option<&str> {
+        self.rows
+            .iter()
+            .take(usize::from(row))
+            .rev()
+            .flat_map(|row| row.cells.iter().rev())
+            .find(|cell| cell.source == Source::Mark)
+            .map(|cell| cell.grapheme.as_str())
     }
 
     /// Rows the frame needs on screen: the length of `rows` as a `u16`.
