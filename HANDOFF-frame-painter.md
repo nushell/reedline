@@ -3,7 +3,7 @@
 Working notes for `feat/frame-painter-v2`. Drop this file before the PR
 merges.
 
-State as of 2026-12-01, with `upstream/main` (`6608dde`) merged in. The
+State as of 2026-12-02, with `upstream/main` (`6608dde`) merged in. The
 branch takes `main` by merge from here on, never by rebase: a rebase needs
 a force push. The hint reaches the layout as a plain `&str` since #1340,
 the buffer as runs of the editor's text (see below), and the frame needs
@@ -44,20 +44,58 @@ may assume one cell per index.
 ## Built: every cell knows its source
 
 `Cell::source` is a `Source`: `Prompt`, `Indicator`, `Continuation`,
-`Buffer(n)`, `BufferEnd`, `Hint`, `Status`, `Footer`, `Escape`. What a
-click on a cell means comes from the tag alone. The row ranges on `Frame`
-(`status`, `footer`, and the block before them) are for the vertical
-budget only. `Menu(item)` and the right prompt get their variants with the
-packages that draw them (P7, P6). Two matches name every variant with no
-wildcard, `click_offset` and, for `LayoutInput`, `layout`, so a new source
-or part does not compile until it is handled there.
+`Buffer(n)`, `BufferEnd`, `Hint`, `Status`, `Footer`, `RightPrompt`,
+`Escape`, `Mark`. What a click on a cell means comes from the tag alone.
+The row ranges on `Frame` (`status`, `footer`, and the block before them)
+are for the vertical budget only. `Menu(item)` gets its variant with the
+package that draws it (P7). Three matches name every variant with no
+wildcard: `click_offset`, `Source::letter` for the region map and, for
+`LayoutInput`, `layout`. A new source or part does not compile until it is
+handled there.
 
-Two variants are not in the shape first agreed:
+Three variants are not in the shape first agreed:
 
 - `BufferEnd`, a cell of no width after the last grapheme. It is what a
   click past the last line finds, and all there is on an empty buffer.
 - `Escape`, for every escape cell whichever text it was in. No column
   finds one, so the tag is never the answer to a click.
+- `Mark`, a semantic prompt marker. To a click and to the columns it is an
+  escape, and `Row::hit` skips both. It has a variant so the region map
+  can tell a marker from a color, and since a cell diff will have to: a
+  rewritten cell needs the marker in force sent before it, see "Lessons
+  from the OSC 133 bug". No payload. Which marker it is, its place says.
+
+### The region map
+
+`Frame::region_map()` in `frame/map.rs` renders a frame as text, for tests
+and for a `dbg!`. Nothing draws it and nothing public reaches it. A block
+of lines per row:
+
+```text
+ 0 |~ > ab         RIGHT|     the row as drawn, without its escapes
+   |PPIIBB.........RRRRR|     the source of the cell on each column
+   |M   M $        M|         the cells of no width, where they sit
+ 1 |status|
+   |SSSSSS|
+```
+
+- Line 1: the row number, then the graphemes that take a column.
+- Line 2: one letter per screen column, a wide grapheme on both: `P`
+  prompt, `I` indicator, `C` continuation, `B` buffer, `H` hint, `S`
+  status line, `F` footer, `R` right prompt, `.` a column no cell covers
+  (the gap before the right prompt). Nothing after the row's last cell.
+- Line 3, only on a row that has such cells: each cell of no width under
+  the column the next cell starts on. `^` escape, `M` semantic mark, `B`
+  the cell of a newline, `$` the end of the buffer. A second one before
+  the same column goes on a further line, in the order written.
+- Every line ends in `|` right after what it holds, so a trailing blank
+  shows.
+
+Tests write the map they expect as a literal indented with the code and
+pass it through `region_map_of`, which cuts each line back to its row
+number. `Painter::frame_map_for_test()` hands out the map of the frame on
+screen, for the painter and the engine tests. `frame/tests/map.rs` is the
+description of the format.
 
 ### Buffer indices are the editor's
 
@@ -81,7 +119,17 @@ suffix, row break, continuation.
 - History search and the painter's own tests still hand over a finished
   string (`BufferText::Drawn`). Its indices count what is drawn, which is
   only the editor's count while nothing was escaped. Clicks are off in
-  history search.
+  history search. Finished text gets nothing added: no continuation after
+  its newlines and no marker for one, as the streaming painter draws a
+  match of several lines. A `Session` in `screen_tests.rs` hands its buffer
+  over drawn too, so a test of the continuation there has to set
+  `with_bare_buffer`.
+- **A grapheme in two runs is one.** A highlighter may change style
+  between a `\r` and its `\n` or inside a flag. `Count` in `layout.rs`
+  finds the graphemes once in the whole buffer and cuts each run where
+  they end (`Count::take`), and `Builder::put_grapheme` draws a part with
+  the index of the whole. Counting run by run also pairs code points the
+  buffer does not: after a lone `🇩`, `🇪🇫🇷` reads `🇪🇫`.
 
 `styled_text.rs` is `main`'s file again plus `render_buffer_around`: the
 streaming painter renders through unchanged code.
@@ -155,6 +203,101 @@ the same with `LayoutInput`. A field added to either does not compile until
 it is drawn, kept for the exit path, or named as refused by
 `frame_can_paint`.
 
+## Built: the right prompt is an aside of its row (P6)
+
+A `Row` holds the right prompt apart from its other cells, as
+`Row::aside: Option<Aside>` with `column`, `after` and `cells` tagged
+`RightPrompt`. Not in the one list of cells, for two reasons:
+
+- The gap. In one list the columns between the text and the right prompt
+  need cells, and a click on them has to stay what it is on any other row,
+  past the end of the text. With the aside no cell covers the gap,
+  `Row::source_at` looks the aside up from its own column, and `Row::hit`
+  falls through to `Hit::After` as before.
+- The write order. `Aside::after` is how many of the row's cells are
+  written before it, which is the prompt's. `write_frame` writes those,
+  moves to `column`, writes the aside, moves back and writes the rest. The
+  streaming painter prints the right prompt between the indicator and the
+  buffer, and the markers need that: the input start has to follow the
+  whole prompt and reach the terminal with the cursor on the buffer's
+  first column (OSC 633 takes the command's start from it).
+
+After such a row `write_frame` erases the gap with `ECH` (`CSI n X`) in
+place of the clear to the end of the row, which would take the aside.
+
+`layout` notes the row and the slot right after the prompt and the
+indicator are put, and `put_right_prompt` decides once the row is whole.
+
+- **Row.** The prompt's first row, or with `right_prompt_on_last_line` the
+  row the buffer starts on (`Builder::row()` after the indicator).
+- **Collision.** The streaming rule is `compute_right_prompt`: hidden when
+  `input_width > start_position`, with `start_position = screen_width -
+  line_width(right)` and no column kept free, so the text may touch the
+  right prompt. `input_width` is `estimate_right_prompt_line_width`: the
+  whole first line of prompt, indicator, buffer and hint, wraps included.
+  The frame takes it on the row: shown while `row.width() <= column`, and
+  hidden on a row the text wrapped off (`Builder::wraps`), which covers the
+  one case a row is short of full, a wide grapheme that did not fit.
+- **Its cells.** Laid out by a builder of its own, so a tab counts from
+  the right prompt's first column. Only its first line. One of no width,
+  or wider than the screen, is not drawn.
+- **Color.** `PromptParts::right` is the right prompt in its color with a
+  reset after, since the buffer is written next.
+- **Exit.** `Frame::right_prompt()` gives `record_frame_exit` the place and
+  the text for `exit_right_prompt`, only for a row that is on screen.
+  `move_cursor_to_end` is shared and unchanged.
+- **`TERM=dumb`.** No right prompt, as from the streaming painter.
+
+## Built: the semantic markers are cells (P8)
+
+Decided: markers are cells of the frame, chosen by the logic the streaming
+painter uses. `LayoutInput::marks` is an `Option<Marks>` of four
+sequences, and the layout puts each as a `Mark` cell of no width where the
+streaming painter prints it:
+
+| Marker | OSC 133 | Where | When |
+|---|---|---|---|
+| prompt start | `A;k=i` | before the first cell of the prompt | once per prompt |
+| repaint | `P;k=i` | same place | every paint after |
+| right prompt | `P;k=r` | first cell of the aside | with the right prompt |
+| input start | `B` | after the prompt, the right prompt included | every paint |
+| continuation | `A;k=s` | start of each row a newline of the buffer opens | every paint |
+| input start | `B` | after each continuation | every paint |
+
+Nothing is sent on the exit path by either painter beyond what
+`after_cursor` carries: `move_cursor_to_end` prints the text after the
+cursor as the streaming render left it, markers in it, and the right
+prompt without one.
+
+- `Painter::paint_marks()` builds the four. The first is
+  `primary_prompt_marker()`, so `prompt_marked` and `remark_prompt()`
+  decide as before, and OSC 633 keeps its `A` on every paint.
+- The layout runs before `begin_paint`, and the reconcile in there can
+  call `remark_prompt()`. `repaint_frame` asks `paint_marks()` again after
+  it and lays the frame out a second time when the answer changed. The
+  marks take no column, so nothing else about the frame changes.
+- `prompt_marked` is set only when the paint wrote frame row 0
+  (`shown.contains(&0)`).
+- A paint that starts below the prompt skips the row with the input start.
+  `Frame::mark_above(shown.start)` says what the terminal was last told,
+  and when that is the input start `repaint_frame` sends it ahead of
+  `write_frame`. A skipped prompt start is not sent. The streaming painter
+  does the same: `print_large_buffer` sends no prompt start while
+  `extra_rows > 0` and always sends `B`.
+- The hint's markers are not `Mark` cells. `continue_hint_lines` writes
+  them into the hint string in the engine, and they reach the frame as
+  `Escape` cells in the right place.
+
+`painting::semantic_marks(bytes)` in `test_screen.rs` reads a paint's
+bytes as the markers in order with the text after each, which is what the
+marker tests compare between the painters.
+
+## What `frame_can_paint` still refuses
+
+A menu, and nothing else. A paint with a right prompt, colors and OSC 133
+is a frame paint: `a_paint_with_a_right_prompt_and_osc_133_is_a_frame_paint`
+in `engine/frame_tests.rs`.
+
 ## What exists
 
 `src/painting/frame/`, pure, no terminal:
@@ -162,11 +305,12 @@ it is drawn, kept for the exit path, or named as refused by
 | File | What |
 |---|---|
 | `token.rs` | `tokens(text)`: escapes and graphemes |
-| `grid.rs` | `Frame`, `Row`, `Cell`, `Source`, `Hit`, `Position { row, col }`. In a row: slot (place in `cells`), column (on screen), index (buffer grapheme). `Frame::hit`, `Frame::viewport` |
-| `builder.rs` | the one grapheme walk. `position()` resolves a pending wrap, `rows_drawn()` leaves out the row a last newline opened, `tab()` draws a tab as blanks, `put_raw()` the editor's text, `newline_cell()`, `buffer_end()`, `put_rows()` |
-| `layout.rs` | `LayoutInput` (left, indicator, continuation, before, after, hint, status, footer, width), `BufferText`, `Span` and `layout()` |
+| `grid.rs` | `Frame`, `Row`, `Aside`, `Cell`, `Source`, `Hit`, `Position { row, col }`, `RightPrompt`. In a row: slot (place in `cells`), column (on screen), index (buffer grapheme). `Frame::hit`, `Frame::viewport`, `Frame::right_prompt`, `Frame::mark_above` |
+| `builder.rs` | the one grapheme walk. `position()` resolves a pending wrap, `rows_drawn()` leaves out the row a last newline opened, `tab()` draws a tab as blanks, `put_raw()` the editor's text, `put_grapheme()` one grapheme or a part of one, `newline_cell()`, `buffer_end()`, `semantic_mark()`, `put_rows()`, `cells_on()`, `wraps()` |
+| `layout.rs` | `LayoutInput` (left, indicator, continuation, before, after, hint, status, footer, right prompt and its row, marks, width), `BufferText`, `Span`, `Marks`, `Count` and `layout()` |
 | `click.rs` | `click_offset(hit, buffer)` |
-| `write.rs` | `write_frame(frame, shown, anchor, width, height, out)`, full redraw from the anchor; `make_room(anchor, visible, height) -> Room { scroll, anchor }` |
+| `map.rs` | `Frame::region_map()` and, for tests, `region_map_of(literal)` |
+| `write.rs` | `write_frame(frame, shown, anchor, width, height, out)`, full redraw from the anchor, an aside written after the prompt's cells; `make_room(anchor, visible, height) -> Room { scroll, anchor }` |
 
 Painter side:
 
@@ -176,8 +320,9 @@ Painter side:
   engine renders the runs only while `paints_frames` is on, so the second
   pass costs nothing with the switch off.
 - `src/painting/painter/frame.rs`: `frame_can_paint`, `repaint_frame`,
-  `PromptParts`, `PaintedFrame`, `painted_frame`, `frame_hit`,
-  `click_in_frame`, `record_frame_exit`.
+  `PromptParts`, `PaintMarks`, `paint_marks`, `PaintedFrame`,
+  `painted_frame`, `frame_hit`, `click_in_frame`, `record_frame_exit`,
+  `frame_map_for_test`.
 - `fit_status_rows` moved to `painting/utils.rs`, since the viewport uses
   it too.
 - `Painter::begin_paint(prompt_rows, rows_before_cursor)` in `painter.rs`:
@@ -185,13 +330,15 @@ Painter side:
   `resolve_resize`, `reconcile_stale_anchor` and the assert on an anchor
   never set. Each path passes its own row counts.
 
-`repaint_frame` order, which has to hold: prompt parts, layout and the
-viewport, which write nothing, then `begin_paint` with
-`cursor.row - shown.start + 1` rows before the cursor, height and the
-viewport again, then `make_room`, scroll, `mark_verified`, `write_frame`,
-exit state, the kept frame, cursor shape and show, `end_frame`, flush. The reset and the hide are the first bytes out, and
-nothing is drawn before the terminal queries finish. No synchronized
-update of its own (#1302).
+`repaint_frame` order, which has to hold: prompt parts, the marks, layout
+and the viewport, which write nothing, then `begin_paint` with
+`cursor.row - shown.start + 1` rows before the cursor, the marks again and
+a second layout if they changed, height and the viewport again, then
+`make_room`, scroll, `mark_verified`, the input start a tall frame
+skipped, `write_frame`, `prompt_marked`, exit state, the kept frame,
+cursor shape and show, `end_frame`, flush. The reset and the hide are the
+first bytes out, and nothing is drawn before the terminal queries finish.
+No synchronized update of its own (#1302).
 
 The cursor shape and show at the end are the same lines in both paths and
 still written twice.
@@ -284,11 +431,60 @@ sent to `main` yet:
   reset follows both. The frame resets after each. Not pinned: the test
   screen compares no colors.
 
+Found with the right prompt, each pinned per painter in
+`screen_tests.rs` under "Where the painters differ on the right prompt".
+The streaming painter measures whole lines of the text where the frame
+looks at the row:
+
+- **A left prompt that wraps hides a right prompt on its last row**, which
+  has room. `estimate_right_prompt_line_width` takes the prompt's last
+  line whole.
+- **After a prompt ending in a newline the right prompt "on the last
+  line" is drawn a row up**, on the prompt's text and not on the row the
+  buffer starts on. The ignored
+  `right_prompt_on_last_line_after_a_prompt_ending_in_newline` is this.
+- **A right prompt wider than the screen is printed on an empty row** and
+  wraps. The frame draws none.
+- **A buffer taller than the screen drops the right prompt with the first
+  prompt row**, also when it is on a later prompt row still on screen.
+- **A tab gets no width**, in the buffer (the row runs into the right
+  prompt and is printed over it) and in the right prompt (it starts too
+  far right). The frame counts the blanks.
+- **A right prompt of two lines is measured as one and printed with its
+  line break.** The frame draws its first line. A choice, not parity:
+  nothing says what such a right prompt should do.
+
+Found with the markers, pinned per painter:
+
+- **Without coloring the continuation loses its markers.**
+  `render_around_insertion_point` strips every escape from the buffer
+  with `strip_ansi`, the `A;k=s` and `B` of the continuation with them,
+  while the painter still sends the prompt's own. The frame sends them
+  whatever the coloring. `only_the_frame_marks_a_continuation_without_coloring`.
+- **One line wrapping onto more rows than the screen has gets its prompt
+  start**, for a prompt the same paint scrolls out: `compute_layout`
+  counts lines and not rows. The frame holds it back as both painters do
+  for a buffer of many lines.
+  `only_the_frame_holds_back_the_prompt_start_of_a_wrapped_line_taller_than_the_screen`.
+
+One place where the frame is the one that differs, and arguably the worse:
+
+- **With the right prompt on the first of several prompt rows**, the frame
+  writes it after that row and before the rest of the prompt, since it
+  writes row by row. The markers and their order are the streaming
+  painter's, but the later prompt rows are written while `P;k=r` is the
+  last marker, where the streaming painter writes the whole left prompt
+  under `A;k=i` and jumps back up. Terminals tag both as prompt. Fixing it
+  means writing an aside out of row order, or a repaint marker after it.
+  `a_right_prompt_above_the_last_prompt_row_is_written_in_row_order_by_the_frame`.
+
 ## Settled along the way
 
 - A newline that ends the prompt adds no prompt row. That row is the
-  buffer's, and the right prompt "on the last line" goes there, as the
-  streaming painter places it today.
+  buffer's, and the right prompt "on the last line" goes there. The
+  streaming painter does that only with an indicator on the row. Without
+  one it draws the right prompt a row up, see "Where the streaming painter
+  is wrong".
 - Only the parts the `Prompt` trait already gives go into `LayoutInput`.
   No header/before/after parts and no new public trait until the layout has
   rules for them (#526).
@@ -346,12 +542,21 @@ twice if the engine stops handing over the bare buffer.
 2. Done: the frame is behind `Reedline::with_frame_painter`, off by default.
 3. Done (P3): source tags, exact buffer indices, clicks through the frame.
 4. Regions, one `frame_can_paint` condition each, each first as a
-   `both_painters_through_the_frame` case. Done (P5): status line and
-   footer. Left: right prompt (P6), menus and menu clicks (P7), semantic
-   markers (P8, OSC 133 as marks). Menus keep returning their painted
-   strings through the `Menu` trait; the frame lays those out as rows. A
-   click on a menu still goes through the `RenderSnapshot`, since a paint
-   with a menu is a streaming paint.
+   `both_painters_through_the_frame` case. Done: status line and footer
+   (P5), right prompt (P6), semantic markers (P8). Left: menus and menu
+   clicks (P7). Menus keep returning their painted strings through the
+   `Menu` trait; the frame lays those out as rows. A click on a menu still
+   goes through the `RenderSnapshot`, since a paint with a menu is a
+   streaming paint. For P7:
+   - The viewport has to keep menu rows on screen, see "Settled along the
+     way".
+   - A menu is the only way left to make a paint fall back, and the tests
+     that need a fallback open one: `open_menu` in `engine/frame_tests.rs`
+     and the `a_paint_by_the_streaming_painter` case in `screen_tests.rs`.
+     They go, or change meaning, with P7.
+   - With a menu open the streaming painter draws no hint and the status
+     line above the menu, and the status rows shrink for it
+     (`fit_status_rows`, `menu_room`).
 5. Delete the streaming painter and the switch, `with_frame_painter`
    included, in one go.
 
@@ -373,16 +578,14 @@ redraws in full too, so neither is parity.
 - Multi-line hints get their continuation from `continue_hint_lines` in the
   engine. Harmless in the frame (hint cells take no index), but the layout
   could own it like the buffer's.
-- **A `\r` and its `\n` in two different styled runs** count as two
-  graphemes in the frame and as one in the editor, so every index after
-  them is one too high. The same holds for any grapheme cluster a
-  highlighter splits between two runs. Counting bytes instead of graphemes
-  would end this, now that the frame gets the editor's own text, but
-  `Buffer(n)` as a grapheme count is the agreed shape.
-- **History search through the frame draws the continuation** after each
-  newline of a multi-line match, since `layout` puts it after every newline
-  of `BufferText::Drawn` too. The streaming painter draws none there. Read
-  from the code, not tested.
+- The hint's continuation markers reach the frame as `Escape` cells, not
+  `Mark`, since the engine writes them into the hint string. The region
+  map shows them as `^`. Ends when the layout owns the hint's
+  continuation.
+- A paint whose marks changed in `begin_paint` is laid out twice. Only
+  after a re-anchor onto another row, so not per keystroke.
+- A frame painted on `TERM=dumb` still places the cursor with moves. Not
+  new, and not looked into: `frame_can_paint` does not ask.
 - The engine sizes `status_room` from `PromptLines::required_lines`, the
   streaming painter's estimate, also for a frame paint. Where the estimate
   is a row short (an empty last line) the frame may give up a footer the
@@ -412,7 +615,11 @@ redraws in full too, so neither is parity.
 ## Lessons from the OSC 133 bug
 
 v1's frame copied the streaming painter's per-paint `A`, and the tests
-could not see it. Before the semantic markers region (Next, step 4):
+could not see it. Written before the semantic markers region was built.
+What P8 did with each is in "Built: the semantic markers are cells": the
+markers are cells by decision, the state of the terminal's mark is still
+the painter's `prompt_marked`, and the tests read the bytes as markers
+with `semantic_marks`. `TestScreen` was not taught OSC 133.
 
 - **Marks are terminal state, not cells.** `A` starts a fresh line, arms
   `click_events` and leaves a mark on its row. Track "the terminal holds
@@ -447,8 +654,10 @@ could not see it. Before the semantic markers region (Next, step 4):
 The fork holds the branch up to `17570b7`, on `5004447`. Not pushed: the
 merge of `upstream/main` (`9c4fb60`) and what came after it, the switch
 (`f12dfc9`), `begin_paint` (`12bd324`), the tabs (`a4ef1bc`), P3
-(`9524789`, `c893b56`, `9187fa7`), P5 (`67a8727`, `532c2c4`) and the
-updates of the handoff. They sit on top of what the fork has, so a plain
+(`9524789`, `c893b56`, `9187fa7`), P5 (`67a8727`, `532c2c4`), the region
+map (`513364c`), the two fixes after it (the two commits up to `9123fe9`), P6
+(`553db3b`, `4ea3bcb`), P8 (`a76fa07`, `52f7c17`) and the updates of the
+handoff. They sit on top of what the fork has, so a plain
 `git push origin feat/frame-painter-v2` does it, no force.
 
 `c2e1e42` is this branch's own copy of the OSC 133 fix. #1352 carries the

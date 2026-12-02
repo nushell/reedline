@@ -932,13 +932,13 @@ impl Reedline {
     /// Paint through the frame painter (`true`) instead of the default,
     /// streaming painter (`false`).
     ///
-    /// The frame painter lays the prompt, the buffer, the hint, the status
-    /// line and the prompt footer out into a grid of rows and cells first and
-    /// then writes that grid, where the streaming painter prints over a
-    /// cleared area. It is experimental and off by default. A paint it cannot
-    /// draw yet, such as one with a menu, a right prompt or semantic markers,
-    /// falls back to the default painter, so the two can take turns within
-    /// one prompt.
+    /// The frame painter lays the prompt with its right prompt, the buffer,
+    /// the hint, the status line and the prompt footer out into a grid of
+    /// rows and cells first and then writes that grid, semantic markers
+    /// included, where the streaming painter prints over a cleared area. It
+    /// is experimental and off by default. A paint it cannot draw yet, which
+    /// is one with a menu open, falls back to the default painter, so the
+    /// two can take turns within one prompt.
     #[must_use]
     pub fn with_frame_painter(mut self, enabled: bool) -> Self {
         self.painter.set_paints_frames(enabled);
