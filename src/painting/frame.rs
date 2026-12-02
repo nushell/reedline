@@ -983,6 +983,35 @@ mod tests {
         assert_eq!(frame.cursor, (4, 0));
     }
 
+    /// Where the cursor rests after text that fills, overfills or wraps early
+    /// on wide graphemes, as the terminal would leave it. OSC and SGR take no
+    /// columns.
+    #[rstest::rstest]
+    #[case::exact_fill("hello", 5, (0, 1))]
+    #[case::wide_wrapping_early("日本語日本語", 11, (2, 1))]
+    #[case::wide_and_narrow("日a日a日a日a", 7, (6, 1))]
+    #[case::osc_and_sgr("\x1b]133;B\x07\x1b[1mab\x1b[0m", 5, (2, 0))]
+    #[case::hyperlink("\x1b]8;;http://x\x1b\\ab\x1b]8;;\x1b\\", 5, (2, 0))]
+    fn the_cursor_rests_where_the_terminal_leaves_it(
+        #[case] text: &str,
+        #[case] width: u16,
+        #[case] expected: (u16, u16),
+    ) {
+        assert_eq!(layout(&input("", text, "", width)).cursor, expected);
+    }
+
+    /// A click maps back to the buffer grapheme drawn at that cell, wide ones
+    /// by either of their columns.
+    #[test]
+    fn a_cell_maps_back_to_its_buffer_grapheme() {
+        let frame = layout(&input("> ", "a日b", "", 20));
+        assert_eq!(frame.index_at(2, 0), Some(0));
+        assert_eq!(frame.index_at(3, 0), Some(1));
+        assert_eq!(frame.index_at(4, 0), Some(1));
+        assert_eq!(frame.index_at(5, 0), Some(2));
+        assert_eq!(frame.index_at(0, 0), None, "the prompt");
+    }
+
     #[test]
     fn common_prefix_stops_where_the_hint_starts_somewhere_else() {
         // `(gs` with the hint `tat)`, then `(gstat` with the hint `)`: the row
