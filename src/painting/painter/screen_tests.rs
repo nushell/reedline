@@ -2614,10 +2614,11 @@ fn the_status_line_and_the_footer_show_in_their_own_styles() {
     assert_eq!(frame, ["{bright_cyan}> {}ls", "{red}error{}: x", "{dim}f"]);
 }
 
-/// Nothing ends a style between the hint and the status line either. The
-/// footer is another matter, see the test below.
+/// The streaming painter ends no style between the hint and the status
+/// line, so a hint that leaves one open colors the status line. The frame
+/// starts the status line plain.
 #[test]
-fn a_style_the_hint_leaves_open_reaches_the_status_line_through_both_painters() {
+fn only_the_streaming_painter_takes_a_style_the_hint_leaves_open_into_the_status_line() {
     let prompt = FixedPrompt::new("", "> ");
     let paint = Colored {
         before: "ls",
@@ -2628,8 +2629,8 @@ fn a_style_the_hint_leaves_open_reaches_the_status_line_through_both_painters() 
 
     let [streaming, frame] = styles_of_a_paint((20, 6), &prompt, paint);
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame, ["{bright_cyan}> {}ls{red} -l", "{red}status"]);
+    assert_eq!(streaming, ["{bright_cyan}> {}ls{red} -l", "{red}status"]);
+    assert_eq!(frame, ["{bright_cyan}> {}ls{red} -l", "status"]);
 }
 
 /// The streaming painter sends one reset after the status line and the

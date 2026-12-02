@@ -113,6 +113,11 @@ impl Builder {
     ///
     /// For what is drawn below everything before it whatever column that
     /// ended on, as the status line is below the buffer.
+    ///
+    /// Such rows start plain: they come from a source of their own, the
+    /// status line or the footer, which did not turn on what the text
+    /// before them left on. Otherwise a hint that ends without a reset
+    /// colors the status line.
     pub(super) fn put_rows(&mut self, first: u16, text: &str, source: Source) -> Range<u16> {
         if text.is_empty() {
             return first..first;
@@ -120,6 +125,7 @@ impl Builder {
         self.row = first;
         self.col = 0;
         self.ensure_row(first);
+        self.tracker = StyleTracker::default();
         self.put(text, source);
         first..self.row.saturating_add(1)
     }

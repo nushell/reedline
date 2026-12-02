@@ -162,23 +162,24 @@ fn the_hint_starts_in_what_the_buffer_left_on() {
     );
 }
 
-/// Nor between the hint and the status line, on its own rows as it is.
-/// The painter ends the status line with a reset, so the footer starts
-/// plain.
+/// The status line and the footer are rows of their own, each from a
+/// source of its own, so each starts plain: a style the hint leaves on is
+/// not the status line's, and one the status line leaves on is not the
+/// footer's.
 #[test]
-fn the_status_line_starts_in_what_the_hint_left_on_and_ends_its_own_style() {
+fn the_status_line_and_the_footer_each_start_plain() {
     let frame = layout(&LayoutInput {
         hint: "\x1b[31m -l",
-        status: "\x1b[1merror\nhelp\x1b[0m",
-        footer: "footer\x1b[0m",
+        status: "\x1b[1merror\nhelp",
+        footer: "footer",
         ..drawn("ls")
     });
     assert_styles(
         &frame,
         "
          0 |{92}~ {92 96}> {}ls{31} -l|
-         1 |{31 1}error|
-         2 |{31 1}help|
+         1 |{1}error|
+         2 |{1}help|
          3 |footer|
         ",
     );
