@@ -2,7 +2,8 @@
 //! they expect each cell. These double as the description of its format.
 
 use crate::painting::frame::grid::Frame;
-use crate::painting::frame::layout::{layout, BufferText, LayoutInput, Span};
+use crate::painting::frame::layout::{layout, BufferText, LayoutInput, Marks, Span};
+use crate::painting::frame::region_map_of;
 use pretty_assertions::assert_eq;
 
 /// The map of `buffer`, one plain run before the cursor, under `~ ` as the
@@ -39,12 +40,30 @@ fn a_row_is_its_text_then_the_source_under_each_column() {
     let map = mapped("ab", |input| input.hint = "cd");
     assert_eq!(
         map,
-        [
-            " 0 |~ > abcd|", //
-            "   |PPIIBBHH|",
-            "   |      $|",
-        ]
-        .join("\n")
+        region_map_of(
+            "
+             0 |~ > abcd|
+               |PPIIBBHH|
+               |      $|
+            "
+        )
+    );
+}
+
+/// The literal a test writes is indented with its code. What it is
+/// compared with starts each line at the row number, and has no line for
+/// the quotes.
+#[test]
+fn a_map_written_in_a_test_loses_its_indentation() {
+    assert_eq!(
+        region_map_of(
+            "
+             0 |a|
+               |B|
+            10 |b|
+            "
+        ),
+        " 0 |a|\n   |B|\n10 |b|"
     );
 }
 
@@ -59,19 +78,20 @@ fn rows_are_numbered_and_each_part_has_its_letter() {
     });
     assert_eq!(
         map,
-        [
-            " 0 |~ > a|",
-            "   |PPIIB|",
-            "   |     B|",
-            " 1 |: b|",
-            "   |CCB|",
-            "   |   $|",
-            " 2 |error|",
-            "   |SSSSS|",
-            " 3 |foot|",
-            "   |FFFF|",
-        ]
-        .join("\n")
+        region_map_of(
+            "
+             0 |~ > a|
+               |PPIIB|
+               |     B|
+             1 |: b|
+               |CCB|
+               |   $|
+             2 |error|
+               |SSSSS|
+             3 |foot|
+               |FFFF|
+            "
+        )
     );
 }
 
@@ -82,12 +102,13 @@ fn a_wide_grapheme_has_its_letter_on_both_columns() {
     let map = mapped("あ\tb", |input| input.prompt_left = "");
     assert_eq!(
         map,
-        [
-            " 0 |> あ    b|", //
-            "   |IIBBBBBBB|",
-            "   |         $|",
-        ]
-        .join("\n")
+        region_map_of(
+            "
+             0 |> あ    b|
+               |IIBBBBBBB|
+               |         $|
+            "
+        )
     );
 }
 
@@ -104,13 +125,60 @@ fn cells_of_no_width_before_one_column_stack() {
     });
     assert_eq!(
         map,
-        [
-            " 0 |>ah|", //
-            "   |IBH|",
-            "   |^^$^|",
-            "   |  ^|",
-        ]
-        .join("\n")
+        region_map_of(
+            "
+             0 |>ah|
+               |IBH|
+               |^^$^|
+               |  ^|
+            "
+        )
+    );
+}
+
+/// The right prompt is on its own columns, and the columns between the
+/// row's text and it belong to no cell: a blank in the text, a dot below.
+#[test]
+fn the_gap_before_the_right_prompt_is_dots() {
+    let map = mapped("ab", |input| input.prompt_right = "\x1b[2m12:00\x1b[0m");
+    assert_eq!(
+        map,
+        region_map_of(
+            "
+             0 |~ > ab 12:00|
+               |PPIIBB.RRRRR|
+               |      $^    ^|
+            "
+        )
+    );
+}
+
+/// A semantic mark is an `M` under the column of what it marks: the
+/// prompt, the input after it, the right prompt, and on each further line
+/// the continuation and the input again.
+#[test]
+fn a_semantic_mark_has_a_letter_of_its_own() {
+    let map = mapped("a\nb", |input| {
+        input.prompt_right = "R";
+        input.marks = Some(Marks {
+            prompt: "\x1b]133;A\x07",
+            input: "\x1b]133;B\x07",
+            continuation: "\x1b]133;A;k=s\x07",
+            right: "\x1b]133;P;k=r\x07",
+        });
+    });
+    assert_eq!(
+        map,
+        region_map_of(
+            "
+             0 |~ > a      R|
+               |PPIIB......R|
+               |M   MB     M|
+             1 |: b|
+               |CCB|
+               |M M$|
+            "
+        )
     );
 }
 
@@ -121,15 +189,16 @@ fn a_blank_at_the_end_of_a_row_shows() {
     let map = mapped("\n", |_| {});
     assert_eq!(
         map,
-        [
-            " 0 |~ > |", //
-            "   |PPII|",
-            "   |    B|",
-            " 1 |: |",
-            "   |CC|",
-            "   |  $|",
-        ]
-        .join("\n")
+        region_map_of(
+            "
+             0 |~ > |
+               |PPII|
+               |    B|
+             1 |: |
+               |CC|
+               |  $|
+            "
+        )
     );
     assert_eq!(Frame::default().region_map(), "");
 }

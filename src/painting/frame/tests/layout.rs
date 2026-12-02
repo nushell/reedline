@@ -40,21 +40,22 @@ fn the_status_line_takes_the_rows_below_the_block_and_the_footer_the_next() {
     });
     assert_eq!(
         frame.region_map(),
-        [
-            " 0 |> a|",
-            "   |IIB|",
-            "   |   B|",
-            " 1 |: bh|",
-            "   |CCBH|",
-            "   |   $|",
-            " 2 |error|",
-            "   |SSSSS|",
-            " 3 |help|",
-            "   |SSSS|",
-            " 4 |foot|",
-            "   |FFFF|",
-        ]
-        .join("\n")
+        region_map_of(
+            "
+             0 |> a|
+               |IIB|
+               |   B|
+             1 |: bh|
+               |CCBH|
+               |   $|
+             2 |error|
+               |SSSSS|
+             3 |help|
+               |SSSS|
+             4 |foot|
+               |FFFF|
+            "
+        )
     );
     assert_eq!(frame.block_rows(), 2);
     assert_eq!(frame.status_rows(), 2..4);
@@ -234,15 +235,16 @@ fn every_part_tags_its_cells_with_where_they_come_from() {
     });
     assert_eq!(
         frame.region_map(),
-        [
-            " 0 |~ > a|",
-            "   |PPIIB|",
-            "   |     B|",
-            " 1 |: bh|",
-            "   |CCBH|",
-            "   |   $|",
-        ]
-        .join("\n")
+        region_map_of(
+            "
+             0 |~ > a|
+               |PPIIB|
+               |     B|
+             1 |: bh|
+               |CCBH|
+               |   $|
+            "
+        )
     );
 }
 
@@ -408,11 +410,14 @@ fn an_escape_is_tagged_as_one_whichever_part_it_is_in() {
     });
     assert_eq!(
         frame.region_map(),
-        [
-            " 0 |>ah|", //
-            "   |IBH|", "   |^^$|", "   | ^^|",
-        ]
-        .join("\n")
+        region_map_of(
+            "
+             0 |>ah|
+               |IBH|
+               |^^$|
+               | ^^|
+            "
+        )
     );
 }
 

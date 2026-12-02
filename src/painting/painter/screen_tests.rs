@@ -1319,17 +1319,16 @@ fn the_painter_hands_out_the_map_of_the_frame_on_screen() {
 
     assert_eq!(
         session.painter.frame_map_for_test(),
-        Some(
-            [
-                " 0 |> ab|", //
-                "   |PPBB|",
-                "   |    B|",
-                " 1 |cd|",
-                "   |BB|",
-                "   |  $|",
-            ]
-            .join("\n")
-        )
+        Some(crate::painting::frame::region_map_of(
+            "
+             0 |> ab|
+               |PPBB|
+               |    B|
+             1 |cd|
+               |BB|
+               |  $|
+            "
+        ))
     );
 
     session.painter.set_paints_frames(false);
@@ -2337,4 +2336,26 @@ fn the_input_start_is_sent_from_the_buffers_first_column() {
         assert_eq!(screen.cursor(), (2, 0), "frames: {frames}");
         assert_eq!(screen.row(0), "> ".to_owned() + &" ".repeat(13) + "RIGHT");
     }
+}
+
+/// One line that wraps onto more rows than the screen has, so the row of
+/// the prompt is above it. The frame draws the rows that fit and sends no
+/// prompt start, as both painters do for a buffer of many lines. The
+/// streaming painter counts lines and not rows, takes the prompt to be on
+/// screen, prints all of it from the top and lets the terminal scroll, with
+/// the prompt start on a row that is gone by the end of the paint.
+#[test]
+fn only_the_frame_holds_back_the_prompt_start_of_a_wrapped_line_taller_than_the_screen() {
+    let prompt = FixedPrompt::new("> ", "");
+    let line = "0123456789abcdefghijklmnopqrstuvwxyz";
+
+    let [streaming, frame] = marks_through_both(crate::Osc133Markers::boxed, (10, 3), &|s| {
+        s.paint(&prompt, line, "");
+    });
+
+    assert_eq!(
+        streaming,
+        marks(&[(PROMPT_START, "> "), (INPUT_START, line)])
+    );
+    assert_eq!(frame, marks(&[(INPUT_START, &line[8..])]));
 }
