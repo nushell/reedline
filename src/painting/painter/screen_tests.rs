@@ -1278,7 +1278,8 @@ fn a_screen_cell_maps_through_the_first_frame_row_shown() {
         .expect("no anchor");
 })]
 #[case::a_paint_by_the_streaming_painter(|s: &mut Session| {
-    s.paint(&FixedPrompt::new("> ", "").with_right("R", false), "ab\ncd", "");
+    let menu = ReedlineMenu::EngineCompleter(Box::new(super::tests::TestMenu::new("m1")));
+    s.paint_with(&FixedPrompt::new("> ", ""), "ab\ncd", "", "", Some(&menu));
 })]
 fn the_frame_of_a_paint_is_not_asked_once_something_else_drew(#[case] then: fn(&mut Session)) {
     let mut session = frame_session();
@@ -1581,6 +1582,419 @@ fn a_click_on_the_status_line_or_the_footer_lands_nowhere() {
             session.painter.click_in_frame(column, row, "ab"),
             Some(None),
             "({column}, {row})"
+        );
+    }
+}
+
+// The right prompt as cells of the frame, on 20 columns below one row of
+// host output.
+
+/// The screen each painter leaves after `paint`, which the frame has to
+/// draw itself.
+fn right_prompt_through_both(paint: &dyn Fn(&mut Session)) -> [(Vec<String>, (u16, u16)); 2] {
+    both_painters_through_the_frame(&["out"], (20, 6), paint)
+}
+
+/// `text` then `right`, which ends on the last of 20 columns.
+fn flush_right(text: &str, right: &str) -> String {
+    format!("{text:<width$}{right}", width = 20 - right.len())
+}
+
+/// On the prompt's first row, or on its last when the prompt asks for
+/// that, which is the row the buffer starts on.
+#[rstest::rstest]
+#[case::a_prompt_of_one_row(("> ", ""), false, &[("> hi", true)])]
+#[case::its_last_row_is_its_first(("> ", ""), true, &[("> hi", true)])]
+#[case::on_the_first_of_two_rows(("abc\n", "> "), false, &[("abc", true), ("> hi", false)])]
+#[case::on_the_last_of_two_rows(("abc\n", "> "), true, &[("abc", false), ("> hi", true)])]
+#[case::on_the_first_of_three_rows(
+    ("a\nb\n", "> "),
+    false,
+    &[("a", true), ("b", false), ("> hi", false)]
+)]
+#[case::on_the_last_of_three_rows(
+    ("a\nb\n", "> "),
+    true,
+    &[("a", false), ("b", false), ("> hi", true)]
+)]
+fn the_right_prompt_is_on_the_row_the_prompt_asks_for(
+    #[case] (left, indicator): (&'static str, &'static str),
+    #[case] on_last_line: bool,
+    #[case] block: &[(&str, bool)],
+) {
+    let prompt = FixedPrompt::new(left, indicator).with_right("RIGHT", on_last_line);
+
+    let [streaming, frame] = right_prompt_through_both(&|s| s.paint(&prompt, "hi", ""));
+
+    assert_eq!(frame, streaming);
+    let rows: Vec<String> = block
+        .iter()
+        .map(|(text, has_right)| match has_right {
+            true => flush_right(text, "RIGHT"),
+            false => (*text).to_owned(),
+        })
+        .collect();
+    assert_eq!(frame.0[1..=rows.len()], rows);
+    let last = u16::try_from(block.len()).expect("a few rows");
+    assert_eq!(frame.1, (4, last));
+}
+
+/// The right prompt is hidden when the text on its row reaches into its
+/// columns, and only then: the two may touch. The hint counts, the cursor
+/// does not, and a line of the buffer below that row hides nothing.
+#[rstest::rstest]
+#[case::room_to_spare(("ls", ""), "", &["> ls           RIGHT"])]
+#[case::the_buffer_touches_it(("0123456789abc", ""), "", &["> 0123456789abcRIGHT"])]
+#[case::the_buffer_reaches_into_it(("0123456789abcd", ""), "", &["> 0123456789abcd"])]
+#[case::the_hint_touches_it(("0123456789", ""), "abc", &["> 0123456789abcRIGHT"])]
+#[case::the_hint_reaches_into_it(("0123456789", ""), "abcd", &["> 0123456789abcd"])]
+#[case::a_line_that_fills_the_width(("0123456789abcdefgh", ""), "", &["> 0123456789abcdefgh"])]
+#[case::a_line_that_wraps(
+    ("0123456789abcdefghijklmn", ""),
+    "",
+    &["> 0123456789abcdefgh", "ijklmn"]
+)]
+#[case::a_long_line_below_its_row(
+    ("ab\n0123456789abcdefg", ""),
+    "",
+    &["> ab           RIGHT", "0123456789abcdefg"]
+)]
+#[case::a_wrapping_line_below_its_row(
+    ("ab\n0123456789abcdefghijklmn", ""),
+    "",
+    &["> ab           RIGHT", "0123456789abcdefghij", "klmn"]
+)]
+fn the_right_prompt_is_hidden_while_its_row_reaches_into_it(
+    #[case] (before, after): (&str, &str),
+    #[case] hint: &str,
+    #[case] block: &[&str],
+) {
+    let prompt = FixedPrompt::new("> ", "").with_right("RIGHT", false);
+
+    let [streaming, frame] = right_prompt_through_both(&|s| {
+        let lines = PromptLines::new(&prompt, PromptEditMode::Default, None, before, after, hint);
+        s.painter
+            .repaint_buffer(&prompt, &lines, PromptEditMode::Default, None, false, &None)
+            .expect("repaint_buffer failed");
+        s.screen.sync(s.painter.stdout.captured());
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame.0[1..], *block);
+}
+
+/// With the cursor inside the buffer the text after it counts as well.
+#[test]
+fn the_text_after_the_cursor_reaches_the_right_prompt_too() {
+    let prompt = FixedPrompt::new("> ", "").with_right("RIGHT", false);
+
+    for (after, row) in [
+        ("56789abc", "> 0123456789abcRIGHT"),
+        ("56789abcd", "> 0123456789abcd"),
+    ] {
+        let [streaming, frame] = right_prompt_through_both(&|s| s.paint(&prompt, "01234", after));
+
+        assert_eq!(frame, streaming);
+        assert_eq!(frame.0[1], row);
+        assert_eq!(frame.1, (7, 1));
+    }
+}
+
+/// A right prompt that was hidden comes back when its row is short again,
+/// and one that is hidden leaves nothing of itself behind.
+#[rstest::rstest]
+#[case::hidden("hi", "0123456789abcd", "> 0123456789abcd")]
+#[case::shown_again("0123456789abcd", "hi", "> hi           RIGHT")]
+#[case::moved_by_nothing("hi", "hello", "> hello        RIGHT")]
+fn the_right_prompt_goes_and_comes_back_with_the_room_for_it(
+    #[case] first: &str,
+    #[case] second: &str,
+    #[case] row: &str,
+) {
+    let prompt = FixedPrompt::new("> ", "").with_right("RIGHT", false);
+
+    let [streaming, frame] = right_prompt_through_both(&|s| {
+        s.paint(&prompt, first, "");
+        s.paint(&prompt, second, "");
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame.0, ["out", row]);
+}
+
+/// The region map of a frame with a right prompt: its cells are its own,
+/// the gap before it is no cell, and the rows it is not on have none.
+#[test]
+fn the_right_prompt_has_cells_of_its_own_in_the_frame() {
+    use crate::painting::frame::region_map_of;
+    let mut session = Session::new(20, 6, 0);
+    session.painter.set_paints_frames(true);
+    let prompt = FixedPrompt::new("abc\n", "> ").with_right("RIGHT", true);
+
+    session.paint(&prompt, "hi\nyou", "");
+
+    assert_eq!(
+        session.painter.frame_map_for_test(),
+        Some(region_map_of(
+            "
+             0 |abc|
+               |PPP|
+             1 |> hi           RIGHT|
+               |IIBB...........RRRRR|
+               |    B|
+             2 |you|
+               |BBB|
+               |   $|
+            "
+        ))
+    );
+}
+
+/// Colors and wide graphemes in the right prompt: it is as wide as what it
+/// draws. Colored or not, the escapes the prompt wrote itself go out.
+#[rstest::rstest]
+#[case::colored("\x1b[31mRIGHT\x1b[0m", "> hi           RIGHT")]
+#[case::wide_graphemes("あい", "> hi            あい")]
+#[case::colored_wide_graphemes("\x1b[1mあ\x1b[0m!", "> hi             あ!")]
+fn the_right_prompt_is_as_wide_as_what_it_draws(
+    #[case] right: &'static str,
+    #[case] row: &str,
+    #[values(false, true)] use_ansi_coloring: bool,
+) {
+    let prompt = FixedPrompt::new("> ", "").with_right(right, false);
+
+    let [streaming, frame] = right_prompt_through_both(&|s| {
+        s.paint_with_footer(&prompt, "hi", "", "", "", None, use_ansi_coloring);
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame.0[1], row);
+    assert_eq!(frame.1, (4, 1));
+}
+
+/// A tab in the right prompt. The frame draws it as the blanks to the next
+/// stop, counted from the right prompt's first column, and the whole of it
+/// ends on the margin. The streaming painter gives the tab no width, starts
+/// the right prompt that much too far right, and the terminal's own tab
+/// runs it into the margin.
+#[test]
+fn only_the_frame_draws_a_tab_in_the_right_prompt_as_blanks() {
+    let prompt = FixedPrompt::new("> ", "").with_right("a\tb", false);
+
+    let [streaming, frame] = right_prompt_through_both(&|s| s.paint(&prompt, "hi", ""));
+
+    assert_eq!(frame.0[1], "> hi       a       b");
+    assert_eq!(frame.1, (4, 1));
+    assert_eq!(streaming.0[1], "> hi              ab");
+}
+
+/// A wide grapheme that wraps leaves the last column of its row free. The
+/// line goes on below, so neither painter puts a right prompt there.
+#[test]
+fn a_column_a_wrap_left_free_takes_no_right_prompt() {
+    let prompt = FixedPrompt::new("> ", "").with_right("R", false);
+
+    let [streaming, frame] =
+        both_painters_through_the_frame(&[], (10, 4), &|s| s.paint(&prompt, "1234567あ", ""));
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame.0, ["> 1234567", "あ"]);
+}
+
+// Where the painters differ on the right prompt. The streaming painter
+// measures whole lines of the text where the frame looks at the row, and
+// each of these is the frame's to get right.
+
+/// A left prompt that wraps, with the right prompt asked for on its last
+/// row. That row has room. The streaming painter measures the whole line
+/// of the prompt, finds it wider than the screen and hides the right
+/// prompt.
+#[test]
+fn only_the_frame_finds_room_on_the_last_row_of_a_prompt_that_wraps() {
+    let prompt = FixedPrompt::new("0123456789abcdefghijkl", "> ").with_right("RIGHT", true);
+
+    let [streaming, frame] =
+        both_painters_through_the_frame(&[], (20, 6), &|s| s.paint(&prompt, "hi", ""));
+
+    assert_eq!(streaming.0, ["0123456789abcdefghij", "kl> hi"]);
+    assert_eq!(frame.0, ["0123456789abcdefghij", "kl> hi         RIGHT"]);
+    assert_eq!(frame.1, streaming.1);
+}
+
+/// A prompt ending in a newline, without an indicator: its last row is the
+/// one the buffer starts on. The streaming painter counts the newline as
+/// no row and draws the right prompt a row up, which is what
+/// `right_prompt_on_last_line_after_a_prompt_ending_in_newline` is ignored
+/// for.
+#[test]
+fn only_the_frame_puts_the_right_prompt_on_the_row_a_newline_opened() {
+    let prompt = FixedPrompt::new("abc\n", "").with_right("RIGHT", true);
+
+    let [streaming, frame] =
+        both_painters_through_the_frame(&[], (20, 6), &|s| s.paint(&prompt, "hi", ""));
+
+    assert_eq!(streaming.0, ["abc            RIGHT", "hi"]);
+    assert_eq!(frame.0, ["abc", "hi             RIGHT"]);
+    assert_eq!(frame.1, streaming.1);
+}
+
+/// A right prompt wider than the screen has nowhere to go. The streaming
+/// painter still prints it on an empty row, from column 0, and it wraps.
+#[test]
+fn only_the_frame_hides_a_right_prompt_wider_than_the_screen() {
+    let prompt = FixedPrompt::new("", "").with_right("12345", false);
+
+    let [streaming, frame] =
+        both_painters_through_the_frame(&[], (4, 4), &|s| s.paint(&prompt, "", ""));
+
+    assert_eq!(streaming.0, ["1234", "5"]);
+    assert_eq!(frame.0, [""; 0]);
+    assert_eq!(frame.1, streaming.1);
+}
+
+/// A buffer taller than the screen, under a prompt of two rows whose first
+/// scrolled out. The right prompt is on the second, which is still shown.
+/// The streaming painter drops it with the first row of the prompt.
+#[test]
+fn only_the_frame_keeps_the_right_prompt_of_a_row_still_on_screen() {
+    let prompt = FixedPrompt::new("abc\n", "> ").with_right("RIGHT", true);
+
+    let [streaming, frame] =
+        both_painters_through_the_frame(&[], (20, 3), &|s| s.paint(&prompt, "1\n2\n3", ""));
+
+    assert_eq!(streaming.0, ["> 1", "2", "3"]);
+    assert_eq!(frame.0, ["> 1            RIGHT", "2", "3"]);
+    assert_eq!(frame.1, streaming.1);
+}
+
+/// A tab of the buffer that carries the row into the right prompt hides
+/// it. The streaming painter gives the tab no width, draws the right
+/// prompt, and the buffer is printed over it.
+#[test]
+fn only_the_frame_counts_a_tab_of_the_buffer_against_the_right_prompt() {
+    let prompt = FixedPrompt::new("> ", "").with_right("RIGHT", false);
+
+    let [streaming, frame] =
+        both_painters_through_the_frame(&[], (20, 4), &|s| s.paint(&prompt, "abcdef\tb", ""));
+
+    assert_eq!(streaming.0, ["> abcdef       RbGHT"]);
+    assert_eq!(frame.0, ["> abcdef        b"]);
+    assert_eq!(frame.1, streaming.1);
+}
+
+/// A right prompt of two lines. The frame draws the first, up against the
+/// margin. The streaming painter measures both as one line and prints the
+/// line break.
+#[test]
+fn only_the_frame_draws_a_right_prompt_of_two_lines_as_its_first() {
+    let prompt = FixedPrompt::new("> ", "").with_right("one\ntwo", false);
+
+    let [streaming, frame] =
+        both_painters_through_the_frame(&[], (20, 4), &|s| s.paint(&prompt, "hi", ""));
+
+    assert_eq!(streaming.0, ["> hi         one", "two"]);
+    assert_eq!(frame.0, ["> hi             one"]);
+    assert_eq!(frame.1, streaming.1);
+}
+
+/// What stays on screen after Enter: the exit path erases from the cursor
+/// down, puts back the text after the cursor, and the right prompt with
+/// it, on the row it was on.
+#[rstest::rstest]
+#[case::on_the_first_row(false, ("ab", ""), &["abc            RIGHT", "> ab"])]
+#[case::on_the_last_row(true, ("ab", ""), &["abc", "> ab           RIGHT"])]
+#[case::the_cursor_inside_the_buffer(true, ("a", "b\ncd"), &["abc", "> ab           RIGHT", "cd"])]
+fn the_exit_paint_keeps_the_right_prompt(
+    #[case] on_last_line: bool,
+    #[case] (before, after): (&str, &str),
+    #[case] block: &[&str],
+) {
+    let prompt = FixedPrompt::new("abc\n", "> ").with_right("RIGHT", on_last_line);
+
+    let [streaming, frame] = right_prompt_through_both(&|s| {
+        s.paint(&prompt, before, after);
+        s.painter.move_cursor_to_end().expect("the exit failed");
+        s.screen.sync(s.painter.stdout.captured());
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame.0[1..], *block);
+}
+
+/// A right prompt the last paint had no room for is not put back on exit.
+#[test]
+fn the_exit_paint_leaves_a_hidden_right_prompt_hidden() {
+    let prompt = FixedPrompt::new("> ", "").with_right("RIGHT", false);
+
+    let [streaming, frame] = right_prompt_through_both(&|s| {
+        s.paint(&prompt, "0123456", "789abcd");
+        s.painter.move_cursor_to_end().expect("the exit failed");
+        s.screen.sync(s.painter.stdout.captured());
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame.0[1..], ["> 0123456789abcd"]);
+}
+
+/// A transient prompt without a right prompt takes the one of the paint
+/// before away, and the exit after it puts none back.
+#[test]
+fn a_repaint_without_a_right_prompt_takes_it_away() {
+    let prompt = FixedPrompt::new("> ", "").with_right("RIGHT", false);
+    let transient = FixedPrompt::new("! ", "");
+
+    let [streaming, frame] = right_prompt_through_both(&|s| {
+        s.paint(&prompt, "ab", "");
+        s.paint(&transient, "ab", "");
+        s.painter.move_cursor_to_end().expect("the exit failed");
+        s.screen.sync(s.painter.stdout.captured());
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame.0[1..], ["! ab"]);
+}
+
+/// A screen too narrow for the right prompt next to the prompt shows none.
+#[rstest::rstest]
+#[case::narrower_than_the_right_prompt(4)]
+#[case::as_wide_as_the_right_prompt(5)]
+#[case::no_room_beside_the_prompt(6)]
+fn a_screen_too_narrow_shows_no_right_prompt(#[case] width: u16) {
+    let prompt = FixedPrompt::new("> ", "").with_right("RIGHT", false);
+
+    let [streaming, frame] =
+        both_painters_through_the_frame(&[], (width, 4), &|s| s.paint(&prompt, "", ""));
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame.0, [">"]);
+    assert_eq!(frame.1, (2, 0));
+}
+
+/// The right prompt is no place in the buffer, so a click on it does
+/// nothing. The gap before it is past the end of the line.
+#[test]
+fn a_click_on_the_right_prompt_lands_nowhere() {
+    let mut session = Session::new(20, 6, 0);
+    session.painter.set_paints_frames(true);
+    session.paint(
+        &FixedPrompt::new("> ", "").with_right("RIGHT", false),
+        "hi",
+        "",
+    );
+
+    assert_eq!(session.painter.click_in_frame(3, 0, "hi"), Some(Some(1)));
+    for column in [4, 14] {
+        assert_eq!(
+            session.painter.click_in_frame(column, 0, "hi"),
+            Some(Some(2)),
+            "column {column}"
+        );
+    }
+    for column in [15, 17, 19] {
+        assert_eq!(
+            session.painter.click_in_frame(column, 0, "hi"),
+            Some(None),
+            "column {column}"
         );
     }
 }

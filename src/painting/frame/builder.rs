@@ -27,6 +27,8 @@ pub(super) struct Builder {
     rows: Vec<Row>,
     row: u16,
     col: u16,
+    /// The rows a grapheme wrapped off: the line on each goes on below.
+    wrapped: Vec<u16>,
 }
 
 impl Builder {
@@ -37,7 +39,15 @@ impl Builder {
             rows: vec![Row::default()],
             row: 0,
             col: 0,
+            wrapped: Vec::new(),
         }
+    }
+
+    /// Whether the text on `row` went on to the next row by wrapping, and
+    /// not by a line break. Such a row is full even when a wide grapheme
+    /// that did not fit left its last column free.
+    pub(super) fn wraps(&self, row: u16) -> bool {
+        self.wrapped.contains(&row)
     }
 
     /// The row the last grapheme was drawn on, before any wrap it owes.
@@ -244,6 +254,9 @@ impl Builder {
     /// the next row, and step past its width.
     fn glyph(&mut self, grapheme: &str, source: Source) {
         let ((row, col), width) = advance_grapheme((self.row, self.col), grapheme, self.width);
+        if row != self.row {
+            self.wrapped.push(self.row);
+        }
         self.ensure_row(row);
         self.rows[row as usize].cells.push(Cell {
             grapheme: String::from(grapheme),

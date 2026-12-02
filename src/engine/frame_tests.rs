@@ -9,7 +9,7 @@
 //! the right answer and the streaming painter to what it does, apart.
 
 use super::*;
-use crate::StyledText;
+use crate::{ColumnarMenu, DefaultCompleter, MenuBuilder, StyledText};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 use std::borrow::Cow;
@@ -36,8 +36,7 @@ const CONTINUED: Fixed = Fixed {
     ..BARE
 };
 
-/// [`BARE`] with a right prompt, which the frame cannot draw yet: a paint of
-/// it falls back to the streaming painter.
+/// [`BARE`] with a right prompt.
 const WITH_RIGHT: Fixed = Fixed { right: "R", ..BARE };
 
 /// [`BARE`] with a prompt footer.
@@ -370,32 +369,51 @@ fn a_click_after_the_buffer_scrolled_finds_the_row_on_screen(
     assert_eq!(streaming, frame);
 }
 
+/// Open a completion menu on the buffer, which has to start with `wx`. The
+/// frame cannot draw a menu yet, so the paints that follow fall back to the
+/// streaming painter.
+fn open_menu(rl: &mut Reedline) {
+    rl.completer = Box::new(DefaultCompleter::new_with_wordlen(
+        vec!["wxyz1".into(), "wxyz2".into()],
+        1,
+    ));
+    rl.menus.push(ReedlineMenu::EngineCompleter(Box::new(
+        ColumnarMenu::default().with_name("completion_menu"),
+    )));
+    rl.handle_event(&BARE, ReedlineEvent::Menu("completion_menu".into()))
+        .expect("opening the menu failed");
+    assert!(rl.menus.iter().any(|menu| menu.is_active()), "setup");
+}
+
 /// A paint the frame cannot draw goes through the streaming painter, and a
 /// click after it has to map through that paint, not through the frame of
-/// the one before: `z` of the second buffer, where the first one had the
-/// end of its line.
+/// the one before. Under an open menu a click on the buffer does nothing,
+/// where the frame before had the end of its first line.
 #[test]
 fn a_click_after_a_paint_that_fell_back_maps_through_the_streaming_layout() {
     let [streaming, frame] = both_painters((20, 6), |rl| {
         set_buffer(rl, "ab\ncd", 0);
         paint(rl, &BARE);
         set_buffer(rl, "wxyz", 0);
-        paint(rl, &WITH_RIGHT);
-        click(rl, (5, 0))
+        open_menu(rl);
+        paint(rl, &BARE);
+        (click(rl, (5, 0)), painted_a_frame(rl))
     });
 
-    assert_eq!(frame, 3);
+    assert_eq!(frame, (0, false));
     assert_eq!(streaming, frame);
 }
 
 /// The reverse: after a frame paint the layout the streaming painter left
-/// is no longer on screen. Mapped through it, the click on `b` would name
-/// byte 2 of `wxyz`, which is inside the `あ`.
+/// is no longer on screen. Mapped through it, the click on `b` would be
+/// one under an open menu, which moves no cursor.
 #[test]
 fn a_click_after_a_frame_paint_does_not_map_through_an_older_streaming_layout() {
     let [streaming, frame] = both_painters((20, 6), |rl| {
         set_buffer(rl, "wxyz", 0);
-        paint(rl, &WITH_RIGHT);
+        open_menu(rl);
+        paint(rl, &BARE);
+        rl.deactivate_menus();
         set_buffer(rl, "あb\ncd", 7);
         paint(rl, &BARE);
         click(rl, (4, 0))
@@ -410,11 +428,13 @@ fn a_click_after_a_frame_paint_does_not_map_through_an_older_streaming_layout() 
 #[test]
 fn a_frame_paint_drops_the_snapshot_of_the_streaming_paint_before_it() {
     let mut rl = engine(true, (20, 6));
-    set_buffer(&mut rl, "ab", 0);
+    set_buffer(&mut rl, "wxyz", 0);
 
-    paint(&mut rl, &WITH_RIGHT);
+    open_menu(&mut rl);
+    paint(&mut rl, &BARE);
     assert!(rl.last_render_snapshot.is_some());
 
+    rl.deactivate_menus();
     paint(&mut rl, &BARE);
     assert!(rl.last_render_snapshot.is_none());
 }
@@ -485,6 +505,40 @@ fn a_click_after_a_grapheme_styled_in_two_runs_lands_on_the_grapheme_clicked(
 /// the painter answer a click from a frame.
 fn painted_a_frame(rl: &Reedline) -> bool {
     rl.painter.click_in_frame(0, 0, "").is_some()
+}
+
+/// The right prompt as the engine hands it over, with a buffer of two
+/// lines and a hint. The frame draws it itself.
+#[test]
+fn a_right_prompt_draws_through_both_painters() {
+    let [streaming, frame] = both_painters((20, 6), |rl| {
+        rl.hinter = Some(Box::new(FixedHint("ef")));
+        insert(rl, "ab\ncd");
+        (paint(rl, &WITH_RIGHT), painted_a_frame(rl))
+    });
+
+    assert_eq!(frame.0, streaming.0);
+    assert_eq!(frame.0 .0[..2], ["> ab               R", "cdef"]);
+    assert_eq!((streaming.1, frame.1), (false, true));
+}
+
+/// A click on the right prompt leaves the cursor, parked on byte 1, where
+/// it is. One on the gap before it is past the end of the buffer's line.
+#[rstest]
+#[case::the_right_prompt((19, 0), 1)]
+#[case::the_gap_before_it((10, 0), 4)]
+fn a_click_on_the_right_prompt_does_nothing_through_both_painters(
+    #[case] at: (u16, u16),
+    #[case] expected: usize,
+) {
+    let [streaming, frame] = both_painters((20, 6), |rl| {
+        set_buffer(rl, "abcd", 1);
+        paint(rl, &WITH_RIGHT);
+        click(rl, at)
+    });
+
+    assert_eq!(frame, expected);
+    assert_eq!(streaming, frame);
 }
 
 /// The status line and the prompt footer as the engine hands them over,

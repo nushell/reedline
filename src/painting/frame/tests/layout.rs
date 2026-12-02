@@ -541,6 +541,17 @@ fn the_right_prompt_is_drawn_while_its_row_ends_before_it(
     }
 }
 
+/// A wide grapheme that does not fit the last column wraps and leaves that
+/// column free. The line still goes on below, so a right prompt of one
+/// column has no room there: it would read as the next of the buffer.
+#[test]
+fn a_column_left_free_by_a_wrap_is_no_room_for_the_right_prompt() {
+    let frame = with_right("0123456789abcdefgあ", |input| input.prompt_right = "R");
+    assert_eq!(texts(&frame), ["> 0123456789abcdefg", "あ"]);
+    assert_eq!(frame.rows[0].width(), 19);
+    assert_eq!(frame.right_prompt(), None);
+}
+
 /// Only its own row decides. The lines of the buffer below it may be as
 /// long as they like, and a first line that is short keeps it.
 #[test]

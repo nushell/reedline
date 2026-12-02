@@ -1259,7 +1259,7 @@ impl Painter {
         let reserved_footer_rows = std::mem::take(&mut self.footer_rows);
 
         // After the takes, so a frame paint consumes the rows too.
-        if self.frame_can_paint(lines, menu) {
+        if self.frame_can_paint(menu) {
             return self.repaint_frame(
                 prompt,
                 lines,

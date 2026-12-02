@@ -49,17 +49,20 @@ struct PromptParts {
     left: String,
     indicator: String,
     continuation: String,
+    right: String,
 }
 
 impl PromptParts {
     /// Colored as the streaming painter colors them: the left prompt and the
-    /// indicator each in their color, reset before the buffer, and the
-    /// continuation in the multiline color.
+    /// indicator each in their color, reset before the buffer, the
+    /// continuation in the multiline color, and the right prompt in its
+    /// own with a reset after, since the buffer is written next.
     fn new(
         prompt: &dyn Prompt,
         left: &str,
         indicator: &str,
         continuation: &str,
+        right: &str,
         use_ansi_coloring: bool,
     ) -> Self {
         if !use_ansi_coloring {
@@ -67,6 +70,7 @@ impl PromptParts {
                 left: left.to_string(),
                 indicator: indicator.to_string(),
                 continuation: continuation.to_string(),
+                right: right.to_string(),
             };
         }
         Self {
@@ -80,6 +84,10 @@ impl PromptParts {
                 .fg(prompt.get_prompt_multiline_color())
                 .paint(continuation)
                 .to_string(),
+            right: match right {
+                "" => String::new(),
+                _ => format!("{}{right}\x1b[0m", prompt.get_prompt_right_color().prefix()),
+            },
         }
     }
 }
@@ -101,16 +109,14 @@ fn reserved_rows_text(text: &str, rows: u16, use_ansi_coloring: bool) -> Cow<'_,
 
 impl Painter {
     /// Whether this paint can go through the frame layout, which draws the
-    /// prompt, the buffer, the hint, the status line and the footer.
+    /// prompt with its right prompt, the buffer, the hint, the status line
+    /// and the footer.
     ///
-    /// What it cannot draw yet is named here: a menu, the right prompt and
-    /// the semantic markers. [`Painter::repaint_frame`] names every part of
+    /// What it cannot draw yet is named here: a menu and the semantic
+    /// markers. [`Painter::repaint_frame`] names every part of
     /// the lines it is handed, so a new one cannot go undrawn unnoticed.
-    pub(super) fn frame_can_paint(&self, lines: &PromptLines, menu: Option<&ReedlineMenu>) -> bool {
-        self.paints_frames
-            && menu.is_none()
-            && lines.prompt_str_right.is_empty()
-            && self.semantic_markers.is_none()
+    pub(super) fn frame_can_paint(&self, menu: Option<&ReedlineMenu>) -> bool {
+        self.paints_frames && menu.is_none() && self.semantic_markers.is_none()
     }
 
     /// Lay the paint out as a frame and draw it from the anchor row.
@@ -148,10 +154,8 @@ impl Painter {
             bare_buffer: _,
             // Not drawn: `record_frame_exit` keeps it for the exit path.
             exit_after_cursor: _,
-            // Refused by `frame_can_paint` until the frame draws the right
-            // prompt.
-            prompt_str_right: _,
-            right_prompt_on_last_line: _,
+            prompt_str_right,
+            right_prompt_on_last_line,
         } = lines;
 
         let parts = PromptParts::new(
@@ -159,6 +163,13 @@ impl Painter {
             prompt_str_left,
             prompt_indicator,
             continuation,
+            // A terminal that cannot place the cursor gets none, as from
+            // the streaming painter.
+            if self.term_is_dumb {
+                ""
+            } else {
+                prompt_str_right
+            },
             use_ansi_coloring,
         );
         let status = reserved_rows_text(status, reserved_status_rows, use_ansi_coloring);
@@ -173,8 +184,8 @@ impl Painter {
             hint,
             status: &status,
             footer: &footer,
-            prompt_right: "",
-            right_prompt_on_last_line: false,
+            prompt_right: &parts.right,
+            right_prompt_on_last_line: *right_prompt_on_last_line,
             width: self.screen_width(),
         };
 
@@ -217,7 +228,7 @@ impl Painter {
                 height,
                 &mut self.stdout,
             )?;
-            self.record_frame_exit(&frame, &shown, lines, height);
+            self.record_frame_exit(&frame, &shown, room.anchor, lines, height);
             self.painted_frame = Some(PaintedFrame {
                 frame,
                 shown,
@@ -318,14 +329,29 @@ impl Painter {
         &mut self,
         frame: &Frame,
         shown: &Range<u16>,
+        anchor: u16,
         lines: &PromptLines,
         height: u16,
     ) {
         let required = frame.block_rows().max(shown.end);
         self.last_required_lines = required;
         self.large_buffer = required > height;
-        // No right prompt reaches a frame paint yet.
-        self.exit_right_prompt = None;
+        // Only one that is on screen: on a row shown, above the bottom.
+        self.exit_right_prompt = frame.right_prompt().and_then(|right| {
+            let row = right
+                .at
+                .row
+                .checked_sub(shown.start)
+                .filter(|_| shown.contains(&right.at.row))
+                .and_then(|below| anchor.checked_add(below))
+                .filter(|row| *row < height)?;
+            let bounds = RightPromptBounds {
+                row,
+                start_col: right.at.col,
+                end_col: right.at.col.saturating_add(right.width),
+            };
+            Some((right.text, bounds))
+        });
         // The streaming layout of an earlier paint is no longer on screen.
         // Clicks map through the frame, see `Painter::click_in_frame`.
         self.last_layout = None;
@@ -351,6 +377,7 @@ mod tests {
             &lines.prompt_str_left,
             &lines.prompt_indicator,
             &lines.continuation,
+            &lines.prompt_str_right,
             use_ansi_coloring,
         )
     }

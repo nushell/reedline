@@ -138,6 +138,11 @@ pub(crate) fn layout(input: &LayoutInput<'_>) -> Frame {
     let status = builder.put_rows(block_rows, status, Source::Status);
     let footer = builder.put_rows(status.end, footer, Source::Footer);
 
+    // A row the text wrapped off has no room, whatever its cells leave.
+    let prompt_right = match builder.wraps(right_row) {
+        true => "",
+        false => prompt_right,
+    };
     let mut frame = builder.frame(cursor, prompt_rows);
     frame.status = status;
     frame.footer = footer;
@@ -152,8 +157,9 @@ pub(crate) fn layout(input: &LayoutInput<'_>) -> Frame {
 /// starts on. That is the streaming painter's rule, with no column kept
 /// free between the two: the buffer may touch the right prompt, and the
 /// grapheme after that hides it. A line that wraps fills its row, so it
-/// hides the right prompt too, and so does a screen narrower than the
-/// right prompt.
+/// hides the right prompt too, which the caller sees to for the row a
+/// wide grapheme left a column short. A screen narrower than the right
+/// prompt has no column for it either.
 ///
 /// ```text
 /// 20 columns, a right prompt of 5: it starts on column 15
