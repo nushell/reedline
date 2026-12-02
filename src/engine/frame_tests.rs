@@ -9,6 +9,7 @@
 //! the right answer and the streaming painter to what it does, apart.
 
 use super::*;
+use crate::StyledText;
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 use std::borrow::Cow;
@@ -440,6 +441,44 @@ fn a_click_anywhere_leaves_the_cursor_on_a_grapheme(#[case] text: &str) {
             );
         }
     }
+}
+
+/// Styles the buffer in two runs that meet on byte `self.0`.
+struct StyledInTwo(usize);
+
+impl Highlighter for StyledInTwo {
+    fn highlight(&self, line: &str, _cursor: usize) -> StyledText {
+        let (first, second) = line.split_at(self.0);
+        let mut styled = StyledText::new();
+        styled.push((Style::new().bold(), first.to_string()));
+        styled.push((Style::new().italic(), second.to_string()));
+        styled
+    }
+}
+
+/// A highlighter that changes style inside a grapheme hands the frame that
+/// grapheme in two runs. It is still one to the editor, so a click on the
+/// `b` after it has to land on `b`: counted twice, every index after it
+/// would be one too high, and the click on the last grapheme would find
+/// nothing there and go to the end of the buffer.
+#[rstest]
+#[case::between_a_carriage_return_and_its_newline("a\r\nb", 2, &["> a^M", "b"])]
+#[case::between_the_code_points_of_a_flag("a🇩🇪\nb", 5, &["> a🇩🇪", "b"])]
+fn a_click_after_a_grapheme_styled_in_two_runs_lands_on_the_grapheme_clicked(
+    #[case] text: &str,
+    #[case] style_changes_on: usize,
+    #[case] rows: &[&str],
+) {
+    let [streaming, frame] = both_painters((20, 6), |rl| {
+        rl.highlighter = Box::new(StyledInTwo(style_changes_on));
+        set_buffer(rl, text, 0);
+        let (drawn, _) = paint(rl, &BARE);
+        (drawn, click(rl, (0, 1)))
+    });
+
+    assert_eq!(frame.0[..2], *rows);
+    assert_eq!(frame.0, streaming.0);
+    assert_eq!(frame.1, text.len() - 1);
 }
 
 /// Whether the screen shows a paint of the frame painter: only then does

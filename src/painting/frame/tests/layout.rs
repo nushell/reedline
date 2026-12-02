@@ -329,6 +329,49 @@ fn runs_count_the_graphemes_the_editor_holds() {
     assert_eq!(frame.cursor, Position { row: 1, col: 2 });
 }
 
+/// The buffer indices of the frame's cells in the order drawn, without the
+/// cells that are no buffer text.
+fn buffer_indices(frame: &Frame) -> Vec<usize> {
+    frame
+        .rows
+        .iter()
+        .flat_map(indices)
+        .flatten()
+        .collect::<Vec<_>>()
+}
+
+/// A highlighter may end one style inside a grapheme and start the next
+/// there, and the cursor may sit inside one. The parts are drawn apart and
+/// are still the one grapheme the editor counts, so `b` after them keeps
+/// its place. A flag is two code points, a family three joined by two more.
+#[rstest]
+#[case::a_crlf(&["a\r", "\nb"], &[], &[0, 1, 1, 1, 2])]
+#[case::a_flag(&["a🇩", "🇪b"], &[], &[0, 1, 1, 2])]
+#[case::a_flag_at_the_cursor(&["a🇩"], &["🇪b"], &[0, 1, 1, 2])]
+#[case::a_joined_emoji(&["👨\u{200d}", "👩b"], &[], &[0, 0, 1])]
+#[case::a_joined_emoji_before_its_joiner(&["👨", "\u{200d}👩b"], &[], &[0, 0, 0, 1])]
+#[case::a_joined_emoji_in_three_runs(&["👨\u{200d}", "👩", "\u{200d}👧b"], &[], &[0, 0, 0, 0, 1])]
+// Alone, the second run would pair `🇪🇫` and leave `🇷` over.
+#[case::two_flags_cut_inside_the_first(&["🇩", "🇪🇫🇷b"], &[], &[0, 0, 1, 2])]
+fn a_grapheme_split_between_two_runs_takes_one_index(
+    #[case] before: &[&str],
+    #[case] after: &[&str],
+    #[case] expected: &[usize],
+) {
+    use unicode_segmentation::UnicodeSegmentation;
+    let runs = |texts: &[&str]| texts.iter().copied().map(plain).collect::<Vec<_>>();
+
+    let frame = laid_out_runs(&runs(before), &runs(after));
+
+    assert_eq!(buffer_indices(&frame), expected);
+    let buffer = [before.concat(), after.concat()].concat();
+    assert_eq!(
+        expected.last().map(|last| last + 1),
+        Some(buffer.graphemes(true).count()),
+        "the last index is the editor's last grapheme"
+    );
+}
+
 #[test]
 fn an_empty_buffer_still_has_its_end_after_the_prompt() {
     let frame = laid_out("", "");

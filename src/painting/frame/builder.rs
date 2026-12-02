@@ -138,9 +138,25 @@ impl Builder {
                     self.newline_cell(index, false);
                     self.newline();
                 }
-                "\t" => self.tab(Source::Buffer(std::mem::replace(index, *index + 1))),
+                _ => self.put_grapheme(grapheme, std::mem::replace(index, *index + 1)),
+            }
+        }
+    }
+
+    /// Draw `text`, one grapheme of the buffer or a part of one, as cells
+    /// that all carry `index`: a control character in caret notation and a
+    /// tab as its blanks, see [`Builder::put_raw`].
+    ///
+    /// A part, since the buffer arrives in styled runs and a run may end
+    /// inside a grapheme. Each part is drawn where its run puts it, and
+    /// whatever graphemes it makes on its own are cells of the one the
+    /// editor counts. No line break is in `text`.
+    pub(super) fn put_grapheme(&mut self, text: &str, index: usize) {
+        let source = Source::Buffer(index);
+        for grapheme in text.graphemes(true) {
+            match grapheme {
+                "\t" => self.tab(source),
                 _ => {
-                    let source = Source::Buffer(std::mem::replace(index, *index + 1));
                     for shown in escape_control(grapheme).graphemes(true) {
                         self.glyph(shown, source);
                     }

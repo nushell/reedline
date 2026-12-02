@@ -5,6 +5,7 @@ use super::{
     builder::Builder,
     grid::{Frame, Source},
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 /// A run of the buffer in one style, as the editor holds it.
 ///
@@ -104,12 +105,12 @@ pub(crate) fn layout(input: &LayoutInput<'_>) -> Frame {
 
     let prompt_rows = builder.rows_drawn();
 
-    let mut index: usize = 0;
+    let mut count = Count::of(before, after);
 
-    put_buffer(&mut builder, before, continuation, &mut index);
+    put_buffer(&mut builder, before, continuation, &mut count);
     let cursor = builder.position();
 
-    put_buffer(&mut builder, after, continuation, &mut index);
+    put_buffer(&mut builder, after, continuation, &mut count);
     builder.buffer_end();
     builder.put(hint, Source::Hint);
 
@@ -123,11 +124,74 @@ pub(crate) fn layout(input: &LayoutInput<'_>) -> Frame {
     frame
 }
 
-/// Put buffer `text`, numbered from `index`, with `continuation` after
+/// Where the layout is in the buffer, to give each cell the index of its
+/// grapheme as the editor counts them.
+///
+/// The editor's text arrives in styled runs, and a run may end inside a
+/// grapheme: between the `\r` and the `\n` of a line break, or between the
+/// code points of a flag. Counted run by run, such a grapheme is two, and
+/// every index after it one too high. So the graphemes are found once in
+/// the whole buffer, and a run is cut where they end.
+struct Count {
+    /// The byte each grapheme of the buffer starts on, when the buffer
+    /// arrives as [`BufferText::Spans`]. Empty for text that arrives drawn.
+    starts: Vec<usize>,
+    /// Bytes of the runs put so far.
+    offset: usize,
+    /// The next index of text that arrives drawn, which is counted as it
+    /// is drawn.
+    drawn: usize,
+}
+
+impl Count {
+    /// A count from the start of the buffer `before` and `after` make up.
+    fn of(before: BufferText<'_>, after: BufferText<'_>) -> Self {
+        let buffer: String = [before, after]
+            .into_iter()
+            .flat_map(|text| match text {
+                BufferText::Spans(spans) => spans,
+                BufferText::Drawn(_) => &[][..],
+            })
+            .map(|span| span.text.as_str())
+            .collect();
+        Count {
+            starts: buffer.grapheme_indices(true).map(|(at, _)| at).collect(),
+            offset: 0,
+            drawn: 0,
+        }
+    }
+
+    /// The index of the grapheme the next byte of the runs belongs to.
+    fn index(&self) -> usize {
+        self.starts
+            .partition_point(|start| *start <= self.offset)
+            .saturating_sub(1)
+    }
+
+    /// Step over the start of `text`, the next bytes of the runs, as far
+    /// as it lies in one grapheme: that grapheme's index, the part of it,
+    /// and what is left of `text`.
+    fn take<'t>(&mut self, text: &'t str) -> (usize, &'t str, &'t str) {
+        let index = self.index();
+        let end = self
+            .starts
+            .get(index + 1)
+            .map_or(text.len(), |next| next.saturating_sub(self.offset))
+            .min(text.len());
+        // A grapheme starts on a character, so the cut is on one. Text
+        // that is not the buffer's would not be cut at all.
+        let (part, rest) = text.split_at_checked(end).unwrap_or((text, ""));
+        self.offset += part.len();
+        (index, part, rest)
+    }
+}
+
+/// Put buffer `text`, numbered on from `count`, with `continuation` after
 /// every newline.
-fn put_buffer(builder: &mut Builder, text: BufferText<'_>, continuation: &str, index: &mut usize) {
+fn put_buffer(builder: &mut Builder, text: BufferText<'_>, continuation: &str, count: &mut Count) {
     match text {
         BufferText::Drawn(text) => {
+            let index = &mut count.drawn;
             for line in text.split_inclusive('\n') {
                 builder.put_buffer(line, index);
                 if line.ends_with('\n') {
@@ -137,7 +201,7 @@ fn put_buffer(builder: &mut Builder, text: BufferText<'_>, continuation: &str, i
         }
         BufferText::Spans(spans) => {
             for span in spans {
-                put_span(builder, span, continuation, index);
+                put_span(builder, span, continuation, count);
             }
         }
     }
@@ -153,8 +217,9 @@ fn put_buffer(builder: &mut Builder, text: BufferText<'_>, continuation: &str, i
 /// ```
 ///
 /// The `\r` of a CRLF is the line break's own and draws nothing; the break
-/// is one grapheme of the buffer either way.
-fn put_span(builder: &mut Builder, span: &Span, continuation: &str, index: &mut usize) {
+/// is one grapheme of the buffer either way, also when its `\r` ended the
+/// run before and was drawn there as `^M`.
+fn put_span(builder: &mut Builder, span: &Span, continuation: &str, count: &mut Count) {
     for line in span.text.split_inclusive('\n') {
         let (text, terminated) = match line.strip_suffix('\n') {
             Some(text) => (text.strip_suffix('\r').unwrap_or(text), true),
@@ -163,9 +228,17 @@ fn put_span(builder: &mut Builder, span: &Span, continuation: &str, index: &mut 
         if !span.prefix.is_empty() {
             builder.escape(&span.prefix);
         }
-        builder.put_raw(text, index);
+        let mut rest = text;
+        while !rest.is_empty() {
+            let (index, part, after) = count.take(rest);
+            builder.put_grapheme(part, index);
+            rest = after;
+        }
         if terminated {
-            builder.newline_cell(index, span.newline_shows);
+            // Past the `\r`, onto the `\n` the break ends with.
+            count.offset += line.len() - text.len() - 1;
+            builder.newline_cell(&mut count.index(), span.newline_shows);
+            count.offset += 1;
         }
         if !span.suffix.is_empty() {
             builder.escape(&span.suffix);
