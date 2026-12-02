@@ -35,7 +35,9 @@ pub(crate) enum BufferText<'a> {
     /// Finished text: highlighted, control characters already escaped. As
     /// the history search hands its match over. Its graphemes are counted
     /// as they are drawn, so the indices are the editor's only while
-    /// nothing in it was escaped.
+    /// nothing in it was escaped. It is drawn as it is, with no
+    /// continuation after its newlines, as the streaming painter draws
+    /// such a match.
     Drawn(&'a str),
     /// The editor's own text in styled runs, whose graphemes are the
     /// editor's whatever they are drawn as.
@@ -54,7 +56,8 @@ pub(crate) struct LayoutInput<'a> {
     /// `Prompt::render_prompt_indicator`, or the history search one.
     pub(crate) indicator: &'a str,
     /// `Prompt::render_prompt_multiline_indicator`, drawn after every
-    /// newline of the buffer. Never buffer text, so it takes no index.
+    /// newline of a buffer that arrives as [`BufferText::Spans`]. Never
+    /// buffer text, so it takes no index.
     pub(crate) continuation: &'a str,
     /// The buffer before the cursor, without continuation prompts.
     pub(crate) before: BufferText<'a>,
@@ -187,18 +190,12 @@ impl Count {
 }
 
 /// Put buffer `text`, numbered on from `count`, with `continuation` after
-/// every newline.
+/// every newline of the editor's own text.
 fn put_buffer(builder: &mut Builder, text: BufferText<'_>, continuation: &str, count: &mut Count) {
     match text {
-        BufferText::Drawn(text) => {
-            let index = &mut count.drawn;
-            for line in text.split_inclusive('\n') {
-                builder.put_buffer(line, index);
-                if line.ends_with('\n') {
-                    builder.put(continuation, Source::Continuation);
-                }
-            }
-        }
+        // Finished text gets nothing added: what follows its newlines is in
+        // it already, or was left out on purpose.
+        BufferText::Drawn(text) => builder.put_buffer(text, &mut count.drawn),
         BufferText::Spans(spans) => {
             for span in spans {
                 put_span(builder, span, continuation, count);

@@ -538,6 +538,31 @@ fn history_search_draws_no_status_line_or_footer_through_both_painters() {
     assert_eq!((streaming.1, frame.1), (false, true));
 }
 
+/// History search hands its match over as finished text. Nothing follows
+/// the newlines of a match of several lines: the continuation is the
+/// buffer's, and the match is not in the buffer yet.
+#[rstest]
+#[case::plain(false)]
+#[case::colored(true)]
+fn a_history_match_of_several_lines_draws_no_continuation_through_both_painters(
+    #[case] colors: bool,
+) {
+    let [streaming, frame] = both_painters((20, 6), |rl| {
+        rl.use_ansi_coloring = colors;
+        rl.history
+            .save(HistoryItem::from_command_line("ab\ncd"))
+            .expect("saving to the history failed");
+        rl.enter_history_search();
+        rl.run_history_commands(&[EditCommand::InsertChar('c')])
+            .expect("typing the query failed");
+        (paint(rl, &CONTINUED), painted_a_frame(rl))
+    });
+
+    assert_eq!(frame.0, streaming.0);
+    assert_eq!(frame.0 .0[..2], ["> ? ab", "cd"]);
+    assert_eq!((streaming.1, frame.1), (false, true));
+}
+
 /// Submitting hides the status line and the footer with the hint.
 #[test]
 fn a_paint_with_hints_hidden_draws_no_status_line_or_footer() {

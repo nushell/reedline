@@ -961,16 +961,25 @@ fn the_frame_leaves_the_screen_the_streaming_painter_does(
     assert_eq!(frame, streaming);
 }
 
+/// The continuation follows the newlines of the editor's own text, which
+/// the engine hands over in runs. Text handed over drawn gets none, as a
+/// history search match.
 #[test]
 fn the_frame_draws_the_continuation_after_each_buffer_newline() {
     let mut session = Session::after_output(20, 6, &["out"]);
     session.painter.set_paints_frames(true);
+    let prompt = FixedPrompt::new("> ", "").with_multiline("::: ");
+    let buffer = [crate::painting::frame::Span {
+        text: "ab\ncd".into(),
+        ..Default::default()
+    }];
 
-    session.paint(
-        &FixedPrompt::new("> ", "").with_multiline("::: "),
-        "ab\ncd",
-        "",
-    );
+    let lines = Session::lines(&prompt, "ab\n::: cd", "").with_bare_buffer(&buffer, &[]);
+    session
+        .painter
+        .repaint_buffer(&prompt, &lines, PromptEditMode::Default, None, false, &None)
+        .expect("repaint_buffer failed");
+    session.screen.sync(session.painter.stdout.captured());
 
     assert_eq!(session.screen.rows(), ["out", "> ab", "::: cd", "", "", ""]);
     assert_eq!(session.screen.cursor(), (6, 2));

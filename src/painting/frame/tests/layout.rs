@@ -19,8 +19,10 @@ fn input<'a>(before: &'a str, after: &'a str) -> LayoutInput<'a> {
     }
 }
 
+/// `before` and `after` as the editor's text, a plain run each, under
+/// [`input`]. Not as drawn text, which gets no continuation.
 fn laid_out(before: &str, after: &str) -> Frame {
-    layout(&input(before, after))
+    laid_out_runs(&[plain(before)], &[plain(after)])
 }
 
 #[test]
@@ -29,7 +31,8 @@ fn the_status_line_takes_the_rows_below_the_block_and_the_footer_the_next() {
         hint: "h",
         status: "error\nhelp",
         footer: "foot",
-        ..input("a\nb", "")
+        before: BufferText::Spans(&[plain("a\nb")]),
+        ..input("", "")
     });
     assert_eq!(
         frame.region_map(),
@@ -170,6 +173,16 @@ fn the_continuation_follows_each_newline_and_takes_no_index(
     assert_eq!(indices(&frame.rows[1]), [None, None, Some(2), None]);
 }
 
+/// Text that arrives drawn is finished, as a history search match is: the
+/// layout adds no continuation after its newlines.
+#[test]
+fn drawn_text_gets_no_continuation() {
+    let frame = layout(&input("a\nb", "c\nd"));
+    assert_eq!(texts(&frame), ["> a", "bc", "d"]);
+    assert_eq!(indices(&frame.rows[1]), [Some(2), Some(3), Some(4)]);
+    assert_eq!(frame.cursor, Position { row: 1, col: 1 });
+}
+
 #[test]
 fn a_cursor_on_an_empty_line_sits_after_the_continuation() {
     let frame = laid_out("a\n", "");
@@ -212,7 +225,8 @@ fn every_part_tags_its_cells_with_where_they_come_from() {
     let frame = layout(&LayoutInput {
         prompt_left: "~ ",
         hint: "h",
-        ..input("a\nb", "")
+        before: BufferText::Spans(&[plain("a\nb")]),
+        ..input("", "")
     });
     assert_eq!(
         frame.region_map(),
