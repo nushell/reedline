@@ -33,9 +33,8 @@ pub(crate) struct Position {
 /// on it can be turned into what it means: a place in the buffer, the end
 /// of it, or nothing. The row a cell is on says nothing of that.
 ///
-/// Only what the layout draws has a variant. The right prompt and the menu,
-/// whose cells will name the item they show, get theirs with the packages
-/// that draw them.
+/// Only what the layout draws has a variant. The menu, whose cells will
+/// name the item they show, gets its own with the package that draws it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Source {
     /// The left prompt.
@@ -64,6 +63,9 @@ pub(crate) enum Source {
     Status,
     /// The prompt footer, on its rows below the status line.
     Footer,
+    /// The right prompt, up against the right margin of its row. A click
+    /// on it is no place in the buffer.
+    RightPrompt,
     /// An escape sequence kept where it was written, whichever text it was
     /// in. It takes no column, so no click finds it.
     Escape,
@@ -91,6 +93,48 @@ pub(super) struct Cell {
     pub(super) source: Source,
 }
 
+/// Cells a row draws apart from the others, up against the right margin:
+/// the right prompt.
+///
+/// ```text
+/// > ls -l            12:00
+/// cells    the gap   aside
+/// ```
+///
+/// No cell covers the gap between the two, so a click there is past the
+/// end of the row's text, as it is on a row without an aside. A row has
+/// one only while its other cells end at or before `column`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Aside {
+    /// The column the first of its cells starts on.
+    pub(super) column: u16,
+    /// How many of the row's [`Row::cells`] are written before these: the
+    /// prompt's. The right prompt is part of the prompt, and whatever says
+    /// that the input starts has to come after it.
+    pub(super) after: usize,
+    /// Its cells from left to right, the last of them ending on the margin.
+    pub(super) cells: Vec<Cell>,
+}
+
+impl Aside {
+    /// Columns the aside takes.
+    pub(super) fn width(&self) -> u16 {
+        self.cells.iter().map(|cell| cell.width).sum()
+    }
+}
+
+/// The right prompt of a frame as it was laid out, for the exit path, which
+/// draws it again after erasing the row it is on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RightPrompt {
+    /// Where its first cell is.
+    pub(crate) at: Position,
+    /// Columns it takes.
+    pub(crate) width: u16,
+    /// What is drawn there, its escapes included.
+    pub(crate) text: String,
+}
+
 /// One screen row: its cells from left to right.
 ///
 /// Wrapping has already happened when a row is built, so a row is never
@@ -98,10 +142,13 @@ pub(super) struct Cell {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct Row {
     pub(super) cells: Vec<Cell>,
+    /// The right prompt, on the row that has it. See [`Aside`].
+    pub(super) aside: Option<Aside>,
 }
 
 impl Row {
-    /// Columns drawn on this row: every cell's width, added up.
+    /// Columns the cells of this row take from the left edge: every cell's
+    /// width, added up. An [`Aside`] is not among them.
     pub(super) fn width(&self) -> u16 {
         self.column_of(self.cells.len())
     }
@@ -120,17 +167,22 @@ impl Row {
     ///
     /// Found by adding up widths, since `column` is no slot: an escape is a
     /// cell of no width, which no column finds, and a wide cell answers for
-    /// each column it covers.
+    /// each column it covers. The cells of an [`Aside`] are looked through
+    /// from its own column, so the gap before it finds nothing.
     pub(super) fn source_at(&self, column: u16) -> Option<Source> {
-        let mut start = 0u16;
-        for cell in &self.cells {
-            let end = start.saturating_add(cell.width);
-            if (start..end).contains(&column) {
-                return Some(cell.source);
-            }
-            start = end;
-        }
-        None
+        let within = |cells: &[Cell], mut start: u16| {
+            cells.iter().find_map(|cell| {
+                let end = start.saturating_add(cell.width);
+                let found = (start..end).contains(&column).then_some(cell.source);
+                start = end;
+                found
+            })
+        };
+        within(&self.cells, 0).or_else(|| {
+            self.aside
+                .as_ref()
+                .and_then(|aside| within(&aside.cells, aside.column))
+        })
     }
 
     /// What `column` points at on this row: the cell drawn there, or past
@@ -139,7 +191,8 @@ impl Row {
     /// The last cell is looked for among the cells of no width too, since
     /// the cell of a newline and the end of the buffer are such cells, and
     /// past the end of a row is where a click finds them. An escape is
-    /// never it: it is no part of any text.
+    /// never it: it is no part of any text. Nor is a cell of an [`Aside`],
+    /// which the row's text does not end with.
     pub(super) fn hit(&self, column: u16) -> Option<Hit> {
         self.source_at(column).map(Hit::On).or_else(|| {
             self.cells
@@ -203,6 +256,25 @@ impl Frame {
     /// Rows the prompt draws on, wrapping included. At least 1.
     pub(crate) fn prompt_rows(&self) -> u16 {
         self.prompt_rows
+    }
+
+    /// The right prompt, when the layout found room for it.
+    pub(crate) fn right_prompt(&self) -> Option<RightPrompt> {
+        self.rows.iter().zip(0u16..).find_map(|(row, number)| {
+            let aside = row.aside.as_ref()?;
+            Some(RightPrompt {
+                at: Position {
+                    row: number,
+                    col: aside.column,
+                },
+                width: aside.width(),
+                text: aside
+                    .cells
+                    .iter()
+                    .map(|cell| cell.grapheme.as_str())
+                    .collect(),
+            })
+        })
     }
 
     /// Rows the frame needs on screen: the length of `rows` as a `u16`.

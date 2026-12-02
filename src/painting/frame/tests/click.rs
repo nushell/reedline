@@ -18,6 +18,7 @@ const BUFFER: &str = "aあ\nb";
 #[case::past_the_prompt(Hit::After(Source::Prompt), None)]
 #[case::the_indicator(Hit::On(Source::Indicator), None)]
 #[case::the_continuation(Hit::On(Source::Continuation), None)]
+#[case::the_right_prompt(Hit::On(Source::RightPrompt), None)]
 fn a_hit_is_a_byte_of_the_buffer_or_nothing(#[case] hit: Hit, #[case] expected: Option<usize>) {
     assert_eq!(click_offset(hit, BUFFER), expected);
 }

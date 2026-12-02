@@ -33,6 +33,8 @@ fn prompt_input<'a>(before: &'a str, after: &'a str, width: u16) -> LayoutInput<
         hint: "",
         status: "",
         footer: "",
+        prompt_right: "",
+        right_prompt_on_last_line: false,
         width,
     }
 }
@@ -126,6 +128,64 @@ fn an_escape_is_sent_and_takes_no_column() {
     let screen = screen(b"", &frame("\x1b[31mab\x1b[0m", "c", 10), 0, 0, 10, 2);
     assert_eq!(screen.row(0), "> abc");
     assert_eq!(screen.cursor(), (4, 0));
+}
+
+/// [`frame`] on 20 columns with `RIGHT` as the right prompt.
+fn frame_with_right(before: &str, after: &str) -> Frame {
+    layout(&LayoutInput {
+        prompt_right: "RIGHT",
+        ..prompt_input(before, after, 20)
+    })
+}
+
+/// The right prompt is drawn on its own columns, the gap before it is
+/// emptied of what the paint before left there, and the cursor is put
+/// where the frame has it, not where the right prompt ended.
+#[rstest]
+#[case::with_a_gap("ls", "", "> ls           RIGHT", (4, 0))]
+#[case::with_the_cursor_inside_the_buffer("l", "s", "> ls           RIGHT", (3, 0))]
+#[case::touching_the_buffer("0123456789abc", "", "> 0123456789abcRIGHT", (15, 0))]
+fn the_right_prompt_is_drawn_up_against_the_margin(
+    #[case] before: &str,
+    #[case] after: &str,
+    #[case] row: &str,
+    #[case] cursor: (u16, u16),
+) {
+    let frame = frame_with_right(before, after);
+    let screen = screen(b"xxxxxxxxxxxxxxxxxxxx\r\nxxx", &frame, 0, 0, 20, 3);
+    assert_eq!(screen.rows(), [row, "", ""]);
+    assert_eq!(screen.cursor(), cursor);
+}
+
+/// A row without the right prompt, drawn over one that had it, leaves
+/// nothing of it.
+#[test]
+fn a_row_that_lost_its_right_prompt_is_cleared_to_its_end() {
+    let mut out = Vec::new();
+    for before in ["ls", "0123456789abcd"] {
+        let frame = frame_with_right(before, "");
+        write_frame(&frame, 0..frame.height(), 0, 20, 3, &mut out).unwrap();
+    }
+    let mut screen = TestScreen::new(20, 3);
+    screen.feed(&out);
+    assert_eq!(screen.row(0), "> 0123456789abcd");
+}
+
+/// The right prompt is part of the prompt, so it is written after the
+/// prompt's cells and before the buffer's, wherever it is on the row. The
+/// screen cannot tell: what goes between the two, a mark that the input
+/// starts, has to find the cursor back at the buffer's first column.
+#[test]
+fn the_right_prompt_is_written_between_the_prompt_and_the_buffer() {
+    let frame = frame_with_right("ls", "");
+    let mut out = Vec::new();
+    write_frame(&frame, 0..frame.height(), 0, 20, 3, &mut out).unwrap();
+    let out = String::from_utf8(out).unwrap();
+
+    let place = |text: &str| out.find(text).unwrap_or_else(|| panic!("no {text:?}"));
+    assert!(place("> ") < place("RIGHT"), "{out:?}");
+    // Back to column 2 of the row, 1-based in the sequence, then the buffer.
+    assert!(out.contains("RIGHT\x1b[1;3Hls"), "{out:?}");
 }
 
 /// How far the screen scrolls so `visible` rows fit from `anchor`, and

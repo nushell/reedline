@@ -16,7 +16,7 @@ fn row(text: &str, first: Option<usize>) -> Row {
             source: first.map_or(Source::Prompt, |first| Source::Buffer(first + i)),
         })
         .collect();
-    Row { cells }
+    Row { cells, aside: None }
 }
 
 /// `> ` as prompt, then `text` as buffer graphemes 0, 1, 2...
@@ -138,6 +138,7 @@ fn a_row_that_draws_nothing_is_hit_nowhere() {
     assert_eq!(Row::default().hit(0), None);
     let escapes = Row {
         cells: vec![mark(Source::Escape)],
+        aside: None,
     };
     assert_eq!(escapes.hit(0), None);
 }

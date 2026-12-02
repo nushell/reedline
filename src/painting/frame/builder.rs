@@ -46,6 +46,13 @@ impl Builder {
         self.row
     }
 
+    /// How many cells row `row` holds so far, 0 for a row not opened yet.
+    pub(super) fn cells_on(&self, row: u16) -> usize {
+        self.rows
+            .get(usize::from(row))
+            .map_or(0, |row| row.cells.len())
+    }
+
     pub(super) fn rows_drawn(&self) -> u16 {
         if self.col == 0 && self.row != 0 {
             self.row

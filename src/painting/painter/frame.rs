@@ -173,6 +173,8 @@ impl Painter {
             hint,
             status: &status,
             footer: &footer,
+            prompt_right: "",
+            right_prompt_on_last_line: false,
             width: self.screen_width(),
         };
 

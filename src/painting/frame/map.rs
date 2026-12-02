@@ -17,6 +17,7 @@ impl Source {
             Source::Hint => 'H',
             Source::Status => 'S',
             Source::Footer => 'F',
+            Source::RightPrompt => 'R',
             Source::Escape => '^',
         }
     }
@@ -26,10 +27,10 @@ impl Frame {
     /// The frame as text, a block of lines per row, top to bottom:
     ///
     /// ```text
-    ///  0 |~ > aあb h|     the row as drawn, without its escapes
-    ///    |PPIIBBBBHH|     the source of the cell on each column
-    ///    |^   ^   $|      the cells of no width, where they sit
-    ///    |    ^|          and those behind another on the same column
+    ///  0 |~ > aあb h   12:00|     the row as drawn, without its escapes
+    ///    |PPIIBBBBHH...RRRRR|     the source of the cell on each column
+    ///    |^   ^   $|              the cells of no width, where they sit
+    ///    |    ^|                  and those behind another on one column
     ///  1 |status|
     ///    |SSSSSS|
     /// ```
@@ -38,7 +39,9 @@ impl Frame {
     /// screen column has the letter of the cell that covers it, a wide
     /// grapheme on both its columns: `P` prompt, `I` indicator, `C`
     /// continuation, `B` buffer, `H` hint, `S` status line, `F` footer,
-    /// and `.` for a column no cell covers.
+    /// `R` right prompt, and `.` for a column no cell covers, which is the
+    /// gap before the right prompt. Past the last cell of a row there is
+    /// nothing, and the line ends.
     ///
     /// A cell of no width takes no column, so it is on a line of its own,
     /// under the column the next cell starts on: `^` an escape, `B` the
@@ -51,8 +54,7 @@ impl Frame {
     pub(crate) fn region_map(&self) -> String {
         let mut map = String::new();
         for (number, row) in self.rows.iter().enumerate() {
-            let lines = row.region_lines();
-            for (line, text) in lines.iter().enumerate() {
+            for (line, text) in row.region_lines().iter().enumerate() {
                 if !map.is_empty() {
                     map.push('\n');
                 }
@@ -69,43 +71,99 @@ impl Frame {
     }
 }
 
+/// A region map as a test writes the one it expects, in a literal indented
+/// with the code around it, turned into what [`Frame::region_map`] returns:
+/// each line from its row number on, and the lines without a `|` dropped,
+/// which are the ones the quotes are on.
+///
+/// ```text
+/// assert_eq!(
+///     frame.region_map(),
+///     region_map_of(
+///         "
+///          0 |> ab|
+///            |IIBB|
+///            |    $|
+///         "
+///     )
+/// );
+/// ```
+#[cfg(test)]
+pub(crate) fn region_map_of(literal: &str) -> String {
+    literal
+        .lines()
+        .filter_map(|line| line.get(line.find('|')?.saturating_sub(3)..))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The lines of one row in [`Frame::region_map`], filled a cell at a time
+/// from the left.
+#[derive(Default)]
+struct RegionLines {
+    text: String,
+    sources: String,
+    /// Line `n` holds the n-th cell of no width before each column.
+    marks: Vec<String>,
+    /// The column the next cell starts on.
+    column: usize,
+    /// Cells of no width put since the last cell that has one.
+    marks_here: usize,
+}
+
+impl RegionLines {
+    fn put(&mut self, cell: &Cell) {
+        let letter = cell.source.letter();
+        if cell.width == 0 {
+            if self.marks.len() <= self.marks_here {
+                self.marks.push(String::new());
+            }
+            let line = &mut self.marks[self.marks_here];
+            // A mark line is plain ASCII, so its length is its width.
+            line.extend(std::iter::repeat_n(
+                ' ',
+                self.column.saturating_sub(line.len()),
+            ));
+            line.push(letter);
+            self.marks_here += 1;
+        } else {
+            let width = usize::from(cell.width);
+            self.text.push_str(&cell.grapheme);
+            self.sources.extend(std::iter::repeat_n(letter, width));
+            self.column += width;
+            self.marks_here = 0;
+        }
+    }
+
+    /// Leave the columns up to `column` to no cell.
+    fn skip_to(&mut self, column: usize) {
+        let gap = column.saturating_sub(self.column);
+        if gap > 0 {
+            self.text.extend(std::iter::repeat_n(' ', gap));
+            self.sources.extend(std::iter::repeat_n('.', gap));
+            self.column = column;
+            self.marks_here = 0;
+        }
+    }
+}
+
 impl Row {
     /// The lines of this row in [`Frame::region_map`], without the frame
     /// around them: the text, the sources, then one line for each cell of
     /// no width that sits before the same column as another.
     fn region_lines(&self) -> Vec<String> {
-        let mut text = String::new();
-        let mut sources = String::new();
-        // Line `n` holds the n-th cell of no width before each column.
-        let mut marks: Vec<String> = Vec::new();
-        let mut column = 0usize;
-        let mut marks_here = 0usize;
-
-        for Cell {
-            grapheme,
-            width,
-            source,
-        } in &self.cells
-        {
-            if *width == 0 {
-                if marks.len() <= marks_here {
-                    marks.push(String::new());
-                }
-                let line = &mut marks[marks_here];
-                // A mark line is plain ASCII, so its length is its width.
-                line.extend(std::iter::repeat_n(' ', column.saturating_sub(line.len())));
-                line.push(source.letter());
-                marks_here += 1;
-            } else {
-                text.push_str(grapheme);
-                sources.extend(std::iter::repeat_n(source.letter(), usize::from(*width)));
-                column += usize::from(*width);
-                marks_here = 0;
+        let mut lines = RegionLines::default();
+        for cell in &self.cells {
+            lines.put(cell);
+        }
+        if let Some(aside) = &self.aside {
+            lines.skip_to(usize::from(aside.column));
+            for cell in &aside.cells {
+                lines.put(cell);
             }
         }
-
-        let mut lines = vec![text, sources];
-        lines.extend(marks);
-        lines
+        let mut all = vec![lines.text, lines.sources];
+        all.extend(lines.marks);
+        all
     }
 }

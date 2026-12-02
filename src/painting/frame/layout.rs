@@ -3,7 +3,7 @@
 
 use super::{
     builder::Builder,
-    grid::{Frame, Source},
+    grid::{Aside, Frame, Position, Source},
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -71,6 +71,12 @@ pub(crate) struct LayoutInput<'a> {
     /// The prompt footer, on the rows after the status line's. Empty for
     /// none.
     pub(crate) footer: &'a str,
+    /// `Prompt::render_prompt_right`, drawn up against the right margin
+    /// while the row it goes on has room for it. Empty for none.
+    pub(crate) prompt_right: &'a str,
+    /// `Prompt::right_prompt_on_last_line`: whether the right prompt goes
+    /// on the row the buffer starts on, and not on the prompt's first.
+    pub(crate) right_prompt_on_last_line: bool,
     /// Columns of the screen.
     pub(crate) width: u16,
 }
@@ -99,6 +105,8 @@ pub(crate) fn layout(input: &LayoutInput<'_>) -> Frame {
         hint,
         status,
         footer,
+        prompt_right,
+        right_prompt_on_last_line,
         width,
     } = *input;
 
@@ -107,6 +115,15 @@ pub(crate) fn layout(input: &LayoutInput<'_>) -> Frame {
     builder.put(indicator, Source::Indicator);
 
     let prompt_rows = builder.rows_drawn();
+    // Where the right prompt goes, noted while the row holds only cells of
+    // the prompt: it is written after them. Whether it fits is known once
+    // the row is whole.
+    let right_row = if right_prompt_on_last_line {
+        builder.row()
+    } else {
+        0
+    };
+    let right_after = builder.cells_on(right_row);
 
     let mut count = Count::of(before, after);
 
@@ -124,7 +141,55 @@ pub(crate) fn layout(input: &LayoutInput<'_>) -> Frame {
     let mut frame = builder.frame(cursor, prompt_rows);
     frame.status = status;
     frame.footer = footer;
+    put_right_prompt(&mut frame, prompt_right, right_row, right_after, width);
     frame
+}
+
+/// Put the right prompt on row `row` of `frame`, up against the margin of a
+/// screen `width` columns wide, when it fits there.
+///
+/// It fits while the cells of the row end at or before the column it
+/// starts on. That is the streaming painter's rule, with no column kept
+/// free between the two: the buffer may touch the right prompt, and the
+/// grapheme after that hides it. A line that wraps fills its row, so it
+/// hides the right prompt too, and so does a screen narrower than the
+/// right prompt.
+///
+/// ```text
+/// 20 columns, a right prompt of 5: it starts on column 15
+/// > 0123456789abc     RIGHT     the row ends on column 15: shown
+/// > 0123456789abcd              on column 16: hidden
+/// ```
+///
+/// The right prompt is one row. A tab in it is the blanks to the next
+/// stop counted from its own first column, since where it starts depends
+/// on how wide it is. Only its first line is drawn.
+fn put_right_prompt(frame: &mut Frame, text: &str, row: u16, after: usize, width: u16) {
+    // On a row of its own that nothing wraps on, so its tabs count from
+    // its first column.
+    let mut builder = Builder::new(u16::MAX);
+    builder.put(text, Source::RightPrompt);
+    let Some(cells) = builder
+        .frame(Position::default(), 1)
+        .rows
+        .into_iter()
+        .next()
+        .map(|row| row.cells)
+    else {
+        return;
+    };
+    let Some(row) = frame.rows.get_mut(usize::from(row)) else {
+        return;
+    };
+    let needed: u16 = cells.iter().map(|cell| cell.width).sum();
+    row.aside = width
+        .checked_sub(needed)
+        .filter(|column| needed > 0 && row.width() <= *column)
+        .map(|column| Aside {
+            column,
+            after,
+            cells,
+        });
 }
 
 /// Where the layout is in the buffer, to give each cell the index of its

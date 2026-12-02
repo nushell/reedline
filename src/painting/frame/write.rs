@@ -1,4 +1,4 @@
-use super::grid::Frame;
+use super::grid::{Cell, Frame};
 use std::io::{Result, Write};
 use std::ops::Range;
 
@@ -39,6 +39,11 @@ pub(crate) fn make_room(anchor: u16, visible: u16, height: u16) -> Room {
 /// the cursor while drawing.
 /// A row that fills the width is not cleared to its end: the terminal's
 /// cursor still sits on its last cell, and the clear would erase it.
+///
+/// A row with an [`Aside`](super::grid::Aside), the right prompt, is not
+/// written left to right: the aside goes out after the cells of the prompt
+/// and before the rest of the row, each of the two from a move to its own
+/// column.
 pub(crate) fn write_frame(
     frame: &Frame,
     shown: Range<u16>,
@@ -55,13 +60,33 @@ pub(crate) fn write_frame(
         .min(height.saturating_sub(anchor));
 
     for i in 0..visible {
-        out.queue(MoveTo(0, anchor + i))?;
+        let screen_row = anchor + i;
+        out.queue(MoveTo(0, screen_row))?;
         let row = &frame.rows[(top + i) as usize];
-        let line: String = row.cells.iter().map(|c| c.grapheme.as_str()).collect();
-        out.queue(Print(line))?;
-
-        if row.width() < width {
-            out.queue(Clear(ClearType::UntilNewLine))?;
+        match &row.aside {
+            None => {
+                out.queue(Print(text_of(&row.cells)))?;
+                if row.width() < width {
+                    out.queue(Clear(ClearType::UntilNewLine))?;
+                }
+            }
+            Some(aside) => {
+                // The prompt's cells, the aside on its own columns, then
+                // back for the rest of the row.
+                let (prompt, rest) = row.cells.split_at(aside.after.min(row.cells.len()));
+                out.queue(Print(text_of(prompt)))?
+                    .queue(MoveTo(aside.column, screen_row))?
+                    .queue(Print(text_of(&aside.cells)))?
+                    .queue(MoveTo(row.column_of(aside.after), screen_row))?
+                    .queue(Print(text_of(rest)))?;
+                // Clearing to the end of the row would take the aside
+                // along, so only the gap before it is erased, by as many
+                // cells as it has. The cursor stays where the row ended.
+                let gap = aside.column.saturating_sub(row.width());
+                if gap > 0 {
+                    out.queue(Print(format!("\x1b[{gap}X")))?;
+                }
+            }
         }
     }
 
@@ -76,4 +101,9 @@ pub(crate) fn write_frame(
         anchor.saturating_add(frame.cursor.row).saturating_sub(top),
     ))?;
     Ok(())
+}
+
+/// What `cells` send to the terminal, one after the other.
+fn text_of(cells: &[Cell]) -> String {
+    cells.iter().map(|cell| cell.grapheme.as_str()).collect()
 }

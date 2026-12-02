@@ -1,6 +1,7 @@
 use super::{indices, sources, texts};
 use crate::painting::frame::grid::{Frame, Position, Source};
 use crate::painting::frame::layout::{layout, BufferText, LayoutInput, Span};
+use crate::painting::frame::region_map_of;
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
@@ -15,6 +16,8 @@ fn input<'a>(before: &'a str, after: &'a str) -> LayoutInput<'a> {
         hint: "",
         status: "",
         footer: "",
+        prompt_right: "",
+        right_prompt_on_last_line: false,
         width: 10,
     }
 }
@@ -421,4 +424,226 @@ fn a_zero_width_screen_lays_out_one_column() {
     });
     assert_eq!(texts(&frame), ["a", "b", ""]);
     assert_eq!(frame.cursor, Position { row: 2, col: 0 });
+}
+
+// The right prompt: up against the margin of the prompt's first row, or of
+// the row the buffer starts on, while that row has room for it.
+
+/// The frame of `buffer`, the editor's text before the cursor, under `> `
+/// on 20 columns with `RIGHT` as the right prompt, once `rest` has changed
+/// what the test is about.
+fn with_right(buffer: &str, rest: impl Fn(&mut LayoutInput)) -> Frame {
+    let run = [plain(buffer)];
+    let mut input = LayoutInput {
+        continuation: "",
+        before: BufferText::Spans(&run),
+        prompt_right: "RIGHT",
+        width: 20,
+        ..input("", "")
+    };
+    rest(&mut input);
+    layout(&input)
+}
+
+#[test]
+fn the_right_prompt_ends_on_the_margin_of_the_first_row() {
+    let frame = with_right("ls", |_| {});
+    assert_eq!(
+        frame.region_map(),
+        region_map_of(
+            "
+             0 |> ls           RIGHT|
+               |IIBB...........RRRRR|
+               |    $|
+            "
+        )
+    );
+    assert_eq!(frame.cursor, Position { row: 0, col: 4 });
+}
+
+/// Under a prompt of several rows it is on the first unless the prompt
+/// asks for the last, which is the row the buffer starts on.
+#[rstest]
+#[case::on_the_first_row(
+    false,
+    "
+     0 |~/dir          RIGHT|
+       |PPPPP..........RRRRR|
+     1 |> ls|
+       |IIBB|
+       |    $|
+    "
+)]
+#[case::on_the_last_row(
+    true,
+    "
+     0 |~/dir|
+       |PPPPP|
+     1 |> ls           RIGHT|
+       |IIBB...........RRRRR|
+       |    $|
+    "
+)]
+fn the_prompt_says_which_of_its_rows_the_right_prompt_is_on(
+    #[case] on_last_line: bool,
+    #[case] expected: &str,
+) {
+    let frame = with_right("ls", |input| {
+        input.prompt_left = "~/dir\n";
+        input.right_prompt_on_last_line = on_last_line;
+    });
+    assert_eq!(frame.region_map(), region_map_of(expected));
+}
+
+/// A newline that ends the prompt opens the row the buffer starts on, and
+/// that is the last row also without an indicator on it.
+#[test]
+fn the_last_row_of_a_prompt_ending_in_a_newline_is_the_buffers() {
+    let frame = with_right("ls", |input| {
+        input.prompt_left = "~/dir\n";
+        input.indicator = "";
+        input.right_prompt_on_last_line = true;
+    });
+    assert_eq!(
+        frame.region_map(),
+        region_map_of(
+            "
+             0 |~/dir|
+               |PPPPP|
+             1 |ls             RIGHT|
+               |BB.............RRRRR|
+               |  $|
+            "
+        )
+    );
+}
+
+/// The row may reach the column the right prompt starts on, with nothing
+/// between the two. One column more and the right prompt is gone, and
+/// back when the row is shorter again. The hint counts as the buffer does.
+#[rstest]
+#[case::the_buffer_touches_it("0123456789abc", "", true)]
+#[case::the_buffer_reaches_into_it("0123456789abcd", "", false)]
+#[case::the_hint_touches_it("0123456789", "abc", true)]
+#[case::the_hint_reaches_into_it("0123456789", "abcd", false)]
+#[case::a_line_that_wraps("0123456789abcdefghijklmn", "", false)]
+#[case::a_line_that_fills_the_width("0123456789abcdefgh", "", false)]
+fn the_right_prompt_is_drawn_while_its_row_ends_before_it(
+    #[case] buffer: &str,
+    #[case] hint: &'static str,
+    #[case] shown: bool,
+) {
+    let frame = with_right(buffer, |input| input.hint = hint);
+    assert_eq!(frame.right_prompt().is_some(), shown);
+    if shown {
+        assert_eq!(texts(&frame), [format!("> {buffer}{hint}")]);
+        assert_eq!(frame.rows[0].width(), 15);
+    }
+}
+
+/// Only its own row decides. The lines of the buffer below it may be as
+/// long as they like, and a first line that is short keeps it.
+#[test]
+fn a_long_line_below_its_row_does_not_hide_the_right_prompt() {
+    let frame = with_right("ab\n0123456789abcdefg", |_| {});
+    assert_eq!(
+        frame.region_map(),
+        region_map_of(
+            "
+             0 |> ab           RIGHT|
+               |IIBB...........RRRRR|
+               |    B|
+             1 |0123456789abcdefg|
+               |BBBBBBBBBBBBBBBBB|
+               |                 $|
+            "
+        )
+    );
+}
+
+/// Escapes take no column, a wide grapheme two, and a tab is the blanks to
+/// the next stop, counted from the right prompt's own first column since
+/// where it starts depends on how wide it is.
+#[test]
+fn the_right_prompt_is_as_wide_as_its_cells() {
+    let frame = with_right("ls", |input| input.prompt_right = "\x1b[31mあ\tb\x1b[0m");
+    assert_eq!(
+        frame.region_map(),
+        region_map_of(
+            "
+             0 |> ls       あ      b|
+               |IIBB.......RRRRRRRRR|
+               |    $      ^        ^|
+            "
+        )
+    );
+    let right = frame.right_prompt().expect("a right prompt");
+    assert_eq!(right.at, Position { row: 0, col: 11 });
+    assert_eq!(right.width, 9);
+    assert_eq!(right.text, "\x1b[31mあ      b\x1b[0m");
+}
+
+/// A screen narrower than the right prompt has no column for it to start
+/// on, whatever is on the row. One that draws nothing is left out too.
+#[rstest]
+#[case::a_screen_too_narrow("RIGHT", 2)]
+#[case::a_screen_one_column_short("RIGHT", 4)]
+#[case::escapes_only("\x1b[31m\x1b[0m", 20)]
+#[case::none("", 20)]
+fn a_right_prompt_without_room_or_width_is_not_drawn(
+    #[case] right: &'static str,
+    #[case] width: u16,
+) {
+    let frame = with_right("", |input| {
+        input.indicator = "";
+        input.prompt_right = right;
+        input.width = width;
+    });
+    assert_eq!(frame.right_prompt(), None);
+    assert_eq!(frame.region_map(), " 0 ||\n   ||\n   |$|");
+}
+
+/// With nothing else on the row it may take the whole of it.
+#[test]
+fn a_right_prompt_as_wide_as_the_screen_fits_an_empty_row() {
+    let frame = with_right("", |input| {
+        input.indicator = "";
+        input.width = 5;
+    });
+    assert_eq!(
+        frame.region_map(),
+        region_map_of(
+            "
+             0 |RIGHT|
+               |RRRRR|
+               |$|
+            "
+        )
+    );
+}
+
+/// The right prompt is one row: of a text of several lines the first.
+#[test]
+fn only_the_first_line_of_a_right_prompt_is_drawn() {
+    let frame = with_right("ls", |input| input.prompt_right = "one\ntwo");
+    assert_eq!(texts(&frame), ["> ls"]);
+    assert_eq!(
+        frame.right_prompt().map(|right| (right.at.col, right.text)),
+        Some((17, "one".into()))
+    );
+}
+
+/// A click on the right prompt finds it, and one on the gap before it is
+/// past the end of the row's text, as on a row without a right prompt.
+#[test]
+fn the_gap_before_the_right_prompt_is_past_the_end_of_the_row() {
+    use crate::painting::frame::grid::Hit;
+    let frame = with_right("ls", |_| {});
+    let hit = |col| frame.hit(Position { row: 0, col });
+    assert_eq!(hit(3), Some(Hit::On(Source::Buffer(1))));
+    assert_eq!(hit(4), Some(Hit::After(Source::BufferEnd)));
+    assert_eq!(hit(14), Some(Hit::After(Source::BufferEnd)));
+    assert_eq!(hit(15), Some(Hit::On(Source::RightPrompt)));
+    assert_eq!(hit(19), Some(Hit::On(Source::RightPrompt)));
+    assert_eq!(hit(20), Some(Hit::After(Source::BufferEnd)));
 }
