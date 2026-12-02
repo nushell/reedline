@@ -358,5 +358,5 @@ pub use wake::Wake;
 
 // Reexport the key types to be independent from an explicit crossterm dependency.
 pub use crossterm::event::{KeyCode, KeyModifiers};
-pub use external_printer::{ExternalOutput, ExternalPrinter};
+pub use external_printer::{ExternalOutput, ExternalPrinter, PrinterSender};
 pub use nu_ansi_term::Color;

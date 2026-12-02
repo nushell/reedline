@@ -1456,7 +1456,7 @@ impl Reedline {
             || self
                 .external_printer
                 .as_ref()
-                .is_some_and(|printer| printer.needs_polling())
+                .is_some_and(|printer| !printer.wakes() && printer.needs_polling())
     }
 
     /// Reset the per-call state at the start of a `read_line`, before anything
@@ -3745,11 +3745,16 @@ impl Reedline {
 
     /// Adds an external printer
     ///
-    /// While [`read_line`](Self::read_line) waits for input it checks the
+    /// A printer that wakes the editor, as an [`ExternalPrinter`](crate::ExternalPrinter)
+    /// fed through [`waking_sender`](crate::ExternalPrinter::waking_sender) does,
+    /// has its text printed as soon as it arrives. While
+    /// [`read_line`](Self::read_line) waits for input it checks any other
     /// printer for text every [poll interval](Self::with_poll_interval), for as
     /// long as [`ExternalOutput::needs_polling`] returns `true`.
     pub fn with_external_printer(mut self, printer: impl ExternalOutput + 'static) -> Self {
-        self.external_printer = Some(Box::new(printer));
+        let mut printer: Box<dyn ExternalOutput> = Box::new(printer);
+        printer.attach(self.wake.clone());
+        self.external_printer = Some(printer);
         self
     }
 
@@ -7288,13 +7293,29 @@ mod tests {
         );
     }
 
+    /// The printer wakes the editor for each line while its lines come through
+    /// a waking sender, so the loop sleeps on input.
     #[test]
-    fn channel_printer_keeps_polling() {
-        let reedline =
-            Reedline::create().with_external_printer(crate::ExternalPrinter::<String>::default());
+    fn a_waking_printer_lets_the_loop_sleep() {
+        let printer = crate::ExternalPrinter::<String>::default();
+        let waking = printer.waking_sender();
+        let reedline = Reedline::create().with_external_printer(printer);
+        assert!(
+            !reedline.input_needs_polling(),
+            "a printer that wakes the editor lets the loop sleep on input"
+        );
+        waking.send("line".into()).unwrap();
+        assert!(reedline.wake.take_woken());
+    }
+
+    #[test]
+    fn channel_printer_with_a_plain_sender_keeps_polling() {
+        let printer = crate::ExternalPrinter::<String>::default();
+        let _plain = printer.sender();
+        let reedline = Reedline::create().with_external_printer(printer);
         assert!(
             reedline.input_needs_polling(),
-            "a printer without its own answer must keep the loop polling"
+            "lines through a plain channel sender wake nothing, so the loop must poll"
         );
     }
 

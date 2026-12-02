@@ -13,9 +13,10 @@ use {
 fn main() {
     let printer = ExternalPrinter::default();
 
-    // grab a sender per producer thread; only the engine holds the receiving end
-    let p_sender_slow = printer.sender();
-    let p_sender_fast = printer.sender();
+    // grab a sender per producer thread; only the engine holds the receiving end.
+    // Each line wakes the editor, which prints it as it arrives.
+    let p_sender_slow = printer.waking_sender();
+    let p_sender_fast = printer.waking_sender();
 
     // external printer that prints a message every second
     thread::spawn(move || {
