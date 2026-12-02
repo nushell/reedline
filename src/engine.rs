@@ -1768,7 +1768,9 @@ impl Reedline {
     ) -> Result<ControlFlow<Signal>> {
         // Convert `Event` into `ReedlineEvent`. Also, fuse consecutive
         // `ReedlineEvent::EditCommand` into one. Also, if there're multiple
-        // `ReedlineEvent::Resize`, only keep the last one.
+        // `ReedlineEvent::Resize`, only keep one, at the place of the first and with the size of
+        // the last: events after it see the screen as resized, and none is judged by a layout
+        // that is gone.
         let mut reedline_events: Vec<ReedlineEvent> = vec![];
         // A detected paste burst is handled as ONE unit, bypassing the per-event
         // parse below. Routing each pasted char through `parse_event` is fragile:
@@ -1789,7 +1791,8 @@ impl Reedline {
             .is_some_and(|h| h.is_burst_active());
         // A resize is kept whichever arm parses the batch: the burst drain
         // pushes every event it reads, so a resize arriving mid-paste lands in
-        // the burst batch too and must not be swallowed there.
+        // the burst batch too and must not be swallowed there. A burst only
+        // inserts text, so its resize follows the insert.
         let mut resize = None;
         if burst_batch {
             let mut coalesced = String::new();
@@ -1838,6 +1841,8 @@ impl Reedline {
             }
         } else {
             let mut edits = vec![];
+            // Where the batch's resize is among `reedline_events`, once there is one.
+            let mut resize_at: Option<usize> = None;
             for event in events {
                 // Reclassify a newline key (bare `Enter`, or `Ctrl-J` for a raw
                 // LF) that the oracle judges paste-embedded into a newline even
@@ -1856,7 +1861,18 @@ impl Reedline {
                 if let Ok(event) = ReedlineRawEvent::try_from(event) {
                     match self.edit_mode.parse_event(event) {
                         ReedlineEvent::Edit(edit) => edits.extend(edit),
-                        ReedlineEvent::Resize(x, y) => resize = Some((x, y)),
+                        ReedlineEvent::Resize(x, y) => match resize_at {
+                            // Later sizes replace the first, which keeps its place.
+                            Some(at) => reedline_events[at] = ReedlineEvent::Resize(x, y),
+                            None => {
+                                if !edits.is_empty() {
+                                    reedline_events
+                                        .push(ReedlineEvent::Edit(std::mem::take(&mut edits)));
+                                }
+                                resize_at = Some(reedline_events.len());
+                                reedline_events.push(ReedlineEvent::Resize(x, y));
+                            }
+                        },
                         event => {
                             if !edits.is_empty() {
                                 reedline_events
@@ -10985,5 +11001,53 @@ mod tests {
         let mut events = vec![Event::Key(ch('a')); EVENTS_THRESHOLD + 1];
         events.insert(3, Event::Resize(100, 30));
         assert!(looks_like_paste(&events));
+    }
+
+    /// A click that comes after a resize in the same batch was made on the
+    /// resized screen. It used to be handled before the resize, against the
+    /// layout of the last paint, and moved the cursor to wherever that layout
+    /// had put the clicked cell. Handled in order, the resize drops that layout
+    /// first and the click is not trusted.
+    #[test]
+    fn a_click_after_a_resize_in_the_same_batch_is_not_mapped_by_the_old_layout() {
+        let mut reedline = Reedline::create().with_mouse_click(MouseClickMode::Enabled);
+        reedline.painter.force_prompt_anchored_for_test(0);
+        reedline
+            .editor
+            .set_buffer("hello".to_string(), UndoBehavior::CreateUndoPoint);
+        reedline.last_render_snapshot = Some(RenderSnapshot {
+            screen_width: 20,
+            screen_height: 10,
+            prompt_start_row: 0,
+            prompt_height: 1,
+            large_buffer: false,
+            prompt_str_left: "".to_string(),
+            prompt_indicator: "".to_string(),
+            before_cursor: "hello".to_string(),
+            after_cursor: "".to_string(),
+            first_buffer_col: 0,
+            menu_active: false,
+            menu_start_row: None,
+            status_start_row: None,
+            large_buffer_extra_rows_after_prompt: None,
+            large_buffer_offset: None,
+            right_prompt: None,
+        });
+        let click = Event::Mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 1,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+
+        let _ = reedline
+            .process_input_batch(
+                &DefaultPrompt::default(),
+                vec![Event::Resize(30, 10), click, Event::Resize(40, 10)],
+            )
+            .unwrap();
+
+        assert_eq!(reedline.current_insertion_point(), 5);
+        assert_eq!(reedline.painter.screen_width(), 40);
     }
 }
