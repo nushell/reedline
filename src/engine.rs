@@ -10646,4 +10646,143 @@ mod tests {
         assert!(paint.contains(STATUS_TEXT), "{paint:?}");
         assert_eq!(paint.contains("foot2"), !footer.is_empty(), "{paint:?}");
     }
+
+    /// Says each closer closes at its next occurrence in the hint, the way a highlighter
+    /// that parses the line would for the plain lines below.
+    struct NextOccurrence;
+    impl Highlighter for NextOccurrence {
+        fn highlight(&self, line: &str, _cursor: usize) -> crate::StyledText {
+            let mut text = crate::StyledText::new();
+            text.push((nu_ansi_term::Style::new(), line.to_string()));
+            text
+        }
+
+        fn hint_closer_offsets(
+            &self,
+            _: &str,
+            _: usize,
+            candidate: &str,
+            closers: &str,
+        ) -> Option<Vec<usize>> {
+            let mut from = 0;
+            closers
+                .chars()
+                .map(|closer| {
+                    let at = from + candidate.get(from..)?.find(closer)?;
+                    from = at + closer.len_utf8();
+                    Some(at)
+                })
+                .collect()
+        }
+    }
+
+    /// Wraps a hinter and records each line and cursor it is asked about.
+    struct Lookups {
+        inner: Box<dyn Hinter>,
+        asked: Arc<std::sync::Mutex<Vec<(String, usize)>>>,
+    }
+    impl Hinter for Lookups {
+        fn handle(
+            &mut self,
+            line: &str,
+            pos: usize,
+            history: &dyn History,
+            color: bool,
+            cwd: &str,
+        ) -> String {
+            self.asked.lock().unwrap().push((line.to_string(), pos));
+            self.inner.handle(line, pos, history, color, cwd)
+        }
+        fn complete_hint(&self) -> String {
+            self.inner.complete_hint()
+        }
+        fn next_hint_token(&self) -> String {
+            self.inner.next_hint_token()
+        }
+        fn continues_text_before_cursor(&self) -> bool {
+            self.inner.continues_text_before_cursor()
+        }
+    }
+
+    /// nushell's `reedline_hint_closers_pty` on a virtual terminal, on both painters: `source`
+    /// typed with the cursor at `cursor`, history holding `candidate`. Each step presses a key
+    /// and checks the lookup it made and that the paint after it draws `visible`: a hint whose
+    /// start moved is drawn again even where the row reads the same (nushell/nushell#19199).
+    /// The frame painter redraws only what changed, so a step checks the part of the line
+    /// that turned from hint into buffer or the hint still shown, not the whole line.
+    #[rstest]
+    #[case::words_then_whole(
+        "(gs)", 3, "(gstat).branch",
+        &[(None, "(gs", 3, "tat).branch"),
+          (Some(KeyCode::Right), "(gstat", 6, ").branch"),
+          (Some(KeyCode::Right), "(gstat)", 7, ".branch"),
+          (Some(KeyCode::Char('f')), "(gstat).branch", 14, ".branch")]
+    )]
+    #[case::quote(
+        "echo 'hel'", 9, "echo 'hello'",
+        &[(None, "echo 'hel", 9, "lo'"),
+          (Some(KeyCode::Right), "echo 'hello", 11, "'"),
+          (Some(KeyCode::Right), "echo 'hello'", 12, "'")]
+    )]
+    fn hints_before_closers_are_painted_after_each_lookup(
+        #[case] source: &str,
+        #[case] cursor: usize,
+        #[case] candidate: &str,
+        #[case] steps: &[(Option<KeyCode>, &str, usize, &str)],
+        #[values(false, true)] frame: bool,
+    ) {
+        let mut history = FileBackedHistory::new(16).unwrap();
+        history
+            .save(HistoryItem::from_command_line(candidate))
+            .unwrap();
+        let asked = Arc::default();
+        let mut rl = Reedline::create()
+            .with_history(Box::new(history))
+            .with_auto_pairs(AutoPairs::new([('(', ')'), ('\'', '\'')]))
+            .with_highlighter(Box::new(NextOccurrence))
+            .with_hinter(Box::new(Lookups {
+                inner: Box::new(crate::CwdAwareHinter::default()),
+                asked: Arc::clone(&asked),
+            }))
+            .with_cwd(Some("/tmp".to_owned()))
+            .with_ansi_colors(false);
+        rl.run_edit_commands(&[
+            EditCommand::InsertString(source.into()),
+            EditCommand::MoveToPosition {
+                position: cursor,
+                select: false,
+            },
+        ]);
+        rl.painter = Painter::new(W::screen(80, 24));
+        rl.painter.set_frame_mode(frame);
+        rl.painter.handle_resize(80, 24);
+        rl.painter.force_prompt_anchored_for_test(0);
+        let prompt = DefaultPrompt::default();
+
+        for &(key, line, pos, visible) in steps {
+            let start = rl.painter.captured_for_test().len();
+            asked.lock().unwrap().clear();
+            match key {
+                // Ctrl-Right and Ctrl-F, as the PTY test sends them.
+                Some(code) => {
+                    let key = KeyEvent::new(code, KeyModifiers::CONTROL);
+                    let _ = rl
+                        .process_input_batch(&prompt, vec![Event::Key(key)])
+                        .expect("batch");
+                }
+                None => rl.repaint(&prompt).unwrap(),
+            }
+            assert_eq!(
+                asked.lock().unwrap().last(),
+                Some(&(line.to_string(), pos)),
+                "{key:?}"
+            );
+            let paint = String::from_utf8_lossy(&rl.painter.captured_for_test()[start..])
+                .replace("\x1b[0m", "");
+            assert!(
+                paint.contains(visible),
+                "{key:?} did not paint {visible:?}: {paint:?}"
+            );
+        }
+    }
 }

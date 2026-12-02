@@ -84,9 +84,15 @@ pub(crate) struct Row {
 impl Cell {
     /// Whether this cell draws the same as `other`. The buffer index is not
     /// drawn, so it is not compared: an insert renumbers every later cell
-    /// without changing what any of them shows.
+    /// without changing what any of them shows. Whether the cell is the
+    /// buffer's is: a hint that starts where it did not, as when a word of it
+    /// is taken with coloring off, reads the same and is drawn again, so a
+    /// hint is painted after each lookup (nushell/nushell#19199).
     pub(crate) fn same_glyph(&self, other: &Cell) -> bool {
-        self.grapheme == other.grapheme && self.width == other.width && self.style == other.style
+        self.grapheme == other.grapheme
+            && self.width == other.width
+            && self.style == other.style
+            && self.index.is_some() == other.index.is_some()
     }
 }
 
@@ -975,6 +981,21 @@ mod tests {
         assert_eq!(texts(&frame), vec!["> abcd", "one", "two"]);
         assert_eq!(frame.menu_row, Some(1));
         assert_eq!(frame.cursor, (4, 0));
+    }
+
+    #[test]
+    fn common_prefix_stops_where_the_hint_starts_somewhere_else() {
+        // `(gs` with the hint `tat)`, then `(gstat` with the hint `)`: the row
+        // reads `(gstat)` both times, and the cells the buffer took from the
+        // hint are drawn again.
+        let mut old_input = input("> ", "(gs", "", 20);
+        old_input.hint = "tat)";
+        let mut new_input = input("> ", "(gstat", "", 20);
+        new_input.hint = ")";
+        let old = layout(&old_input).rows.remove(0);
+        let new = layout(&new_input).rows.remove(0);
+        assert_eq!(new.text(), old.text());
+        assert_eq!(new.common_prefix(&old), "> (gs".len());
     }
 
     #[test]
