@@ -3,7 +3,7 @@
 Working notes for `feat/frame-painter-v2`. Drop this file before the PR
 merges.
 
-State as of 2026-12-02, with `upstream/main` (`6608dde`) merged in. The
+State as of 2026-12-03, with `upstream/main` (`6608dde`) merged in. The
 branch takes `main` by merge from here on, never by rebase: a rebase needs
 a force push. The hint reaches the layout as a plain `&str` since #1340,
 the buffer as runs of the editor's text (see below), and the frame needs
@@ -58,10 +58,12 @@ Three variants are not in the shape first agreed:
 - `BufferEnd`, a cell of no width after the last grapheme. It is what a
   click past the last line finds, and all there is on an empty buffer.
 - `Escape`, for every escape cell whichever text it was in. No column
-  finds one, so the tag is never the answer to a click.
+  finds one, so the tag is never the answer to a click. Only a sequence
+  that sets no style is such a cell, see "Built: every cell has its
+  style".
 - `Mark`, a semantic prompt marker. To a click and to the columns it is an
   escape, and `Row::hit` skips both. It has a variant so the region map
-  can tell a marker from a color, and since a cell diff will have to: a
+  can tell a marker from another escape, and since a cell diff will have to: a
   rewritten cell needs the marker in force sent before it, see "Lessons
   from the OSC 133 bug". No payload. Which marker it is, its place says.
 
@@ -85,9 +87,10 @@ of lines per row:
   status line, `F` footer, `R` right prompt, `.` a column no cell covers
   (the gap before the right prompt). Nothing after the row's last cell.
 - Line 3, only on a row that has such cells: each cell of no width under
-  the column the next cell starts on. `^` escape, `M` semantic mark, `B`
-  the cell of a newline, `$` the end of the buffer. A second one before
-  the same column goes on a further line, in the order written.
+  the column the next cell starts on. `^` an escape kept as a cell, `M`
+  semantic mark, `B` the cell of a newline, `$` the end of the buffer. A
+  second one before the same column goes on a further line, in the order
+  written. A style is no cell and shows nowhere in this map.
 - Every line ends in `|` right after what it holds, so a trailing blank
   shows.
 
@@ -96,6 +99,19 @@ pass it through `region_map_of`, which cuts each line back to its row
 number. `Painter::frame_map_for_test()` hands out the map of the frame on
 screen, for the painter and the engine tests. `frame/tests/map.rs` is the
 description of the format.
+
+`Frame::style_map()` (tests only, same file) is the view of the styles, a
+line per row, apart from the region map so those stay short:
+
+```text
+ 0 |{92}~ {92 96}> {}ls {1;31 4}-l    {35}12:00|
+ 1 |{@http://x}link|
+```
+
+A tag stands wherever the style changes and holds the parameters of each
+SGR sequence in effect, then `@` and the address of a hyperlink. `{}` is
+the default, which every row starts in. Cells of no width do not show.
+It goes through `region_map_of` like the other.
 
 ### Buffer indices are the editor's
 
@@ -170,6 +186,110 @@ The engine's `last_render_snapshot` is now set from this paint's
 `last_layout` or cleared, on every `buffer_paint`. Before, a frame paint
 left the snapshot of the last streaming paint in place.
 
+## Built: every cell has its style
+
+Decided: per-cell style now, before menus, as v1 (#1299) had it. Opaque,
+no SGR parser, no color type, no styling API.
+
+Before, every escape sequence was a cell of no width where it was written,
+so a style was a property of the byte stream: it held for whatever was
+written next, wherever on screen. Three things followed, all fixed:
+
+- a background left on was carried into the cleared rest of its row, and
+  into the rows cleared below the frame
+- a style turned on in a row above the first one shown was lost, since
+  the writer skips those rows
+- the right prompt took the style of the prompt row it was written after,
+  and its reset ended that style for the prompt rows below it
+
+**What a style is.** `CellStyle` in `frame/style.rs`: `sgr`, the SGR
+sequences since the last reset, one after the other as written, and
+`link`, the OSC 8 sequence that opened the hyperlink in effect. Both
+`Arc<str>`, empty for none, compared by value. Every `Cell` has one,
+cells of no width too. Two spellings of one look are two styles, which
+costs bytes and nothing on screen.
+
+**The tracker.** `StyleTracker::apply(seq)` in the builder, one for the
+whole walk. `ESC[m` and `ESC[0m` clear the SGR state, `ESC[0;...m`
+replaces it with itself, any other SGR sequence is appended. OSC 8 sets
+the link, or ends it when it names no address. SGR is recognized as
+`ESC [`, digits with `;` or `:`, `m`: a private CSI that ends in `m`
+(`ESC[>4;2m`) is not taken, which v1 did take.
+
+**What stays a cell.** Every other escape sequence, as `Source::Escape`
+where it was written, and the semantic marks as `Source::Mark`. They
+hold the style in effect like any cell, and the writer sends them in it:
+an erase kept in a prompt string acts on the style it was written in.
+`Builder::escape` is the one door, and `Builder::escapes` takes the
+prefix and suffix of a `Span` through it, sequence by sequence.
+
+**Where a style ends.** Only where the text ends it. One style runs
+through the block in the order the streaming painter prints: left prompt,
+indicator, buffer with its continuations, hint, status line, footer. So
+the frame leaks exactly where the streaming painter's bytes do, and the
+resets are in the strings the painter hands over (`PromptParts`,
+`reserved_rows_text`):
+
+| Boundary | What ends the style | Same as streaming |
+|---|---|---|
+| left prompt to indicator | nothing: the indicator adds its color | yes |
+| indicator to buffer | the reset `PromptParts` puts after the indicator (coloring on) | yes |
+| buffer line to continuation | the run's own suffix | yes |
+| continuation to buffer | the reset in the painted continuation | yes |
+| buffer to hint | nothing | yes |
+| hint to status line | nothing | yes |
+| status line to footer | the reset `reserved_rows_text` adds | no: streaming sends one reset after both |
+| right prompt | laid out by a builder of its own, starts plain, ends in its reset | no: streaming draws it in what the left prompt left on |
+
+v1 started the status block plain (`put_block` reset its tracker). v2
+does not: hint to status line leaks in both painters today and
+`a_style_the_hint_leaves_open_reaches_the_status_line_through_both_painters`
+pins it. One line in `Builder::put_rows` changes that if wanted.
+
+With coloring off no reset is added anywhere, so a color a host leaves on
+in its prompt string runs on through the buffer in both painters.
+
+**The writer.** `Styled` in `write.rs` sends each cell after
+`CellStyle::write_change_to`: a reset when the style left had SGR, then
+the new sequences, and the link's end or start. Cells that send nothing
+change nothing. Every row ends in the default style before its clear or
+its `ECH`, and so does an aside, thus every row is drawn from its own
+cells alone. `write_frame` expects the terminal in the default style,
+which the reset at the start of `begin_paint` gives it. A paint without
+styles sends the bytes it did before.
+
+`Frame::right_prompt().text`, for the exit path, is the aside's cells
+through the same code (`text_of`).
+
+**Coloring off and `TERM=dumb`** behave as before: styles a host put into
+its strings are sent. Stripping them is undecided. It would be one
+condition: `Builder::escape` dropping a sequence the tracker took in
+place of keeping it as style, or `Styled::put` skipping
+`write_change_to`.
+
+Measured on one keystroke repaint through the engine (colored prompt and
+right prompt, three highlighted runs over two lines, a styled hint, OSC
+133): 267 bytes before, 253 after. The streaming painter sends 250.
+
+### Tests that see color
+
+- `TestScreen::styled_rows()`: the screen's rows with a tag wherever the
+  style changes, read from `vt100`:
+  `{bright_green}~ {bright_cyan}> {}ls {bold red on white}-l`.
+  Attributes, then foreground, then `on` background. A cell that was
+  erased shows its background alone, as a terminal keeps it, so a color
+  carried into a clear is a run of blanks at the end of the row. Blanks
+  in the default style are trimmed.
+- `styles_of_both_painters` and `styles_of_a_paint` in `screen_tests.rs`,
+  with `Session::paint_colored` and `Colored`: both painters, coloring
+  on, styled rows, and the frame session must have painted a frame.
+- `styles_through_both` in `engine/frame_tests.rs`: the same through the
+  engine with the `StyledInRuns` highlighter, which is where the buffer
+  arrives as `Span`s.
+- `frame/tests/style.rs` the tracker and `write_change_to`,
+  `frame/tests/cell_style.rs` the styles across each boundary on
+  `style_map`, `frame/tests/write.rs` the writer's bytes.
+
 ## Built: the status line and the footer are frame rows
 
 `LayoutInput::status` and `footer` are put on rows of their own below the
@@ -242,7 +362,8 @@ indicator are put, and `put_right_prompt` decides once the row is whole.
   the right prompt's first column. Only its first line. One of no width,
   or wider than the screen, is not drawn.
 - **Color.** `PromptParts::right` is the right prompt in its color with a
-  reset after, since the buffer is written next.
+  reset after. Its cells hold that style and no other: it is laid out
+  apart, so nothing of the left prompt's style is on it.
 - **Exit.** `Frame::right_prompt()` gives `record_frame_exit` the place and
   the text for `exit_right_prompt`, only for a row that is on screen.
   `move_cursor_to_end` is shared and unchanged.
@@ -309,8 +430,9 @@ in `engine/frame_tests.rs`.
 | `builder.rs` | the one grapheme walk. `position()` resolves a pending wrap, `rows_drawn()` leaves out the row a last newline opened, `tab()` draws a tab as blanks, `put_raw()` the editor's text, `put_grapheme()` one grapheme or a part of one, `newline_cell()`, `buffer_end()`, `semantic_mark()`, `put_rows()`, `cells_on()`, `wraps()` |
 | `layout.rs` | `LayoutInput` (left, indicator, continuation, before, after, hint, status, footer, right prompt and its row, marks, width), `BufferText`, `Span`, `Marks`, `Count` and `layout()` |
 | `click.rs` | `click_offset(hit, buffer)` |
-| `map.rs` | `Frame::region_map()` and, for tests, `region_map_of(literal)` |
-| `write.rs` | `write_frame(frame, shown, anchor, width, height, out)`, full redraw from the anchor, an aside written after the prompt's cells; `make_room(anchor, visible, height) -> Room { scroll, anchor }` |
+| `style.rs` | `CellStyle { sgr, link }`, `CellStyle::write_change_to`, `StyleTracker::apply` |
+| `map.rs` | `Frame::region_map()` and, for tests, `Frame::style_map()` and `region_map_of(literal)` |
+| `write.rs` | `write_frame(frame, shown, anchor, width, height, out)`, full redraw from the anchor, each cell in its style, an aside written after the prompt's cells; `text_of(cells)`; `make_room(anchor, visible, height) -> Room { scroll, anchor }` |
 
 Painter side:
 
@@ -428,8 +550,22 @@ sent to `main` yet:
   the indicator. The frame starts the status line below the row.
   `only_the_frame_keeps_an_empty_last_line_above_the_status_line`.
 - **A style the status line leaves open colors the footer**, since one
-  reset follows both. The frame resets after each. Not pinned: the test
-  screen compares no colors.
+  reset follows both. The frame resets after each.
+  `only_the_streaming_painter_takes_a_style_the_status_line_leaves_open_into_the_footer`.
+
+Found with the styles, each pinned per painter:
+
+- **The right prompt is drawn in what the left prompt leaves on** besides
+  its foreground, bold or a background: its color is printed before the
+  reset that ends the prompt's. The frame draws it in its own color.
+  `only_the_streaming_painter_draws_the_right_prompt_in_what_the_left_prompt_leaves_open`
+  and the two tests after it.
+- **A style a drawn buffer turned on in a line above the screen is lost**:
+  the lines above are cut out of the text, the escape with them.
+  `only_the_frame_keeps_a_style_a_drawn_buffer_opened_in_a_line_above_the_screen`.
+- **The first continuation shown of a buffer taller than the screen has
+  no color**, for the same reason.
+  `only_the_frame_colors_the_first_continuation_of_a_buffer_taller_than_the_screen`.
 
 Found with the right prompt, each pinned per painter in
 `screen_tests.rs` under "Where the painters differ on the right prompt".
@@ -543,11 +679,18 @@ twice if the engine stops handing over the bare buffer.
 3. Done (P3): source tags, exact buffer indices, clicks through the frame.
 4. Regions, one `frame_can_paint` condition each, each first as a
    `both_painters_through_the_frame` case. Done: status line and footer
-   (P5), right prompt (P6), semantic markers (P8). Left: menus and menu
-   clicks (P7). Menus keep returning their painted strings through the
-   `Menu` trait; the frame lays those out as rows. A click on a menu still
-   goes through the `RenderSnapshot`, since a paint with a menu is a
-   streaming paint. For P7:
+   (P5), right prompt (P6), semantic markers (P8), and the style per cell
+   that menus need. Left: menus and menu clicks (P7). Menus keep returning
+   their painted strings through the `Menu` trait. The frame lays one out
+   as a sub-frame, by a builder of its own as the right prompt is, so its
+   styles are its own, and composites it as runs of cells per row: a
+   block of rows below the buffer, or anchored at a column. `Row::aside`
+   is the first such run and the shape to generalize: a column, cells,
+   and a place in the write order. With the style in the cell a run can
+   sit over or beside styled text, and the writer already ends each run
+   in the default style. A click on a menu still goes through the
+   `RenderSnapshot`, since a paint with a menu is a streaming paint. For
+   P7:
    - The viewport has to keep menu rows on screen, see "Settled along the
      way".
    - A menu is the only way left to make a paint fall back, and the tests
@@ -560,8 +703,10 @@ twice if the engine stops handing over the bare buffer.
 5. Delete the streaming painter and the switch, `with_frame_painter`
    included, in one go.
 
-`CellStyle` and the row diff come after this PR: the streaming painter
-redraws in full too, so neither is parity.
+The row diff comes after this PR: the streaming painter redraws in full
+too, so it is not parity. `CellStyle` is what it will compare, and a
+rewritten run of cells can start anywhere on a row now, since no cell
+depends on what was written before it.
 
 ## Open
 
@@ -590,9 +735,15 @@ redraws in full too, so neither is parity.
   streaming painter's estimate, also for a frame paint. Where the estimate
   is a row short (an empty last line) the frame may give up a footer the
   engine thought had room.
-- A row whose cells leave a background color open is cleared to its end
-  in that color by `write_frame`. True of the prompt before, and now of a
-  status line of several lines styled across its line break.
+- A style the hint leaves on reaches the status line, in both painters.
+  Kept for parity, see "Where a style ends". v1 started the block plain.
+- Styles a host put into its strings are sent with coloring off and on
+  `TERM=dumb`, as before. Whether to strip them is undecided.
+- An SGR sequence that resets in the middle (`ESC[1;0;31m`) is appended
+  like any other. Right on screen, since the whole run of sequences is
+  replayed, but the style does not compare equal to plain red.
+- A style that never resets grows by every sequence, and each row sends
+  all of it again. Not seen in a real prompt.
 - `Room` has no doc of its own; `make_room`'s covers both fields.
 - **Prompt scroll over ssh to Windows: fix committed, not yet confirmed.**
   Daren's recording (macOS, `ssh` to Windows, nu 0.117.1, two-row prompt
@@ -656,8 +807,8 @@ merge of `upstream/main` (`9c4fb60`) and what came after it, the switch
 (`f12dfc9`), `begin_paint` (`12bd324`), the tabs (`a4ef1bc`), P3
 (`9524789`, `c893b56`, `9187fa7`), P5 (`67a8727`, `532c2c4`), the region
 map (`513364c`), the two fixes after it (the two commits up to `9123fe9`), P6
-(`553db3b`, `4ea3bcb`), P8 (`a76fa07`, `52f7c17`) and the updates of the
-handoff. They sit on top of what the fork has, so a plain
+(`553db3b`, `4ea3bcb`), P8 (`a76fa07`, `52f7c17`), the styles (`1daaa0c`,
+`1017b1f`, `58c3d67`, `7015e1f`) and the updates of the handoff. They sit on top of what the fork has, so a plain
 `git push origin feat/frame-painter-v2` does it, no force.
 
 `c2e1e42` is this branch's own copy of the OSC 133 fix. #1352 carries the
