@@ -10867,4 +10867,106 @@ mod tests {
             )
         }
     }
+
+    /// An engine with a [`crate::PanelMenu`] over [`FixedWords`], `line` typed,
+    /// painted on a 40 by 12 screen by the frame painter or the streaming one.
+    fn engine_with_panel_menu(line: &str, frame: bool) -> Reedline {
+        let mut rl = Reedline::create()
+            .with_ansi_colors(false)
+            .with_completer(Box::new(FixedWords))
+            .with_quick_completions(false)
+            .with_partial_completions(false)
+            .with_menu(ReedlineMenu::EngineCompleter(Box::new(
+                crate::PanelMenu::default()
+                    .with_name("completion_menu")
+                    .with_max_rows(4),
+            )));
+        rl.painter = Painter::new(W::screen(40, 12));
+        rl.painter.set_frame_mode(frame);
+        rl.painter.handle_resize(40, 12);
+        rl.painter.force_prompt_anchored_for_test(0);
+        rl.run_edit_commands(&[EditCommand::InsertString(line.into())]);
+        rl
+    }
+
+    /// The panel opens under the line on either painter, its first row
+    /// selected, and the menu keys move the selection.
+    #[rstest]
+    fn the_panel_menu_draws_under_the_line(#[values(false, true)] frame: bool) {
+        let prompt = DefaultPrompt::new(
+            crate::DefaultPromptSegment::Basic("p".into()),
+            crate::DefaultPromptSegment::Empty,
+        );
+        let mut rl = engine_with_panel_menu("cd ", frame);
+        rl.handle_event(&prompt, ReedlineEvent::Menu("completion_menu".into()))
+            .unwrap();
+        rl.repaint(&prompt).unwrap();
+        let rows = rl.painter.screen_rows_for_test();
+        assert!(rows[0].starts_with("p"), "{rows:?}");
+        assert!(rows[1].trim_start().starts_with("> alpha"), "{rows:?}");
+        assert!(rows[2].trim_start().starts_with("bravo"), "{rows:?}");
+
+        rl.handle_event(&prompt, ReedlineEvent::MenuNext).unwrap();
+        rl.repaint(&prompt).unwrap();
+        let rows = rl.painter.screen_rows_for_test();
+        assert!(rows[2].trim_start().starts_with("> bravo"), "{rows:?}");
+
+        rl.handle_event(&prompt, ReedlineEvent::Enter).unwrap();
+        assert_eq!(rl.current_buffer_contents(), "cd bravo");
+    }
+
+    /// A row selector typed under the open panel picks its row, and taking it
+    /// replaces the word and the selector (nushell/nushell#19477).
+    #[test]
+    fn a_row_selector_picks_from_the_panel_menu() {
+        let prompt = DefaultPrompt::default();
+        let mut rl = engine_with_panel_menu("cd ", true);
+        rl.handle_event(&prompt, ReedlineEvent::Menu("completion_menu".into()))
+            .unwrap();
+        for c in "!2".chars() {
+            rl.handle_event(
+                &prompt,
+                ReedlineEvent::Edit(vec![EditCommand::InsertChar(c)]),
+            )
+            .unwrap();
+            rl.repaint(&prompt).unwrap();
+        }
+        assert!(menu_is_active(&rl));
+        assert_eq!(rl.menus[0].get_values().len(), 4, "the list stays");
+
+        rl.handle_event(&prompt, ReedlineEvent::Enter).unwrap();
+        assert_eq!(rl.current_buffer_contents(), "cd charlie");
+    }
+
+    /// A click on a row of the open panel selects that row, on either painter,
+    /// as it does in the other menus, and Enter takes it.
+    #[rstest]
+    fn a_click_selects_the_panel_row_under_it(#[values(false, true)] frame: bool) {
+        let prompt = DefaultPrompt::default();
+        let mut rl = engine_with_panel_menu("cd ", frame).with_mouse_click(MouseClickMode::Enabled);
+        rl.handle_event(&prompt, ReedlineEvent::Menu("completion_menu".into()))
+            .unwrap();
+        rl.repaint(&prompt).unwrap();
+        let rows = rl.painter.screen_rows_for_test();
+        let row = rows
+            .iter()
+            .position(|row| row.trim_start().starts_with("charlie"))
+            .expect("charlie drawn");
+
+        rl.handle_event(
+            &prompt,
+            ReedlineEvent::Mouse {
+                column: 6,
+                row: u16::try_from(row).unwrap(),
+                button: MouseButton::Left,
+            },
+        )
+        .unwrap();
+        rl.repaint(&prompt).unwrap();
+        let rows = rl.painter.screen_rows_for_test();
+        assert!(rows[row].trim_start().starts_with("> charlie"), "{rows:?}");
+
+        rl.handle_event(&prompt, ReedlineEvent::Enter).unwrap();
+        assert_eq!(rl.current_buffer_contents(), "cd charlie");
+    }
 }

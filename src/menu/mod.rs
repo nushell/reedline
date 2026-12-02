@@ -3,6 +3,7 @@ mod description_menu;
 mod ide_menu;
 mod list_menu;
 pub mod menu_functions;
+mod panel_menu;
 
 use crate::core_editor::Editor;
 use crate::History;
@@ -15,6 +16,7 @@ pub use ide_menu::IdeMenu;
 pub use list_menu::DescriptionPosition;
 pub use list_menu::ListMenu;
 use nu_ansi_term::{Color, Style};
+pub use panel_menu::PanelMenu;
 
 /// Struct to store the menu style
 pub struct MenuTextStyle {
