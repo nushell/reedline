@@ -631,6 +631,52 @@ fn status_line_draws_below_the_buffer(#[values(Engine::Streaming, Engine::Frame)
     assert_eq!(session.screen.cursor(), (5, 1));
 }
 
+/// The prompt footer goes on the rows under the status line, and on its own
+/// without one.
+#[rstest]
+#[case::under_the_status_line("status", "f1\nf2", &["> pwd", "status", "f1", "f2", ""])]
+#[case::without_a_status_line("", "f1", &["> pwd", "f1", ""])]
+fn footer_draws_below_the_status_line(
+    #[values(Engine::Streaming, Engine::Frame)] engine: Engine,
+    #[case] status: &str,
+    #[case] footer: &str,
+    #[case] rows: &[&str],
+) {
+    let mut session = Session::new(engine, 20, 8, 1);
+
+    session.paint_with_footer(
+        &FixedPrompt::new("> ", ""),
+        "pwd",
+        "",
+        status,
+        footer,
+        None,
+        false,
+    );
+
+    assert_eq!(session.screen.rows()[1..1 + rows.len()], *rows);
+    assert_eq!(session.screen.cursor(), (5, 1));
+}
+
+/// With room for the status line and not for the footer as well, the status
+/// line keeps it and the footer gives way.
+#[rstest]
+fn footer_gives_way_to_the_status_line(#[values(Engine::Streaming, Engine::Frame)] engine: Engine) {
+    let mut session = Session::new(engine, 20, 3, 0);
+
+    session.paint_with_footer(
+        &FixedPrompt::new("> ", ""),
+        "pwd",
+        "",
+        "status",
+        "footer",
+        None,
+        false,
+    );
+
+    assert_eq!(session.screen.rows(), ["> pwd", "status", ""]);
+}
+
 #[rstest]
 fn status_line_follows_the_hint_and_a_wrapped_buffer(
     #[values(Engine::Streaming, Engine::Frame)] engine: Engine,

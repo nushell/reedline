@@ -1303,6 +1303,7 @@ impl Painter {
                 use_ansi_coloring,
                 cursor_config,
                 reserved_status_rows,
+                reserved_footer_rows,
             );
         }
 
@@ -1461,8 +1462,11 @@ impl Painter {
     /// from the anchor. The prelude and the synchronized-update bracket are
     /// [`Painter::repaint_buffer`]'s; only the drawing differs. See [`frame`].
     ///
-    /// `reserved_status_rows` is what the engine set aside for the status
-    /// line through [`Painter::reserve_status_rows`]; 0 draws none.
+    /// `reserved_status_rows` and `reserved_footer_rows` are what the engine
+    /// set aside for the status line and the prompt footer through
+    /// [`Painter::reserve_status_and_footer_rows`]; 0 draws none. Both go on
+    /// the rows below the buffer, the footer under the status line, and the
+    /// footer gives way first when the screen has no room for them.
     #[allow(clippy::too_many_arguments)]
     fn repaint_frame(
         &mut self,
@@ -1473,6 +1477,7 @@ impl Painter {
         use_ansi_coloring: bool,
         cursor_config: &Option<CursorConfig>,
         reserved_status_rows: u16,
+        reserved_footer_rows: u16,
     ) -> Result<()> {
         self.stdout.queue(SetAttribute(Attribute::Reset))?;
         self.hide_cursor()?;
@@ -1504,13 +1509,24 @@ impl Painter {
             colors,
             markers,
             menu: None,
-            status: if reserved_status_rows > 0 {
-                &lines.status
-            } else {
-                ""
-            },
+            status: "",
             width,
         };
+        // The status line, the footer under it, and what is left of them as
+        // they give way to the buffer and a menu: the footer first.
+        let with_status = reserved_status_rows > 0;
+        let status_and_footer = lines.status_block(reserved_footer_rows > 0);
+        let status_alone = lines.status_block(false);
+        let mut blocks: Vec<&str> = Vec::new();
+        if with_status || reserved_footer_rows > 0 {
+            blocks.push(&status_and_footer);
+        }
+        if with_status && *status_alone != *status_and_footer {
+            blocks.push(&status_alone);
+        }
+        blocks.push("");
+        let mut blocks = blocks.into_iter();
+        input.status = blocks.next().unwrap_or_default();
         let mut frame = frame::layout(&input);
 
         // The rows before the cursor do not depend on the status line or the
@@ -1545,8 +1561,8 @@ impl Painter {
         let height = self.screen_height();
         // The status line gives way to the buffer: a block that only fits on
         // the screen without it is drawn without it, as `status_room` demands.
-        if frame.status_rows > 0 && frame.height() >= height {
-            input.status = "";
+        while frame.status_rows > 0 && frame.height() >= height {
+            input.status = blocks.next().unwrap_or_default();
             frame = frame::layout(&input);
         }
         let menu_text;
@@ -1562,9 +1578,10 @@ impl Painter {
             menu_text = menu.menu_string(available, use_ansi_coloring);
             input.menu = Some(menu_text.trim_end_matches('\n'));
             frame = frame::layout(&input);
-            // A menu that could not shrink enough takes the status rows back.
-            if frame.status_rows > 0 && frame.height() >= height {
-                input.status = "";
+            // A menu that could not shrink enough takes the status rows back,
+            // the footer's first.
+            while frame.status_rows > 0 && frame.height() >= height {
+                input.status = blocks.next().unwrap_or_default();
                 frame = frame::layout(&input);
             }
         }
