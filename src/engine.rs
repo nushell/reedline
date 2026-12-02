@@ -549,6 +549,20 @@ fn invalidate_anchor_if_host_completer_runs(menu: &ReedlineMenu, painter: &mut P
     }
 }
 
+/// Whether `events` are many enough to be an unbracketed paste, which is then
+/// read on to its end. Resize and mouse events do not count: a resize alone,
+/// or a flick of the wheel, is no paste, and waiting for more input after one
+/// only delays the redraw it asks for. A resize during a paste still leaves
+/// the paste's own events to count.
+fn looks_like_paste(events: &[Event]) -> bool {
+    events
+        .iter()
+        .filter(|event| !matches!(event, Event::Resize(_, _) | Event::Mouse(_)))
+        .take(EVENTS_THRESHOLD + 1)
+        .count()
+        > EVENTS_THRESHOLD
+}
+
 /// The char a key event contributes to a paste burst: a char press under the
 /// modifiers that type text, AltGr's Ctrl-Alt included, since ConPTY reports
 /// a pasted `@` or `{` on such layouts that way.
@@ -1546,11 +1560,9 @@ impl Reedline {
                     events.push(crossterm::event::read()?);
                 }
 
-                // If we believe there's text pasting or resizing going on, batch
-                // more events at the cost of a slight delay.
-                if events.len() > EVENTS_THRESHOLD
-                    || events.iter().any(|e| matches!(e, Event::Resize(_, _)))
-                {
+                // If we believe there's text pasting going on, batch more
+                // events at the cost of a slight delay.
+                if looks_like_paste(&events) {
                     while !Self::line_input_completed(&events) && event::poll(POLL_WAIT)? {
                         events.push(crossterm::event::read()?);
                     }
@@ -10950,5 +10962,28 @@ mod tests {
         let _file = EditorFile::create(&path, "buffer").unwrap();
         assert!(!fs::symlink_metadata(&path).unwrap().is_symlink());
         assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
+    }
+
+    /// Only a batch of many input events reads on for the rest of a paste. A
+    /// resize used to count as one by itself, which held every redraw it asked
+    /// for back by the paste wait.
+    #[rstest]
+    #[case::a_resize_alone(vec![Event::Resize(80, 24)], false)]
+    #[case::resizes_only(vec![Event::Resize(80, 24); EVENTS_THRESHOLD + 5], false)]
+    #[case::a_few_keys_and_a_resize(
+        vec![Event::Key(ch('a')), Event::Resize(80, 24), Event::Key(ch('b'))],
+        false
+    )]
+    #[case::a_paste(vec![Event::Key(ch('a')); EVENTS_THRESHOLD + 1], true)]
+    #[case::just_short_of_a_paste(vec![Event::Key(ch('a')); EVENTS_THRESHOLD], false)]
+    fn only_many_input_events_look_like_a_paste(#[case] events: Vec<Event>, #[case] paste: bool) {
+        assert_eq!(looks_like_paste(&events), paste);
+    }
+
+    #[test]
+    fn a_resize_during_a_paste_still_reads_on() {
+        let mut events = vec![Event::Key(ch('a')); EVENTS_THRESHOLD + 1];
+        events.insert(3, Event::Resize(100, 30));
+        assert!(looks_like_paste(&events));
     }
 }
