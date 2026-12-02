@@ -49,11 +49,19 @@ impl CellStyle {
     /// knowing what they are, so leaving a style that has any means a
     /// reset, and then all of the new one's sequences.
     ///
+    /// Unless the new style only adds to this one. Sequences are appended
+    /// until a reset, so the style of the next cell often starts with all
+    /// of this one's, and the terminal is one step short of it: what was
+    /// added is all it needs. Without this a prompt that changes color per
+    /// path segment and never resets sends every earlier color again at
+    /// each change.
+    ///
     /// ```text
     /// plain -> red          ESC[31m
     /// red   -> red          nothing
     /// red   -> plain        ESC[0m
     /// red   -> bold blue    ESC[0m ESC[1m ESC[34m
+    /// bold  -> bold, red    ESC[31m
     /// ```
     pub(super) fn write_change_to(&self, to: &CellStyle, out: &mut String) {
         if self.link != to.link {
@@ -64,10 +72,15 @@ impl CellStyle {
             });
         }
         if self.sgr != to.sgr {
-            if !self.sgr.is_empty() {
-                out.push_str(SGR_RESET);
+            // A sequence ends in its only `m`, so a style that starts with
+            // this one's text starts with its sequences, whole.
+            match to.sgr.strip_prefix(&*self.sgr) {
+                Some(added) => out.push_str(added),
+                None => {
+                    out.push_str(SGR_RESET);
+                    out.push_str(&to.sgr);
+                }
             }
-            out.push_str(&to.sgr);
         }
     }
 }
