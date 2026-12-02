@@ -4,6 +4,7 @@ mod click;
 mod grid;
 mod layout;
 mod map;
+mod style;
 #[cfg(test)]
 mod tests;
 mod token;
