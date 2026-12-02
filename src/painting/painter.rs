@@ -775,6 +775,18 @@ impl Painter {
         painted.frame.index_at(column, frame_row)
     }
 
+    /// The row of the menu the last frame paint drew at screen `row`, and how
+    /// many rows of the menu it drew, for click mapping. `None` when the
+    /// streaming painter drew, no menu was drawn, or `row` is not one of its.
+    pub(crate) fn frame_menu_row_at(&self, row: u16) -> Option<(u16, u16)> {
+        let painted = self.last_frame.as_ref()?;
+        let menu_start = painted.frame.menu_row?;
+        let menu_row = painted.frame_row(row)?.checked_sub(menu_start)?;
+        let shown_end = painted.top.saturating_add(painted.visible);
+        let menu_rows = shown_end.saturating_sub(menu_start.max(painted.top));
+        (menu_row < menu_rows).then_some((menu_row, menu_rows))
+    }
+
     /// Paint through the frame painter (`true`) or the streaming one
     /// (`false`), whatever `REEDLINE_FRAME_PAINTER` said.
     ///

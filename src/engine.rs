@@ -2541,6 +2541,16 @@ impl Reedline {
                 return Ok(());
             }
         }
+        // The frame records where it drew the menu; a click there selects the
+        // entry under it without the snapshot, which only knows the streaming
+        // painter's layout.
+        if self.menus.iter().any(|m| m.is_active()) {
+            if let Some((menu_row, menu_rows)) = self.painter.frame_menu_row_at(row) {
+                let terminal_columns = self.painter.screen_width();
+                self.accept_menu_click(column, menu_row, terminal_columns, menu_rows);
+                return Ok(());
+            }
+        }
         let snapshot = match &self.last_render_snapshot {
             Some(snapshot) => snapshot,
             None => return Ok(()),
@@ -10783,6 +10793,78 @@ mod tests {
                 paint.contains(visible),
                 "{key:?} did not paint {visible:?}: {paint:?}"
             );
+        }
+    }
+
+    /// A click on a menu the frame painter drew selects the entry under it,
+    /// as on the streaming painter: the frame records where the menu went.
+    #[rstest]
+    fn a_click_on_a_frame_menu_selects_the_entry_under_it(#[values(false, true)] frame: bool) {
+        let prompt = DefaultPrompt::new(
+            crate::DefaultPromptSegment::Basic("p".into()),
+            crate::DefaultPromptSegment::Empty,
+        );
+        let mut rl = Reedline::create()
+            .with_ansi_colors(false)
+            .with_mouse_click(MouseClickMode::Enabled)
+            .with_completer(Box::new(FixedWords))
+            .with_quick_completions(false)
+            .with_partial_completions(false)
+            .with_menu(ReedlineMenu::EngineCompleter(Box::new(
+                ColumnarMenu::default()
+                    .with_name("completion_menu")
+                    .with_columns(1),
+            )));
+        rl.painter = Painter::new(W::screen(40, 12));
+        rl.painter.set_frame_mode(frame);
+        rl.painter.handle_resize(40, 12);
+        rl.painter.force_prompt_anchored_for_test(0);
+        rl.run_edit_commands(&[EditCommand::InsertString("cd ".into())]);
+        rl.handle_event(&prompt, ReedlineEvent::Menu("completion_menu".into()))
+            .unwrap();
+        rl.repaint(&prompt).unwrap();
+        let rows = rl.painter.screen_rows_for_test();
+        let row = rows
+            .iter()
+            .position(|row| row.trim_start().starts_with("charlie"))
+            .expect("charlie drawn");
+
+        rl.handle_event(
+            &prompt,
+            ReedlineEvent::Mouse {
+                column: 1,
+                row: u16::try_from(row).unwrap(),
+                button: MouseButton::Left,
+            },
+        )
+        .unwrap();
+        // As the input loop does after each batch.
+        rl.repaint(&prompt).unwrap();
+        rl.handle_event(&prompt, ReedlineEvent::Enter).unwrap();
+
+        assert_eq!(rl.current_buffer_contents(), "cd charlie", "{rows:?}");
+    }
+
+    /// Answers the words starting with the one before the cursor, which they
+    /// replace.
+    struct FixedWords;
+
+    impl Completer for FixedWords {
+        fn complete(&mut self, line: &str, pos: usize) -> CompletionResult {
+            let before = &line[..pos];
+            let start = before.rfind(' ').map_or(0, |space| space + 1);
+            let word = &before[start..];
+            CompletionResult::fresh(
+                ["alpha", "bravo", "charlie", "delta"]
+                    .iter()
+                    .filter(|value| value.starts_with(word))
+                    .map(|value| Suggestion {
+                        value: (*value).to_string(),
+                        span: Span::new(start, pos),
+                        ..Suggestion::default()
+                    })
+                    .collect::<Vec<_>>(),
+            )
         }
     }
 }
