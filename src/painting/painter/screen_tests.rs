@@ -2487,9 +2487,9 @@ fn a_color_of_the_first_prompt_row_holds_on_the_second_until_it_is_ended(
 
 /// A background still open where a row of the prompt ends. The streaming
 /// painter goes to the next row with a line break, which colors nothing.
-/// The frame clears the rest of the row while the background is on.
+/// The frame clears the rest of the row, and has the style off by then.
 #[test]
-fn only_the_frame_carries_an_open_background_into_the_rest_of_a_prompt_row() {
+fn a_background_open_at_the_end_of_a_prompt_row_stays_off_the_rest_of_the_row() {
     let prompt = FixedPrompt::new("\x1b[44mdir\nmore ", "> ");
     let paint = Colored {
         before: "ls",
@@ -2498,13 +2498,12 @@ fn only_the_frame_carries_an_open_background_into_the_rest_of_a_prompt_row() {
 
     let [streaming, frame] = styles_of_a_paint((20, 6), &prompt, paint);
 
-    let second_row = "{bright_green on blue}more {bright_cyan on blue}> {}ls";
-    assert_eq!(streaming, ["{bright_green on blue}dir", second_row]);
+    assert_eq!(frame, streaming);
     assert_eq!(
         frame,
         [
-            "{bright_green on blue}dir{on blue}                 ",
-            second_row
+            "{bright_green on blue}dir",
+            "{bright_green on blue}more {bright_cyan on blue}> {}ls"
         ]
     );
 }
@@ -2577,11 +2576,11 @@ fn a_style_the_buffer_leaves_open_reaches_the_hint_through_both_painters() {
 
 /// A background the last text of the block leaves open. The streaming
 /// painter clears nothing after it. The frame clears the rest of the row
-/// and the rows below while the background is on.
+/// and the rows below, in no style: the screen is not filled with it.
 #[rstest::rstest]
 #[case::by_the_buffer("\x1b[41mab", "", "{bright_cyan}> {on red}ab")]
 #[case::by_the_hint("ab", "\x1b[41m -l", "{bright_cyan}> {}ab{on red} -l")]
-fn only_the_frame_fills_the_screen_below_with_a_background_left_open(
+fn a_background_left_open_by_the_last_text_stays_off_the_screen_below(
     #[case] before: &str,
     #[case] hint: &str,
     #[case] row: &str,
@@ -2595,10 +2594,8 @@ fn only_the_frame_fills_the_screen_below_with_a_background_left_open(
 
     let [streaming, frame] = styles_of_a_paint((10, 3), &prompt, paint);
 
-    assert_eq!(streaming, [row]);
-    let filled = "{on red}          ";
-    let rest_of_the_row = " ".repeat(10 - 2 - before.len().min(2) - hint.len().min(3));
-    assert_eq!(frame, [&format!("{row}{rest_of_the_row}"), filled, filled]);
+    assert_eq!(frame, streaming);
+    assert_eq!(frame, [row]);
 }
 
 #[test]
@@ -2657,11 +2654,10 @@ fn only_the_streaming_painter_takes_a_style_the_status_line_leaves_open_into_the
     assert_eq!(frame, ["{bright_cyan}> {}ls", "{red}error", "plain"]);
 }
 
-/// A status line of two lines with a background open over its line break.
-/// The frame clears the rest of the first row in it, and not of the
-/// second, which ends in the reset.
+/// A status line of two lines with a background open over its line break:
+/// on the text of both rows and on the rest of neither.
 #[test]
-fn only_the_frame_carries_an_open_background_into_the_rest_of_a_status_row() {
+fn a_background_open_over_the_line_break_of_a_status_line_stays_off_the_rest_of_the_row() {
     let prompt = FixedPrompt::new("", "> ");
     let paint = Colored {
         before: "ls",
@@ -2671,13 +2667,10 @@ fn only_the_frame_carries_an_open_background_into_the_rest_of_a_status_row() {
 
     let [streaming, frame] = styles_of_a_paint((10, 6), &prompt, paint);
 
-    assert_eq!(
-        streaming,
-        ["{bright_cyan}> {}ls", "{on red}error", "{on red}help"]
-    );
+    assert_eq!(frame, streaming);
     assert_eq!(
         frame,
-        ["{bright_cyan}> {}ls", "{on red}error     ", "{on red}help"]
+        ["{bright_cyan}> {}ls", "{on red}error", "{on red}help"]
     );
 }
 
@@ -2707,8 +2700,8 @@ fn the_right_prompt_shows_in_its_color(#[case] right: &'static str, #[case] draw
 
 /// The streaming painter prints the right prompt before it resets the
 /// style of the left one, so whatever the left prompt leaves open besides
-/// its foreground shows on the right prompt. The frame writes the right
-/// prompt after the indicator's reset, in its own color alone.
+/// its foreground shows on the right prompt. In the frame the right prompt
+/// has cells of its own, in its own color alone.
 #[rstest::rstest]
 #[case::bold("\x1b[1m~ ", "bold ", "bold ", "")]
 #[case::a_background("\x1b[44m~ ", "", "", " on blue")]
@@ -2761,12 +2754,12 @@ fn only_the_streaming_painter_draws_a_right_prompt_on_the_last_row_in_the_left_p
     );
 }
 
-/// The right prompt on the first of two prompt rows. The frame writes it
-/// in row order, between the two rows of the left prompt: it is drawn in
-/// what the first row left open, and its reset ends that for the second
-/// row, whose indicator is no longer bold.
+/// The right prompt on the first of two prompt rows, which the frame
+/// writes between the two rows of the left prompt. It is beside styled
+/// text and neither takes the other's style: the right prompt is not bold,
+/// and the second row of the prompt still is.
 #[test]
-fn a_right_prompt_above_the_last_prompt_row_ends_the_left_prompts_style_in_the_frame() {
+fn a_right_prompt_above_the_last_prompt_row_leaves_the_left_prompt_its_style() {
     let prompt = FixedPrompt::new("\x1b[1mdir\n", "> ").with_right("RIGHT", false);
     let paint = Colored {
         before: "ls",
@@ -2775,17 +2768,29 @@ fn a_right_prompt_above_the_last_prompt_row_ends_the_left_prompts_style_in_the_f
 
     let [streaming, frame] = styles_of_a_paint((20, 6), &prompt, paint);
 
-    let first_row = "{bold bright_green}dir{}            {bold purple}RIGHT";
-    assert_eq!(streaming, [first_row, "{bold bright_cyan}> {}ls"]);
-    assert_eq!(frame, [first_row, "{bright_cyan}> {}ls"]);
+    let second_row = "{bold bright_cyan}> {}ls";
+    assert_eq!(
+        streaming,
+        [
+            "{bold bright_green}dir{}            {bold purple}RIGHT",
+            second_row
+        ]
+    );
+    assert_eq!(
+        frame,
+        [
+            "{bold bright_green}dir{}            {purple}RIGHT",
+            second_row
+        ]
+    );
 }
 
 /// A prompt of three rows on a screen of three, so its first row, where
 /// the prompt's color is turned on, is above the screen. The streaming
-/// painter sends the color ahead of the rows it does print. The frame
-/// skips it with the row.
+/// painter sends the color ahead of the rows it does print. The frame has
+/// it in the cells of every row.
 #[test]
-fn only_the_streaming_painter_keeps_a_color_the_prompt_opened_above_the_screen() {
+fn a_color_the_prompt_opened_above_the_screen_is_on_the_rows_shown() {
     let prompt = FixedPrompt::new("a\nb\n", "> ");
     let paint = Colored {
         before: "1\n2",
@@ -2794,14 +2799,14 @@ fn only_the_streaming_painter_keeps_a_color_the_prompt_opened_above_the_screen()
 
     let [streaming, frame] = styles_of_a_paint((10, 3), &prompt, paint);
 
-    assert_eq!(streaming, ["{bright_green}b", "{bright_cyan}> {}1", "2"]);
-    assert_eq!(frame, ["b", "{bright_cyan}> {}1", "2"]);
+    assert_eq!(frame, streaming);
+    assert_eq!(frame, ["{bright_green}b", "{bright_cyan}> {}1", "2"]);
 }
 
 /// One styled line that wraps onto more rows than the screen has. Its
 /// style is turned on at its start, on a row above the screen.
 #[test]
-fn only_the_streaming_painter_keeps_the_style_of_a_wrapped_line_that_starts_above_the_screen() {
+fn a_wrapped_line_that_starts_above_the_screen_keeps_its_style() {
     let prompt = FixedPrompt::new("", "> ");
     let paint = Colored {
         before: "\x1b[31m0123456789abcdefghijklmnopqrstuvwxyz\x1b[0m",
@@ -2810,17 +2815,19 @@ fn only_the_streaming_painter_keeps_the_style_of_a_wrapped_line_that_starts_abov
 
     let [streaming, frame] = styles_of_a_paint((10, 3), &prompt, paint);
 
+    assert_eq!(frame, streaming);
     assert_eq!(
-        streaming,
+        frame,
         ["{red}89abcdefgh", "{red}ijklmnopqr", "{red}stuvwxyz"]
     );
-    assert_eq!(frame, ["89abcdefgh", "ijklmnopqr", "stuvwxyz"]);
 }
 
 /// A style turned on in a line above the screen and still on in the lines
-/// shown. Both painters skip the escape with its line.
+/// shown, in a buffer that arrives drawn. The streaming painter cuts the
+/// lines above the screen out of the text, the escape with them. The
+/// frame has the style in the cells.
 #[test]
-fn a_style_of_a_drawn_buffer_opened_in_a_line_above_the_screen_is_lost_by_both_painters() {
+fn only_the_frame_keeps_a_style_a_drawn_buffer_opened_in_a_line_above_the_screen() {
     let prompt = FixedPrompt::new("", "> ");
     let paint = Colored {
         before: "\x1b[31m1\n2\n3\n4\n5\x1b[0m",
@@ -2829,8 +2836,8 @@ fn a_style_of_a_drawn_buffer_opened_in_a_line_above_the_screen_is_lost_by_both_p
 
     let [streaming, frame] = styles_of_a_paint((10, 3), &prompt, paint);
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame, ["3", "4", "5"]);
+    assert_eq!(streaming, ["3", "4", "5"]);
+    assert_eq!(frame, ["{red}3", "{red}4", "{red}5"]);
 }
 
 /// The exit path prints the text after the cursor again and puts the right

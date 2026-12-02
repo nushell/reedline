@@ -3,7 +3,7 @@
 //! plain arithmetic, tested as such at the end.
 
 use crate::painting::frame::grid::Frame;
-use crate::painting::frame::layout::{layout, BufferText, LayoutInput};
+use crate::painting::frame::layout::{layout, BufferText, LayoutInput, Span};
 use crate::painting::frame::write::{make_room, write_frame, Room};
 use crate::painting::test_screen::TestScreen;
 use pretty_assertions::assert_eq;
@@ -187,6 +187,177 @@ fn the_right_prompt_is_written_between_the_prompt_and_the_buffer() {
     assert!(place("> ") < place("RIGHT"), "{out:?}");
     // Back to column 2 of the row, 1-based in the sequence, then the buffer.
     assert!(out.contains("RIGHT\x1b[1;3Hls"), "{out:?}");
+}
+
+// Styles: what the writer sends for the styles the cells hold, to the
+// byte, and what a screen makes of it.
+
+/// What the writer sends for all of `frame` from the top row of a screen
+/// `width` columns wide and 3 rows tall.
+fn written(frame: &Frame, width: u16) -> String {
+    let mut out = Vec::new();
+    write_frame(frame, 0..frame.height(), 0, width, 3, &mut out).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+/// `text` as a run of the editor's text between `prefix` and a reset.
+fn run(prefix: &str, text: &str) -> Span {
+    Span {
+        prefix: prefix.into(),
+        text: text.into(),
+        suffix: "\x1b[0m".into(),
+        newline_shows: false,
+    }
+}
+
+/// A frame without a style is the moves, the text and the clears.
+#[test]
+fn a_plain_row_is_written_without_any_style() {
+    assert_eq!(
+        written(&frame("ab", "", 10), 10),
+        "\x1b[1;1H> ab\x1b[K\x1b[2;1H\x1b[J\x1b[1;5H"
+    );
+}
+
+/// Each cell is written after what takes the terminal to its style: a
+/// reset when a style ends, then the new one. A wide grapheme, the two
+/// cells of a caret form and the blank of a tab are cells like any other,
+/// and the cells that draw nothing, the end of the buffer here, send
+/// nothing. The row ends plain before it is cleared to its end.
+#[test]
+fn a_row_is_written_in_the_styles_of_its_cells_and_ends_plain_before_the_clear() {
+    let before = [
+        run("\x1b[1m", "a"),
+        run("\x1b[31m", "あ\x01"),
+        run("", "\tb"),
+    ];
+    let frame = layout(&LayoutInput {
+        indicator: "\x1b[96m> \x1b[0m",
+        before: BufferText::Spans(&before),
+        after: BufferText::Spans(&[]),
+        ..prompt_input("", "", 20)
+    });
+    assert_eq!(
+        written(&frame, 20),
+        concat!(
+            "\x1b[1;1H",
+            "\x1b[96m> ",
+            "\x1b[0m\x1b[1ma",
+            "\x1b[0m\x1b[31mあ^A",
+            "\x1b[0m b",
+            "\x1b[K",
+            "\x1b[2;1H\x1b[J",
+            "\x1b[1;10H"
+        )
+    );
+}
+
+/// A style still on at the end of a row is ended there, and turned on
+/// again for the row below. A row that fills the width is not cleared,
+/// and ends plain all the same.
+#[test]
+fn a_style_is_ended_on_every_row_and_started_again_on_the_next() {
+    let frame = frame("\x1b[41mabcd", "", 4);
+    assert_eq!(
+        written(&frame, 4),
+        concat!(
+            "\x1b[1;1H> \x1b[41mab\x1b[0m",
+            "\x1b[2;1H\x1b[41mcd\x1b[0m\x1b[K",
+            "\x1b[3;1H\x1b[J",
+            "\x1b[2;3H"
+        )
+    );
+}
+
+/// The right prompt is written from a move to its column, in its own
+/// style, and ends plain. The rest of the row is back in the style of its
+/// own cells after the move back, and plain before the gap is erased.
+#[test]
+fn an_aside_is_written_in_its_own_style_between_two_parts_of_a_styled_row() {
+    let frame = layout(&LayoutInput {
+        prompt_left: "\x1b[1m~ ",
+        indicator: "",
+        prompt_right: "\x1b[35mR\x1b[0m",
+        ..prompt_input("ls", "", 10)
+    });
+    assert_eq!(
+        written(&frame, 10),
+        concat!(
+            "\x1b[1;1H\x1b[1m~ ",
+            "\x1b[1;10H\x1b[0m\x1b[35mR\x1b[0m",
+            "\x1b[1;3H\x1b[1mls\x1b[0m",
+            "\x1b[5X",
+            "\x1b[2;1H\x1b[J",
+            "\x1b[1;5H"
+        )
+    );
+}
+
+/// A reset followed by the same style again changes nothing between the
+/// two cells, so nothing is sent between them.
+#[test]
+fn cells_of_one_style_are_written_without_a_change_between_them() {
+    let out = written(&frame("\x1b[32ma\x1b[0m\x1b[32mb", "", 10), 10);
+    assert!(out.contains("> \x1b[32mab\x1b[0m\x1b[K"), "{out:?}");
+}
+
+#[test]
+fn a_hyperlink_is_started_before_its_first_cell_and_ended_after_its_last() {
+    let out = written(&frame("\x1b]8;;http://x\x07a\x1b]8;;\x07b", "", 10), 10);
+    assert!(
+        out.contains("> \x1b]8;;http://x\x07a\x1b]8;;\x1b\\b\x1b[K"),
+        "{out:?}"
+    );
+}
+
+/// A sequence that is no style stays a cell and is sent where it was
+/// written, in the style in effect there.
+#[test]
+fn an_escape_that_is_no_style_is_sent_in_place_in_the_style_around_it() {
+    let out = written(&frame("\x1b[31ma\x1b]1337;x\x07b\x1b[0m", "", 10), 10);
+    assert!(
+        out.contains("> \x1b[31ma\x1b]1337;x\x07b\x1b[0m\x1b[K"),
+        "{out:?}"
+    );
+}
+
+/// The styled rows a `width` by 3 screen full of `x` shows once the rows
+/// of `frame` from `top` on are written over it.
+fn styled_screen(frame: &Frame, top: u16, width: u16) -> Vec<String> {
+    let filled = "x".repeat(usize::from(width) * 3);
+    screen(filled.as_bytes(), frame, top, 0, width, 3).styled_rows()
+}
+
+/// The rest of a row is cleared in no style, and so are the rows below
+/// the frame, whatever the last cell left on.
+#[test]
+fn a_background_left_on_is_not_carried_into_what_is_cleared() {
+    let frame = frame("\x1b[41mab", "", 10);
+    assert_eq!(styled_screen(&frame, 0, 10), ["> {on red}ab", "", ""]);
+}
+
+/// A row is drawn from its own cells: the style of the rows shown does
+/// not depend on a row above them having been written.
+#[test]
+fn a_style_turned_on_above_the_first_row_shown_is_on_the_rows_shown() {
+    let frame = lines("\x1b[31m1\n2\n3\n4\x1b[0m\n5", "", 10);
+    assert_eq!(styled_screen(&frame, 2, 10), ["{red}3", "{red}4", "5"]);
+}
+
+/// A right prompt beside styled text, on the first of two prompt rows:
+/// it is not in the left prompt's style, and the row below still is.
+#[test]
+fn an_aside_and_the_styled_text_beside_it_keep_their_own_styles() {
+    let frame = layout(&LayoutInput {
+        prompt_left: "\x1b[1mdir\nmore ",
+        indicator: "> \x1b[0m",
+        prompt_right: "\x1b[35mR\x1b[0m",
+        ..prompt_input("ls", "", 12)
+    });
+    assert_eq!(
+        styled_screen(&frame, 0, 12),
+        ["{bold}dir{}        {purple}R", "{bold}more > {}ls", ""]
+    );
 }
 
 /// How far the screen scrolls so `visible` rows fit from `anchor`, and

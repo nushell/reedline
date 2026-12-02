@@ -977,20 +977,21 @@ fn only_the_frame_colors_the_first_continuation_of_a_buffer_taller_than_the_scre
 
 /// One highlighted line that wraps onto more rows than the screen has. The
 /// run's style is turned on where the run starts, on a row above the
-/// screen, and the frame skips it with that row. The streaming painter
-/// prints the whole line and lets the terminal scroll.
+/// screen. The streaming painter prints the whole line and lets the
+/// terminal scroll. The frame draws the rows that fit, each cell in the
+/// style it holds.
 #[test]
-fn only_the_streaming_painter_keeps_the_style_of_a_highlighted_line_that_starts_above_the_screen() {
+fn a_highlighted_line_that_starts_above_the_screen_keeps_its_style_through_both_painters() {
     let line = "ab0123456789abcdefghijklmnopqrstuvwxy";
     let [streaming, frame] = styles_through_both((10, 3), &[2], line, line.len());
 
+    assert_eq!(frame, streaming);
     assert_eq!(
-        streaming,
+        frame,
         [
             "{blue on white}6789abcdef",
             "{blue on white}ghijklmnop",
             "{blue on white}qrstuvwxy"
         ]
     );
-    assert_eq!(frame, ["6789abcdef", "ghijklmnop", "qrstuvwxy"]);
 }

@@ -114,10 +114,33 @@ fn a_wide_grapheme_has_its_letter_on_both_columns() {
 
 /// An escape takes no column, so it shifts neither line above it. A second
 /// cell of no width before the same column goes on a line of its own, in
-/// the order the two are written: the end of the buffer, then the color
-/// the hint starts with.
+/// the order the two are written: the end of the buffer, then the escape
+/// the hint starts with. Only an escape that sets no style is such a
+/// cell, here one that names the window.
 #[test]
 fn cells_of_no_width_before_one_column_stack() {
+    let map = mapped("a", |input| {
+        input.prompt_left = "";
+        input.indicator = "\x1b]0;i\x07>";
+        input.hint = "\x1b]0;h\x07h";
+    });
+    assert_eq!(
+        map,
+        region_map_of(
+            "
+             0 |>ah|
+               |IBH|
+               |^ $|
+               |  ^|
+            "
+        )
+    );
+}
+
+/// A style is no cell, so the map shows nothing of it: the cells drawn in
+/// it are on the lines they would be on without.
+#[test]
+fn a_style_shows_on_no_line() {
     let map = mapped("a", |input| {
         input.prompt_left = "";
         input.indicator = "\x1b[1m>\x1b[0m";
@@ -129,8 +152,7 @@ fn cells_of_no_width_before_one_column_stack() {
             "
              0 |>ah|
                |IBH|
-               |^^$^|
-               |  ^|
+               |  $|
             "
         )
     );
@@ -147,7 +169,7 @@ fn the_gap_before_the_right_prompt_is_dots() {
             "
              0 |~ > ab 12:00|
                |PPIIBB.RRRRR|
-               |      $^    ^|
+               |      $|
             "
         )
     );

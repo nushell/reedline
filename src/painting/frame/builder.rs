@@ -101,7 +101,8 @@ impl Builder {
 
     /// Append `text` that is not the buffer's, as `source`: wrapping at the
     /// width and breaking rows at newlines. Every cell it draws is tagged
-    /// `source`, but for the escapes, which are [`Source::Escape`].
+    /// `source`, but for the escapes that stay cells, which are
+    /// [`Source::Escape`]. See [`Builder::escape`].
     pub(super) fn put(&mut self, text: &str, source: Source) {
         self.walk(text, || source);
     }
@@ -129,9 +130,9 @@ impl Builder {
     ///
     /// `index` is left past the last one, so a later call numbers on from
     /// there. A newline takes an index and a cell of no width, see
-    /// [`Builder::newline_cell`]; an escape takes a cell but no index, thus
-    /// it shifts no click; a tab takes one index for all its blanks, see
-    /// [`Builder::tab`].
+    /// [`Builder::newline_cell`]; an escape takes no index, thus it shifts
+    /// no click, whether it is kept as a cell or sets a style; a tab takes
+    /// one index for all its blanks, see [`Builder::tab`].
     ///
     /// The indices are the editor's only while every grapheme of the buffer
     /// is drawn as itself. Text holding control characters has to come
@@ -292,16 +293,19 @@ impl Builder {
         }
     }
 
-    /// Take the escape sequence `seq` into the walk: into the style of the
-    /// cells after it when it sets one, see [`StyleTracker::apply`], and
-    /// where it was written, as a cell of no width.
+    /// Take the escape sequence `seq` into the walk. One that sets a style,
+    /// SGR or an OSC 8 hyperlink, goes into the style of the cells after
+    /// it, see [`StyleTracker::apply`], and leaves no cell. Any other is
+    /// kept where it was written, as a cell of no width.
     ///
-    /// The frame does not interpret escapes beyond that. Keeping each in
-    /// place means the frame writes the bytes in the order the terminal
-    /// would have read them. A sequence that arrives while a wrap is owed
-    /// stays on the filled row, where the terminal's cursor still is.
+    /// The frame does not interpret escapes beyond that. Keeping such a
+    /// sequence in place means the frame writes it where the terminal
+    /// would have read it. One that arrives while a wrap is owed stays on
+    /// the filled row, where the terminal's cursor still is.
     pub(super) fn escape(&mut self, seq: &str) {
-        self.tracker.apply(seq);
+        if self.tracker.apply(seq) {
+            return;
+        }
         self.ensure_row(self.row);
         self.rows[self.row as usize].cells.push(Cell {
             grapheme: String::from(seq),

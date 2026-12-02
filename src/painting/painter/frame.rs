@@ -43,8 +43,10 @@ pub(super) struct PaintedFrame {
 }
 
 /// The prompt's own parts as the layout draws them, colored while coloring
-/// is on. Escapes stay in the strings: the layout keeps each where it was
-/// written, and `write_frame` sends it with its row.
+/// is on. The colors go in as escapes in the strings: the layout makes
+/// them the style of the cells, and `write_frame` sends each cell in its
+/// style. A style holds until a string ends it, so each part that must
+/// not color the next ends in a reset.
 struct PromptParts {
     left: String,
     indicator: String,

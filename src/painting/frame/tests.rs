@@ -12,7 +12,8 @@ mod style;
 mod token;
 mod write;
 
-/// Each row's graphemes joined, escapes included.
+/// Each row's graphemes joined, with the escapes that are cells. A style
+/// is none and is not in it.
 fn texts(frame: &Frame) -> Vec<String> {
     frame
         .rows

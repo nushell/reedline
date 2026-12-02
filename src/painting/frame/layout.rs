@@ -11,7 +11,8 @@ use unicode_segmentation::UnicodeSegmentation;
 ///
 /// The text stays apart from the escapes that style it, so the layout can
 /// tell a control character of the buffer, which it draws in caret notation,
-/// from an escape sequence of the highlighter, which it keeps.
+/// from an escape sequence of the highlighter, which is the style of the
+/// run's cells.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Span {
     /// The escapes that turn the style on, before each line of the run.
@@ -72,6 +73,13 @@ pub(crate) enum BufferText<'a> {
 /// Each part but the buffer arrives finished: colored and escaped. The
 /// layout places them and does not look inside beyond escapes and
 /// graphemes.
+///
+/// The colors in them become the style of the cells, and the parts are
+/// one text to that: a style holds until the text ends it, so one a part
+/// leaves on is on in the next, in the order of the fields down to the
+/// footer. Whoever fills this in ends a part with a reset where its style
+/// is to stop. The right prompt alone starts plain, and nothing follows
+/// it.
 pub(crate) struct LayoutInput<'a> {
     /// `Prompt::render_prompt_left`. May span rows; the buffer starts
     /// after its last one.
@@ -118,6 +126,10 @@ pub(crate) struct LayoutInput<'a> {
 /// The status line starts below the last row of the block, which is the
 /// cursor's when nothing is drawn below it, as after a line that fills the
 /// width. An empty last line of the buffer is a row of the block too.
+///
+/// One builder walks all of it but the right prompt, so the style in
+/// effect runs through the parts in that order, as it does in what the
+/// streaming painter prints. See [`LayoutInput`].
 pub(crate) fn layout(input: &LayoutInput<'_>) -> Frame {
     // Every part by name, so that one added to the input and not drawn
     // here does not compile.

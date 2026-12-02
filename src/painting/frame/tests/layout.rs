@@ -298,12 +298,12 @@ fn an_empty_line_holds_the_cell_of_the_newline_that_ends_it() {
 #[test]
 fn the_blank_of_a_selected_newline_is_the_newlines_one_cell() {
     let frame = laid_out_runs(&[plain("ab"), selected("\n"), plain("c")], &[]);
-    assert_eq!(texts(&frame), ["> ab\x1b[7m \x1b[0m", ": c"]);
+    assert_eq!(texts(&frame), ["> ab ", ": c"]);
     assert_eq!(
         indices(&frame.rows[0]),
-        [None, None, Some(0), Some(1), None, Some(2), None]
+        [None, None, Some(0), Some(1), Some(2)]
     );
-    assert_eq!(frame.rows[0].cells[5].width, 1);
+    assert_eq!(frame.rows[0].cells[4].width, 1);
     assert_eq!(indices(&frame.rows[1]), [None, None, Some(3), None]);
 }
 
@@ -312,15 +312,12 @@ fn the_blank_of_a_selected_newline_is_the_newlines_one_cell() {
 #[test]
 fn a_trailing_space_of_the_buffer_keeps_its_own_index() {
     let frame = laid_out_runs(&[selected("a \nb")], &[]);
-    assert_eq!(texts(&frame), ["> \x1b[7ma  \x1b[0m", ": \x1b[7mb\x1b[0m"]);
+    assert_eq!(texts(&frame), ["> a  ", ": b"]);
     assert_eq!(
         indices(&frame.rows[0]),
-        [None, None, None, Some(0), Some(1), Some(2), None]
+        [None, None, Some(0), Some(1), Some(2)]
     );
-    assert_eq!(
-        indices(&frame.rows[1]),
-        [None, None, None, Some(3), None, None]
-    );
+    assert_eq!(indices(&frame.rows[1]), [None, None, Some(3), None]);
 }
 
 /// The style is closed before the line break and opened again after the
@@ -332,7 +329,16 @@ fn a_styled_run_over_two_lines_is_styled_line_by_line() {
         ..selected("a\nb")
     };
     let frame = laid_out_runs(&[run], &[]);
-    assert_eq!(texts(&frame), ["> \x1b[7ma\x1b[0m", ": \x1b[7mb\x1b[0m"]);
+    assert_eq!(texts(&frame), ["> a", ": b"]);
+    assert_eq!(
+        frame.style_map(),
+        region_map_of(
+            "
+             0 |> {7}a|
+             1 |: {7}b|
+            "
+        )
+    );
 }
 
 /// The indices are the editor's whatever the text is drawn as: the caret
@@ -401,12 +407,14 @@ fn an_empty_buffer_still_has_its_end_after_the_prompt() {
     );
 }
 
+/// An escape sequence that sets no style is a cell tagged as an escape,
+/// in every part. One that sets a style is no cell at all.
 #[test]
-fn an_escape_is_tagged_as_one_whichever_part_it_is_in() {
+fn an_escape_that_is_no_style_is_tagged_as_one_whichever_part_it_is_in() {
     let frame = layout(&LayoutInput {
-        indicator: "\x1b[1m>\x1b[0m",
-        hint: "\x1b[2mh",
-        ..input("\x1b[31ma", "")
+        indicator: "\x1b[1m\x1b]0;i\x07>\x1b[0m",
+        hint: "\x1b]0;h\x07\x1b[2mh",
+        ..input("\x1b]0;b\x07\x1b[31ma", "")
     });
     assert_eq!(
         frame.region_map(),
@@ -415,7 +423,7 @@ fn an_escape_is_tagged_as_one_whichever_part_it_is_in() {
              0 |>ah|
                |IBH|
                |^^$|
-               | ^^|
+               |  ^|
             "
         )
     );
@@ -578,9 +586,10 @@ fn a_long_line_below_its_row_does_not_hide_the_right_prompt() {
     );
 }
 
-/// Escapes take no column, a wide grapheme two, and a tab is the blanks to
-/// the next stop, counted from the right prompt's own first column since
-/// where it starts depends on how wide it is.
+/// A style takes no column and no cell, a wide grapheme two columns, and
+/// a tab is the blanks to the next stop, counted from the right prompt's
+/// own first column since where it starts depends on how wide it is. The
+/// text kept for the exit path is the cells in their style.
 #[test]
 fn the_right_prompt_is_as_wide_as_its_cells() {
     let frame = with_right("ls", |input| input.prompt_right = "\x1b[31mあ\tb\x1b[0m");
@@ -590,7 +599,7 @@ fn the_right_prompt_is_as_wide_as_its_cells() {
             "
              0 |> ls       あ      b|
                |IIBB.......RRRRRRRRR|
-               |    $      ^        ^|
+               |    $|
             "
         )
     );

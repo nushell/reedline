@@ -191,25 +191,46 @@ fn the_index_runs_on_across_puts_and_skips_prompt_text() {
     assert_eq!(index, 4);
 }
 
+/// An escape sequence that sets no style, here one that names the window.
 #[test]
 fn an_escape_stays_in_place_at_no_width_and_takes_no_index() {
     let mut builder = Builder::new(4);
     let mut index = 0;
-    builder.put_buffer("a\x1b[31mb", &mut index);
+    builder.put_buffer("a\x1b]0;t\x07b", &mut index);
     let frame = builder.frame(Position { row: 0, col: 2 }, 1);
     let row = &frame.rows[0];
-    assert_eq!(texts(&frame), ["a\x1b[31mb"]);
-    assert_eq!(row.cells[1].grapheme, "\x1b[31m");
+    assert_eq!(texts(&frame), ["a\x1b]0;t\x07b"]);
+    assert_eq!(row.cells[1].grapheme, "\x1b]0;t\x07");
     assert_eq!(row.cells[1].width, 0);
     assert_eq!(indices(row), [Some(0), None, Some(1)]);
     assert_eq!(row.width(), 2);
     assert_eq!(index, 2);
 }
 
+/// A sequence that sets a style is no cell: it is the style of the cells
+/// after it, up to the reset.
+#[test]
+fn a_style_leaves_no_cell_and_takes_no_index() {
+    let mut builder = Builder::new(4);
+    let mut index = 0;
+    builder.put_buffer("a\x1b[31mb\x1b[0mc", &mut index);
+    let frame = builder.frame(Position { row: 0, col: 3 }, 1);
+    let row = &frame.rows[0];
+    assert_eq!(texts(&frame), ["abc"]);
+    assert_eq!(indices(row), [Some(0), Some(1), Some(2)]);
+    let styles: Vec<&str> = row.cells.iter().map(|cell| &*cell.style.sgr).collect();
+    assert_eq!(styles, ["", "\x1b[31m", ""]);
+    assert_eq!(index, 3);
+}
+
 #[test]
 fn an_escape_does_not_count_toward_the_wrap() {
-    // Four glyphs fill the row; the escape between them takes no column.
-    assert_eq!(texts(&build("ab\x1b[1mcde")), ["ab\x1b[1mcd", "e"]);
+    // Four glyphs fill the row; the escapes between them take no column,
+    // the one that is a style and the one that stays a cell.
+    assert_eq!(
+        texts(&build("a\x1b[1mb\x1b]0;t\x07cde")),
+        ["ab\x1b]0;t\x07cd", "e"]
+    );
 }
 
 /// Rows the walk has drawn on. Only a newline nothing followed gives its

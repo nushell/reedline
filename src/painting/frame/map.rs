@@ -32,8 +32,8 @@ impl Frame {
     /// ```text
     ///  0 |~ > aあb h   12:00|     the row as drawn, without its escapes
     ///    |PPIIBBBBHH...RRRRR|     the source of the cell on each column
-    ///    |^   ^   $|              the cells of no width, where they sit
-    ///    |    ^|                  and those behind another on one column
+    ///    |M   M   $|              the cells of no width, where they sit
+    ///    |        ^|              and those behind another on one column
     ///  1 |status|
     ///    |SSSSSS|
     /// ```
@@ -47,8 +47,10 @@ impl Frame {
     /// nothing, and the line ends.
     ///
     /// A cell of no width takes no column, so it is on a line of its own,
-    /// under the column the next cell starts on: `^` an escape, `M` a
-    /// semantic mark, `B` the cell of a newline, `$` the end of the buffer.
+    /// under the column the next cell starts on: `^` an escape that is kept
+    /// as a cell, `M` a semantic mark, `B` the cell of a newline, `$` the
+    /// end of the buffer. A style is no cell and shows nowhere here: see
+    /// `Frame::style_map`, which tests have for it.
     /// Which mark an `M` is, its place says: before the prompt, before the
     /// right prompt or a continuation, or where the input starts. Several
     /// of them before the same column go on further lines, in the order

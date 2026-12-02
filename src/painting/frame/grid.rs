@@ -18,6 +18,7 @@
 use std::ops::Range;
 
 use super::style::CellStyle;
+use super::write::text_of;
 use crate::painting::utils::fit_status_rows;
 
 /// A place in the frame: `row` counted from the frame's first row,
@@ -68,13 +69,15 @@ pub(crate) enum Source {
     /// on it is no place in the buffer.
     RightPrompt,
     /// An escape sequence kept where it was written, whichever text it was
-    /// in. It takes no column, so no click finds it.
+    /// in. It takes no column, so no click finds it. Never one that sets a
+    /// style: SGR and OSC 8 are the [`CellStyle`] of the cells after them
+    /// and leave no cell.
     Escape,
     /// A semantic prompt marker (OSC 133 or 633), which tells the terminal
     /// what the cells written after it are: prompt, right prompt or input.
     /// An escape sequence like any other to a click and to the columns,
-    /// and apart from them only so that the marks of a frame can be told
-    /// from its colors.
+    /// and apart from them so that the marks of a frame can be told from
+    /// the other sequences kept in it.
     Mark,
 }
 
@@ -144,8 +147,9 @@ pub(crate) struct RightPrompt {
     pub(crate) at: Position,
     /// Columns it takes.
     pub(crate) width: u16,
-    /// What is drawn there, its escapes included but not its semantic
-    /// mark, which the exit path does not send again.
+    /// What is sent to draw it there from the default style, which it
+    /// ends in: its cells in their styles, without its semantic mark,
+    /// which the exit path does not send again.
     pub(crate) text: String,
 }
 
@@ -282,12 +286,12 @@ impl Frame {
                     col: aside.column,
                 },
                 width: aside.width(),
-                text: aside
-                    .cells
-                    .iter()
-                    .filter(|cell| cell.source != Source::Mark)
-                    .map(|cell| cell.grapheme.as_str())
-                    .collect(),
+                text: text_of(
+                    aside
+                        .cells
+                        .iter()
+                        .filter(|cell| cell.source != Source::Mark),
+                ),
             })
         })
     }
