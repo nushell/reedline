@@ -2,6 +2,8 @@
 //! for a `dbg!` while working on the layout. Nothing draws it.
 
 use super::grid::{Cell, Frame, Row, Source};
+#[cfg(test)]
+use super::style::CellStyle;
 
 impl Source {
     /// The letter the region map shows a cell of this source as.
@@ -71,6 +73,84 @@ impl Frame {
             }
         }
         map
+    }
+}
+
+#[cfg(test)]
+impl Frame {
+    /// The frame as text with the style of its cells, a line per row: the
+    /// row as drawn, and a tag in braces wherever the style changes.
+    ///
+    /// ```text
+    ///  0 |{92}~ {92 96}> {}ls {1;31 4}-l    {35}12:00|
+    ///  1 |{@http://x}link|
+    /// ```
+    ///
+    /// A tag holds the parameters of each SGR sequence in effect, in the
+    /// order they were written, and after an `@` the address of a
+    /// hyperlink. `{}` is the default style, which every row starts in.
+    /// The gap before the right prompt is blanks in the default style. A
+    /// cell of no width does not show.
+    ///
+    /// Apart from [`Frame::region_map`], so the maps that are about where
+    /// things are stay as short as they were. A test passes the map it
+    /// expects through [`region_map_of`] as well.
+    pub(crate) fn style_map(&self) -> String {
+        let row_line = |(number, row): (usize, &Row)| {
+            let mut line = format!("{number:>2} |");
+            let mut current = String::new();
+            let mut put = |text: &str, tag: String| {
+                if tag != current {
+                    line.push_str(&format!("{{{tag}}}"));
+                    current = tag;
+                }
+                line.push_str(text);
+            };
+            let drawn = |cell: &&Cell| cell.width > 0;
+            for cell in row.cells.iter().filter(drawn) {
+                put(&cell.grapheme, cell.style.tag());
+            }
+            if let Some(aside) = &row.aside {
+                let gap = usize::from(aside.column.saturating_sub(row.width()));
+                if gap > 0 {
+                    put(&" ".repeat(gap), String::new());
+                }
+                for cell in aside.cells.iter().filter(drawn) {
+                    put(&cell.grapheme, cell.style.tag());
+                }
+            }
+            line.push('|');
+            line
+        };
+        self.rows
+            .iter()
+            .enumerate()
+            .map(row_line)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+#[cfg(test)]
+impl CellStyle {
+    /// The style as [`Frame::style_map`] writes it, empty for the default.
+    fn tag(&self) -> String {
+        let mut words: Vec<String> = self
+            .sgr
+            .split("\x1b[")
+            .filter(|sequence| !sequence.is_empty())
+            .map(|sequence| sequence.trim_end_matches('m').to_owned())
+            .collect();
+        if !self.link.is_empty() {
+            let address = self
+                .link
+                .trim_start_matches("\x1b]8;")
+                .trim_end_matches(['\x07', '\x1b', '\\'])
+                .split_once(';')
+                .map_or("", |(_, address)| address);
+            words.push(format!("@{address}"));
+        }
+        words.join(" ")
     }
 }
 

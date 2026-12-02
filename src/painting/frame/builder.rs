@@ -7,6 +7,7 @@
 use crate::painting::{
     frame::{
         grid::{Cell, Position, Source},
+        style::StyleTracker,
         token::{tokens, Token},
     },
     utils::{advance_grapheme, escape_control, TAB_STOP},
@@ -29,6 +30,11 @@ pub(super) struct Builder {
     col: u16,
     /// The rows a grapheme wrapped off: the line on each goes on below.
     wrapped: Vec<u16>,
+    /// What the escape sequences put so far leave in effect, which is the
+    /// style of the next cell. One for the whole walk: nothing ends a
+    /// style but the text itself, so one that a part leaves open holds for
+    /// the next part, as it does in what the streaming painter prints.
+    tracker: StyleTracker,
 }
 
 impl Builder {
@@ -40,6 +46,7 @@ impl Builder {
             row: 0,
             col: 0,
             wrapped: Vec::new(),
+            tracker: StyleTracker::default(),
         }
     }
 
@@ -262,6 +269,7 @@ impl Builder {
             grapheme: String::from(grapheme),
             width,
             source,
+            style: self.tracker.style(),
         });
         self.row = row;
         self.col = col.saturating_add(width);
@@ -284,19 +292,34 @@ impl Builder {
         }
     }
 
-    /// Keep `seq` where it was written, as a cell of no width.
+    /// Take the escape sequence `seq` into the walk: into the style of the
+    /// cells after it when it sets one, see [`StyleTracker::apply`], and
+    /// where it was written, as a cell of no width.
     ///
-    /// The frame does not interpret escapes yet. Keeping each in place means
-    /// the frame writes the bytes in the order the terminal would have
-    /// read them. A sequence that arrives while a wrap is owed stays on the
-    /// filled row, where the terminal's cursor still is.
+    /// The frame does not interpret escapes beyond that. Keeping each in
+    /// place means the frame writes the bytes in the order the terminal
+    /// would have read them. A sequence that arrives while a wrap is owed
+    /// stays on the filled row, where the terminal's cursor still is.
     pub(super) fn escape(&mut self, seq: &str) {
+        self.tracker.apply(seq);
         self.ensure_row(self.row);
         self.rows[self.row as usize].cells.push(Cell {
             grapheme: String::from(seq),
             width: 0,
             source: Source::Escape,
+            style: self.tracker.style(),
         });
+    }
+
+    /// Take every escape sequence in `escapes`, each as [`Builder::escape`]
+    /// takes one: what turns the style of a run on or off, which may be
+    /// several sequences. Nothing in it is drawn.
+    pub(super) fn escapes(&mut self, escapes: &str) {
+        for token in tokens(escapes) {
+            match token {
+                Token::Escape(seq) | Token::Grapheme(seq) => self.escape(seq),
+            }
+        }
     }
 
     /// Keep the semantic marker `seq` where the walk stands, as a cell of
@@ -308,6 +331,7 @@ impl Builder {
             grapheme: String::from(seq),
             width: 0,
             source: Source::Mark,
+            style: self.tracker.style(),
         });
     }
 
@@ -320,6 +344,7 @@ impl Builder {
             grapheme: String::new(),
             width: 0,
             source,
+            style: self.tracker.style(),
         });
     }
 

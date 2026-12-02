@@ -1,4 +1,5 @@
 use crate::painting::frame::grid::{Cell, Frame, Hit, Position, Row, Source};
+use crate::painting::frame::style::CellStyle;
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 use unicode_segmentation::UnicodeSegmentation;
@@ -14,6 +15,7 @@ fn row(text: &str, first: Option<usize>) -> Row {
             grapheme: grapheme.to_owned(),
             width: grapheme.width() as u16,
             source: first.map_or(Source::Prompt, |first| Source::Buffer(first + i)),
+            style: CellStyle::default(),
         })
         .collect();
     Row { cells, aside: None }
@@ -100,6 +102,7 @@ fn mark(source: Source) -> Cell {
         grapheme: String::new(),
         width: 0,
         source,
+        style: CellStyle::default(),
     }
 }
 

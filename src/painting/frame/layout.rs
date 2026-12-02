@@ -373,9 +373,7 @@ fn put_span(builder: &mut Builder, span: &Span, continuation: Continuation<'_>, 
             Some(text) => (text.strip_suffix('\r').unwrap_or(text), true),
             None => (line, false),
         };
-        if !span.prefix.is_empty() {
-            builder.escape(&span.prefix);
-        }
+        builder.escapes(&span.prefix);
         let mut rest = text;
         while !rest.is_empty() {
             let (index, part, after) = count.take(rest);
@@ -388,9 +386,7 @@ fn put_span(builder: &mut Builder, span: &Span, continuation: Continuation<'_>, 
             builder.newline_cell(&mut count.index(), span.newline_shows);
             count.offset += 1;
         }
-        if !span.suffix.is_empty() {
-            builder.escape(&span.suffix);
-        }
+        builder.escapes(&span.suffix);
         if terminated {
             builder.newline();
             continuation.put(builder);

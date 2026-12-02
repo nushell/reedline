@@ -17,6 +17,7 @@
 
 use std::ops::Range;
 
+use super::style::CellStyle;
 use crate::painting::utils::fit_status_rows;
 
 /// A place in the frame: `row` counted from the frame's first row,
@@ -97,6 +98,12 @@ pub(super) struct Cell {
     pub(super) width: u16,
     /// Where the cell comes from. Not drawn.
     pub(super) source: Source,
+    /// The style in effect where the cell was put: what it is drawn in,
+    /// whatever was written before it and wherever. A cell of no width
+    /// holds it too. It draws nothing, but an escape sequence kept in
+    /// place may act on the style, as an erase does, so it is sent in the
+    /// style it was written in.
+    pub(super) style: CellStyle,
 }
 
 /// Cells a row draws apart from the others, up against the right margin:

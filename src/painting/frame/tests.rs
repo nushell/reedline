@@ -3,6 +3,7 @@
 use crate::painting::frame::grid::{Frame, Row, Source};
 
 mod builder;
+mod cell_style;
 mod click;
 mod grid;
 mod layout;
