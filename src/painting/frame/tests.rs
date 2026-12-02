@@ -6,6 +6,7 @@ mod builder;
 mod click;
 mod grid;
 mod layout;
+mod map;
 mod token;
 mod write;
 

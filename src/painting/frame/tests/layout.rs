@@ -31,12 +31,27 @@ fn the_status_line_takes_the_rows_below_the_block_and_the_footer_the_next() {
         footer: "foot",
         ..input("a\nb", "")
     });
-    assert_eq!(texts(&frame), ["> a", ": bh", "error", "help", "foot"]);
+    assert_eq!(
+        frame.region_map(),
+        [
+            " 0 |> a|",
+            "   |IIB|",
+            "   |   B|",
+            " 1 |: bh|",
+            "   |CCBH|",
+            "   |   $|",
+            " 2 |error|",
+            "   |SSSSS|",
+            " 3 |help|",
+            "   |SSSS|",
+            " 4 |foot|",
+            "   |FFFF|",
+        ]
+        .join("\n")
+    );
     assert_eq!(frame.block_rows(), 2);
     assert_eq!(frame.status_rows(), 2..4);
     assert_eq!(frame.footer_rows(), 4..5);
-    assert_eq!(sources(&frame.rows[3]), [Source::Status; 4]);
-    assert_eq!(sources(&frame.rows[4]), [Source::Footer; 4]);
     // Neither moves the cursor.
     assert_eq!(frame.cursor, Position { row: 1, col: 3 });
 }
@@ -194,20 +209,22 @@ fn the_hint_follows_the_buffer_and_takes_no_index() {
 /// of the paint has to tag its own cells and no other's.
 #[test]
 fn every_part_tags_its_cells_with_where_they_come_from() {
-    use Source::{Buffer, BufferEnd, Continuation, Hint, Indicator, Prompt};
     let frame = layout(&LayoutInput {
         prompt_left: "~ ",
         hint: "h",
         ..input("a\nb", "")
     });
-    assert_eq!(texts(&frame), ["~ > a", ": bh"]);
     assert_eq!(
-        sources(&frame.rows[0]),
-        [Prompt, Prompt, Indicator, Indicator, Buffer(0), Buffer(1)]
-    );
-    assert_eq!(
-        sources(&frame.rows[1]),
-        [Continuation, Continuation, Buffer(2), BufferEnd, Hint]
+        frame.region_map(),
+        [
+            " 0 |~ > a|",
+            "   |PPIIB|",
+            "   |     B|",
+            " 1 |: bh|",
+            "   |CCBH|",
+            "   |   $|",
+        ]
+        .join("\n")
     );
 }
 
@@ -329,17 +346,12 @@ fn an_escape_is_tagged_as_one_whichever_part_it_is_in() {
         ..input("\x1b[31ma", "")
     });
     assert_eq!(
-        sources(&frame.rows[0]),
+        frame.region_map(),
         [
-            Source::Escape,
-            Source::Indicator,
-            Source::Escape,
-            Source::Escape,
-            Source::Buffer(0),
-            Source::BufferEnd,
-            Source::Escape,
-            Source::Hint
+            " 0 |>ah|", //
+            "   |IBH|", "   |^^$|", "   | ^^|",
         ]
+        .join("\n")
     );
 }
 

@@ -3,6 +3,7 @@ mod builder;
 mod click;
 mod grid;
 mod layout;
+mod map;
 #[cfg(test)]
 mod tests;
 mod token;

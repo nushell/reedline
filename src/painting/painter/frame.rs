@@ -297,6 +297,14 @@ impl Painter {
         )
     }
 
+    /// The region map of the frame the screen shows, `None` when it shows
+    /// no frame paint. See [`Frame::region_map`].
+    #[cfg(test)]
+    pub(crate) fn frame_map_for_test(&self) -> Option<String> {
+        self.painted_frame()
+            .map(|painted| painted.frame.region_map())
+    }
+
     /// Keep what the exit and suspend paths read after a frame paint, as
     /// `repaint_buffer` keeps it after its own.
     ///

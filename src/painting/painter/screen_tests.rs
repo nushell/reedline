@@ -1296,6 +1296,32 @@ fn an_anchor_that_is_only_stale_keeps_the_frame() {
     assert_eq!(session.painter.click_in_frame(0, 1, "ab\ncd"), Some(None));
 }
 
+/// The region map of the frame on screen says what each of its cells is. It
+/// goes with the frame: a paint by the streaming painter leaves none.
+#[test]
+fn the_painter_hands_out_the_map_of_the_frame_on_screen() {
+    let mut session = frame_session();
+
+    assert_eq!(
+        session.painter.frame_map_for_test(),
+        Some(
+            [
+                " 0 |> ab|", //
+                "   |PPBB|",
+                "   |    B|",
+                " 1 |cd|",
+                "   |BB|",
+                "   |  $|",
+            ]
+            .join("\n")
+        )
+    );
+
+    session.painter.set_paints_frames(false);
+    session.paint(&FixedPrompt::new("> ", ""), "ab", "");
+    assert_eq!(session.painter.frame_map_for_test(), None);
+}
+
 // The status line and the prompt footer as rows of the frame.
 
 /// As [`both_painters`], for a paint the frame has to draw itself. A paint
