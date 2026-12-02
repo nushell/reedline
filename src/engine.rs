@@ -8,7 +8,12 @@ use std::{
 
 use nu_ansi_term::{Color, Style};
 
-use crate::{enums::ReedlineRawEvent, external_printer::ExternalOutput, CursorConfig};
+use crate::{
+    enums::ReedlineRawEvent,
+    external_printer::ExternalOutput,
+    wake::{Input, Wake},
+    CursorConfig,
+};
 #[cfg(feature = "bashisms")]
 use crate::{
     history::SearchFilter,
@@ -58,7 +63,7 @@ use {
         io::Write,
         process::Command,
         sync::{
-            atomic::{fence, AtomicBool, Ordering},
+            atomic::{AtomicBool, Ordering},
             Arc,
         },
         time::Duration,
@@ -281,6 +286,10 @@ pub struct Reedline {
     // and repainted in place while `read_line()` is running.
     repaint_signal: Option<RepaintSignal>,
 
+    // Terminal input, and the handle other threads wake the editor with.
+    input: Input,
+    wake: Wake,
+
     // Maximum time to block on input before yielding control for features that
     // require periodic processing (external printer, idle callback).
     // Only used when external_printer or idle_callback is configured.
@@ -497,12 +506,17 @@ impl DeferredMenuCompletion {
 #[derive(Clone, Debug, Default)]
 pub struct RepaintSignal {
     flag: Arc<AtomicBool>,
+    wake: Wake,
 }
 
 impl RepaintSignal {
     /// Request that the prompt is re-evaluated and repainted in place.
+    ///
+    /// Wakes a `read_line` that waits for input, so the repaint happens now
+    /// rather than on the next key press.
     pub fn request_repaint(&self) {
         self.flag.store(true, Ordering::Relaxed);
+        self.wake.wake();
     }
 
     /// Consume a pending repaint request.
@@ -653,6 +667,8 @@ impl Reedline {
             immediately_accept: false,
             break_signal: None,
             repaint_signal: None,
+            input: Input::default(),
+            wake: Wake::default(),
             poll_interval: DEFAULT_POLL_INTERVAL,
             external_printer: None,
             idle_callback: None,
@@ -1220,8 +1236,12 @@ impl Reedline {
     /// running, avoiding interfering with current line edit.
     pub fn repaint_signal(&mut self) -> RepaintSignal {
         // The handle is created lazily on the first call; subsequent calls return clones
+        let wake = self.wake.clone();
         self.repaint_signal
-            .get_or_insert_with(RepaintSignal::default)
+            .get_or_insert_with(|| RepaintSignal {
+                flag: Arc::default(),
+                wake,
+            })
             .clone()
     }
 
@@ -1370,6 +1390,8 @@ impl Reedline {
         self.kitty_protocol.enter();
 
         let result = self.read_line_helper(prompt);
+        // Nothing may watch the terminal while the host runs a command.
+        self.input.release();
         if result.is_err() {
             // The error is what to report, not a failure to show.
             let _ignore = self.painter.show_cursor();
@@ -1423,20 +1445,18 @@ impl Reedline {
             .is_some_and(RepaintSignal::take)
     }
 
-    /// Whether the input loop must poll with a timeout instead of blocking
-    /// indefinitely, so external triggers (break signal, repaint signal,
-    /// external printer, idle callback) are noticed while waiting for input.
+    /// Whether the input loop must poll with a timeout instead of sleeping
+    /// until something wakes it. Only the triggers that cannot wake it need
+    /// that: an idle callback, which is periodic by definition, a break flag,
+    /// and an external output that does not wake the editor, for as long as it
+    /// says text can still arrive. A repaint request wakes the editor.
     fn input_needs_polling(&self) -> bool {
         self.break_signal.is_some()
-            || self
-                .repaint_signal
-                .as_ref()
-                .is_some_and(|sig| Arc::strong_count(&sig.flag) > 1)
+            || self.idle_callback.is_some()
             || self
                 .external_printer
                 .as_ref()
                 .is_some_and(|printer| printer.needs_polling())
-            || self.idle_callback.is_some()
     }
 
     /// Reset the per-call state at the start of a `read_line`, before anything
@@ -1493,17 +1513,10 @@ impl Reedline {
                 }
             }
 
-            // Decide whether to poll before taking the repaint request. Nothing
-            // wakes a blocked read, so a request must not land between the take
-            // and the block. A handle count of 1 means every outside handle was
-            // dropped before this read, so none can request after the take. A
-            // higher count makes the loop poll and catch a later request on the
-            // next pass.
+            // A request that lands after the take below also wakes the
+            // editor, so the wait for input ends at once and the next pass
+            // takes it, whether or not its handle is still alive.
             let needs_polling = self.input_needs_polling();
-            // `Arc::strong_count` is a relaxed load and dropping an `Arc` is a
-            // release decrement, so this fence makes a dropped handle's
-            // `request_repaint` visible to the take below.
-            fence(Ordering::Acquire);
 
             if self.take_repaint_request() {
                 self.repaint(prompt)?;
@@ -1535,8 +1548,12 @@ impl Reedline {
                         events.push(crossterm::event::read()?);
                     }
                 } else {
-                    // Block until we receive an event
-                    events.push(crossterm::event::read()?);
+                    // Sleep until the terminal has an event or something woke
+                    // the editor, which the top of the loop then looks at.
+                    match self.input.wait(&self.wake)? {
+                        Some(event) => events.push(event),
+                        None => continue,
+                    }
                 }
 
                 // Receive all events in the queue without blocking. Will stop when
@@ -3745,9 +3762,10 @@ impl Reedline {
     /// Common values are 33ms (~30fps) for UI updates or 100ms for less frequent tasks.
     ///
     /// Note: This setting only takes effect while something needs polling: an
-    /// idle callback, a break signal, a live repaint handle, or an external
-    /// printer whose [`ExternalOutput::needs_polling`] returns `true`. Otherwise
-    /// Reedline blocks until input is received.
+    /// idle callback, a break signal, a completion still in flight, or an
+    /// external printer whose [`ExternalOutput::needs_polling`] returns `true`.
+    /// Otherwise Reedline sleeps until input arrives or a repaint request wakes
+    /// it.
     ///
     /// # Example
     /// ```no_run
@@ -7227,18 +7245,17 @@ mod tests {
     }
 
     #[test]
-    fn repaint_signal_switches_input_loop_to_polling() {
+    fn a_repaint_request_wakes_the_loop_instead_of_making_it_poll() {
         let mut reedline = Reedline::create();
+        let signal = reedline.repaint_signal();
         assert!(
             !reedline.input_needs_polling(),
-            "without external triggers the loop should block on input"
+            "a repaint handle wakes the loop, so it can still sleep on input"
         );
-
-        let _signal = reedline.repaint_signal();
-        assert!(
-            reedline.input_needs_polling(),
-            "a repaint handle must switch the loop to polling so requests are noticed"
-        );
+        assert!(!reedline.wake.take_woken());
+        signal.request_repaint();
+        assert!(reedline.wake.take_woken());
+        assert!(reedline.take_repaint_request());
     }
 
     /// An external printer whose `needs_polling` answer the test sets.
@@ -7283,11 +7300,9 @@ mod tests {
 
     #[test]
     fn request_survives_the_last_handle_being_dropped() {
-        // The input loop reads the handle count, then takes the request, then
-        // blocks if the count was 1. This checks the state that order relies
-        // on: once the last handle has requested a repaint and dropped, the
-        // loop chooses to block and the request is still there to take. It
-        // does not drive the loop or exercise the race itself.
+        // The input loop sleeps until something wakes it. A handle that requests a
+        // repaint and is dropped, the last one, leaves both the request and the wake
+        // behind, so the loop wakes and paints it.
         let mut reedline = Reedline::create();
         let signal = reedline.repaint_signal();
 
@@ -7296,6 +7311,7 @@ mod tests {
             .expect("worker thread panicked");
 
         assert!(!reedline.input_needs_polling());
+        assert!(reedline.wake.take_woken());
         assert!(reedline.take_repaint_request());
         assert!(!reedline.take_repaint_request());
     }

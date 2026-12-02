@@ -25,11 +25,54 @@ use {
     std::io::{Result, Write},
     std::ops::RangeInclusive,
     std::sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
+    std::time::{Duration, Instant},
     unicode_segmentation::UnicodeSegmentation,
 };
+
+/// Answers still to come to cursor queries that were cut short. crossterm queues every answer
+/// and hands the oldest to whichever query reads next.
+static OWED_ANSWERS: AtomicUsize = AtomicUsize::new(0);
+
+/// How soon a failed cursor query must fail to have been cut short rather than gone
+/// unanswered: crossterm waits two seconds for an answer.
+const CUT_SHORT: Duration = Duration::from_millis(1500);
+
+/// The cursor's position, asked of the terminal.
+///
+/// Input that stops watching the terminal leaves a wake behind, and a query that polls for its
+/// answer while one is pending ends at once. The answer still comes, later, and crossterm then
+/// hands it to the next query instead of that query's own: every position measured after that
+/// would be the one measured before. So an answer owed to a query cut short is counted, a later
+/// query skips as many answers as are owed, and a query cut short is asked again.
+fn terminal_cursor_position() -> Result<(u16, u16)> {
+    // A wake that is pending now is taken here rather than by the query, when no input is
+    // queued ahead of it.
+    let _ = crossterm::event::poll(Duration::ZERO);
+    let mut stale = OWED_ANSWERS.load(Ordering::Relaxed);
+    for _ in 0..8 {
+        let asked = Instant::now();
+        match cursor::position() {
+            // An earlier query's answer, which leaves this one's owed in its place.
+            Ok(_) if stale > 0 => {
+                stale -= 1;
+                OWED_ANSWERS.fetch_sub(1, Ordering::Relaxed);
+            }
+            Ok(position) => return Ok(position),
+            // Cut short well before crossterm gives up waiting: the answer is on its way.
+            Err(_) if asked.elapsed() < CUT_SHORT => {
+                OWED_ANSWERS.fetch_add(1, Ordering::Relaxed);
+                stale += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::other(
+        "the cursor position query kept being cut short",
+    ))
+}
 
 /// Tells reedline that a completer took the terminal: it ran a program that wrote to the
 /// screen or moved the cursor, as an interactive picker such as `fzf --height` does.
@@ -355,7 +398,7 @@ impl W {
     /// that will never reply.
     pub(crate) fn cursor_position(&self) -> Result<(u16, u16)> {
         match &self.output {
-            Output::Terminal(_) => cursor::position(),
+            Output::Terminal(_) => terminal_cursor_position(),
             #[cfg(test)]
             Output::Sink(_, position) => {
                 position.ok_or_else(|| std::io::Error::other("no terminal attached"))

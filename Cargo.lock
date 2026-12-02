@@ -88,6 +88,7 @@ dependencies = [
  "crossterm_winapi",
  "derive_more",
  "document-features",
+ "futures-core",
  "libc",
  "mio",
  "parking_lot",
@@ -234,6 +235,12 @@ name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
+
+[[package]]
+name = "futures-core"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92d699e522242e69e3003b94ecc1f960f3a5e015aa7c5d7486e65ad01dd94f5e"
 
 [[package]]
 name = "gethostname"
@@ -653,6 +660,7 @@ dependencies = [
  "crossterm",
  "crossterm_winapi",
  "fd-lock",
+ "futures-core",
  "gethostname",
  "jiff",
  "nu-ansi-term",
