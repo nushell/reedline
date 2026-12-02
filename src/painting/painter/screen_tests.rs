@@ -2359,3 +2359,504 @@ fn only_the_frame_holds_back_the_prompt_start_of_a_wrapped_line_taller_than_the_
     );
     assert_eq!(frame, marks(&[(INPUT_START, &line[8..])]));
 }
+
+// Styles: what each painter leaves on screen in color.
+
+/// What a paint in color holds besides the prompt.
+#[derive(Clone, Copy, Default)]
+struct Colored<'a> {
+    before: &'a str,
+    after: &'a str,
+    hint: &'a str,
+    status: &'a str,
+    footer: &'a str,
+}
+
+impl Session {
+    /// Paint `prompt` and what `paint` holds with coloring on: the prompt
+    /// in its colors, and the styles in the other strings kept.
+    fn paint_colored(&mut self, prompt: &FixedPrompt, paint: Colored<'_>) {
+        let lines = PromptLines::new(
+            prompt,
+            PromptEditMode::Default,
+            None,
+            paint.before,
+            paint.after,
+            paint.hint,
+        )
+        .with_status(paint.status, true)
+        .with_footer(paint.footer, true);
+        super::tests::reserve_status(&mut self.painter, &lines);
+        self.painter
+            .repaint_buffer(prompt, &lines, PromptEditMode::Default, None, true, &None)
+            .expect("repaint_buffer failed");
+        self.screen.sync(self.painter.stdout.captured());
+    }
+}
+
+/// As [`both_painters_through_the_frame`], for what the screen shows in
+/// color: its rows as [`TestScreen::styled_rows`] writes them, without the
+/// empty ones at the end.
+fn styles_of_both_painters(
+    output: &[&str],
+    (width, height): (u16, u16),
+    paint: &dyn Fn(&mut Session),
+) -> [Vec<String>; 2] {
+    [false, true].map(|frames| {
+        let mut session = Session::after_output(width, height, output);
+        session.painter.set_paints_frames(frames);
+        paint(&mut session);
+        assert_eq!(
+            session.painter.painted_frame.is_some(),
+            frames,
+            "the frame painter did not draw the paint it was asked for"
+        );
+        let mut rows = session.screen.styled_rows();
+        while rows.last().is_some_and(String::is_empty) {
+            rows.pop();
+        }
+        rows
+    })
+}
+
+/// The styled rows each painter leaves after one paint of `prompt` and
+/// `paint` on an empty screen of `size`.
+fn styles_of_a_paint(
+    size: (u16, u16),
+    prompt: &FixedPrompt,
+    paint: Colored<'_>,
+) -> [Vec<String>; 2] {
+    styles_of_both_painters(&[], size, &|s| s.paint_colored(prompt, paint))
+}
+
+#[test]
+fn the_prompt_and_the_indicator_show_in_their_colors_and_the_buffer_in_none() {
+    let prompt = FixedPrompt::new("~ ", "> ");
+    let paint = Colored {
+        before: "l",
+        after: "s",
+        ..Colored::default()
+    };
+
+    let [streaming, frame] = styles_of_a_paint((20, 6), &prompt, paint);
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame, ["{bright_green}~ {bright_cyan}> {}ls"]);
+}
+
+/// The left prompt brings a background and does not end it. The indicator
+/// is drawn on it, the buffer is not, and nothing of it is left on the
+/// rest of the row.
+#[test]
+fn a_style_the_left_prompt_leaves_open_reaches_the_indicator_and_ends_before_the_buffer() {
+    let prompt = FixedPrompt::new("\x1b[44m~ ", "> ");
+    let paint = Colored {
+        before: "ls",
+        ..Colored::default()
+    };
+
+    let [streaming, frame] = styles_of_a_paint((20, 6), &prompt, paint);
+
+    assert_eq!(frame, streaming);
+    assert_eq!(
+        frame,
+        ["{bright_green on blue}~ {bright_cyan on blue}> {}ls"]
+    );
+}
+
+/// A color the first row of the prompt opens holds on the second until the
+/// prompt ends it, the prompt's own color with it.
+#[rstest::rstest]
+#[case::left_open("\x1b[31mdir\nmore ", "{red}more {bright_cyan}> {}ls")]
+#[case::ended_on_the_first_row("\x1b[31mdir\x1b[0m\nmore ", "more {bright_cyan}> {}ls")]
+fn a_color_of_the_first_prompt_row_holds_on_the_second_until_it_is_ended(
+    #[case] left: &'static str,
+    #[case] second_row: &str,
+) {
+    let prompt = FixedPrompt::new(left, "> ");
+    let paint = Colored {
+        before: "ls",
+        ..Colored::default()
+    };
+
+    let [streaming, frame] = styles_of_a_paint((20, 6), &prompt, paint);
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame, ["{red}dir", second_row]);
+}
+
+/// A background still open where a row of the prompt ends. The streaming
+/// painter goes to the next row with a line break, which colors nothing.
+/// The frame clears the rest of the row while the background is on.
+#[test]
+fn only_the_frame_carries_an_open_background_into_the_rest_of_a_prompt_row() {
+    let prompt = FixedPrompt::new("\x1b[44mdir\nmore ", "> ");
+    let paint = Colored {
+        before: "ls",
+        ..Colored::default()
+    };
+
+    let [streaming, frame] = styles_of_a_paint((20, 6), &prompt, paint);
+
+    let second_row = "{bright_green on blue}more {bright_cyan on blue}> {}ls";
+    assert_eq!(streaming, ["{bright_green on blue}dir", second_row]);
+    assert_eq!(
+        frame,
+        [
+            "{bright_green on blue}dir{on blue}                 ",
+            second_row
+        ]
+    );
+}
+
+/// Several styles on one line of a buffer that arrives drawn, as a history
+/// search match does, with the cursor between two of them.
+#[test]
+fn a_drawn_buffer_shows_each_of_its_styles() {
+    let prompt = FixedPrompt::new("", "> ");
+    let paint = Colored {
+        before: "\x1b[31mab\x1b[0m \x1b[1;34mcd\x1b[0m",
+        after: "\x1b[4mef\x1b[0m",
+        ..Colored::default()
+    };
+
+    let [streaming, frame] = styles_of_a_paint((20, 6), &prompt, paint);
+
+    assert_eq!(frame, streaming);
+    assert_eq!(
+        frame,
+        ["{bright_cyan}> {red}ab{} {bold blue}cd{underline}ef"]
+    );
+}
+
+#[test]
+fn a_style_of_a_drawn_buffer_runs_on_over_a_soft_wrap() {
+    let prompt = FixedPrompt::new("", "> ");
+    let paint = Colored {
+        before: "\x1b[41mabcdefghijkl\x1b[0m",
+        ..Colored::default()
+    };
+
+    let [streaming, frame] = styles_of_a_paint((10, 6), &prompt, paint);
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame, ["{bright_cyan}> {on red}abcdefgh", "{on red}ijkl"]);
+}
+
+#[test]
+fn a_hint_shows_in_its_own_style() {
+    let prompt = FixedPrompt::new("~ ", "> ");
+    let paint = Colored {
+        before: "ls",
+        hint: "\x1b[2m -l\x1b[0m",
+        ..Colored::default()
+    };
+
+    let [streaming, frame] = styles_of_a_paint((20, 6), &prompt, paint);
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame, ["{bright_green}~ {bright_cyan}> {}ls{dim} -l"]);
+}
+
+/// Nothing ends a style between the buffer and the hint, so one the buffer
+/// leaves open is the hint's too.
+#[test]
+fn a_style_the_buffer_leaves_open_reaches_the_hint_through_both_painters() {
+    let prompt = FixedPrompt::new("", "> ");
+    let paint = Colored {
+        before: "\x1b[31mls",
+        hint: " -l",
+        ..Colored::default()
+    };
+
+    let [streaming, frame] = styles_of_a_paint((20, 6), &prompt, paint);
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame, ["{bright_cyan}> {red}ls -l"]);
+}
+
+/// A background the last text of the block leaves open. The streaming
+/// painter clears nothing after it. The frame clears the rest of the row
+/// and the rows below while the background is on.
+#[rstest::rstest]
+#[case::by_the_buffer("\x1b[41mab", "", "{bright_cyan}> {on red}ab")]
+#[case::by_the_hint("ab", "\x1b[41m -l", "{bright_cyan}> {}ab{on red} -l")]
+fn only_the_frame_fills_the_screen_below_with_a_background_left_open(
+    #[case] before: &str,
+    #[case] hint: &str,
+    #[case] row: &str,
+) {
+    let prompt = FixedPrompt::new("", "> ");
+    let paint = Colored {
+        before,
+        hint,
+        ..Colored::default()
+    };
+
+    let [streaming, frame] = styles_of_a_paint((10, 3), &prompt, paint);
+
+    assert_eq!(streaming, [row]);
+    let filled = "{on red}          ";
+    let rest_of_the_row = " ".repeat(10 - 2 - before.len().min(2) - hint.len().min(3));
+    assert_eq!(frame, [&format!("{row}{rest_of_the_row}"), filled, filled]);
+}
+
+#[test]
+fn the_status_line_and_the_footer_show_in_their_own_styles() {
+    let prompt = FixedPrompt::new("", "> ");
+    let paint = Colored {
+        before: "ls",
+        status: "\x1b[31merror\x1b[0m: x",
+        footer: "\x1b[2mf\x1b[0m",
+        ..Colored::default()
+    };
+
+    let [streaming, frame] = styles_of_a_paint((20, 6), &prompt, paint);
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame, ["{bright_cyan}> {}ls", "{red}error{}: x", "{dim}f"]);
+}
+
+/// Nothing ends a style between the hint and the status line either. The
+/// footer is another matter, see the test below.
+#[test]
+fn a_style_the_hint_leaves_open_reaches_the_status_line_through_both_painters() {
+    let prompt = FixedPrompt::new("", "> ");
+    let paint = Colored {
+        before: "ls",
+        hint: "\x1b[31m -l",
+        status: "status",
+        ..Colored::default()
+    };
+
+    let [streaming, frame] = styles_of_a_paint((20, 6), &prompt, paint);
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame, ["{bright_cyan}> {}ls{red} -l", "{red}status"]);
+}
+
+/// The streaming painter sends one reset after the status line and the
+/// footer together, so a style the status line leaves open colors the
+/// footer. The frame ends it after the status line.
+#[test]
+fn only_the_streaming_painter_takes_a_style_the_status_line_leaves_open_into_the_footer() {
+    let prompt = FixedPrompt::new("", "> ");
+    let paint = Colored {
+        before: "ls",
+        status: "\x1b[31merror",
+        footer: "plain",
+        ..Colored::default()
+    };
+
+    let [streaming, frame] = styles_of_a_paint((20, 6), &prompt, paint);
+
+    assert_eq!(
+        streaming,
+        ["{bright_cyan}> {}ls", "{red}error", "{red}plain"]
+    );
+    assert_eq!(frame, ["{bright_cyan}> {}ls", "{red}error", "plain"]);
+}
+
+/// A status line of two lines with a background open over its line break.
+/// The frame clears the rest of the first row in it, and not of the
+/// second, which ends in the reset.
+#[test]
+fn only_the_frame_carries_an_open_background_into_the_rest_of_a_status_row() {
+    let prompt = FixedPrompt::new("", "> ");
+    let paint = Colored {
+        before: "ls",
+        status: "\x1b[41merror\nhelp",
+        ..Colored::default()
+    };
+
+    let [streaming, frame] = styles_of_a_paint((10, 6), &prompt, paint);
+
+    assert_eq!(
+        streaming,
+        ["{bright_cyan}> {}ls", "{on red}error", "{on red}help"]
+    );
+    assert_eq!(
+        frame,
+        ["{bright_cyan}> {}ls", "{on red}error     ", "{on red}help"]
+    );
+}
+
+/// The right prompt in its color, and in what it brings itself, which
+/// ends with it.
+#[rstest::rstest]
+#[case::plain("RIGHT", "{purple}RIGHT")]
+#[case::with_a_background_of_its_own("\x1b[44mRIGHT", "{purple on blue}RIGHT")]
+fn the_right_prompt_shows_in_its_color(#[case] right: &'static str, #[case] drawn: &str) {
+    let prompt = FixedPrompt::new("~ ", "> ").with_right(right, false);
+    let paint = Colored {
+        before: "l",
+        after: "s",
+        ..Colored::default()
+    };
+
+    let [streaming, frame] = styles_of_a_paint((20, 6), &prompt, paint);
+
+    assert_eq!(frame, streaming);
+    assert_eq!(
+        frame,
+        [format!(
+            "{{bright_green}}~ {{bright_cyan}}> {{}}ls         {drawn}"
+        )]
+    );
+}
+
+/// The streaming painter prints the right prompt before it resets the
+/// style of the left one, so whatever the left prompt leaves open besides
+/// its foreground shows on the right prompt. The frame writes the right
+/// prompt after the indicator's reset, in its own color alone.
+#[rstest::rstest]
+#[case::bold("\x1b[1m~ ", "bold ", "bold ", "")]
+#[case::a_background("\x1b[44m~ ", "", "", " on blue")]
+fn only_the_streaming_painter_draws_the_right_prompt_in_what_the_left_prompt_leaves_open(
+    #[case] left: &'static str,
+    #[case] bold: &str,
+    #[case] right_bold: &str,
+    #[case] on: &str,
+) {
+    let prompt = FixedPrompt::new(left, "> ").with_right("RIGHT", false);
+    let paint = Colored {
+        before: "ls",
+        ..Colored::default()
+    };
+
+    let [streaming, frame] = styles_of_a_paint((20, 6), &prompt, paint);
+
+    let text = format!("{{{bold}bright_green{on}}}~ {{{bold}bright_cyan{on}}}> {{}}ls         ");
+    assert_eq!(
+        streaming,
+        [format!("{text}{{{right_bold}purple{on}}}RIGHT")]
+    );
+    assert_eq!(frame, [format!("{text}{{purple}}RIGHT")]);
+}
+
+/// The same on the last of two prompt rows.
+#[test]
+fn only_the_streaming_painter_draws_a_right_prompt_on_the_last_row_in_the_left_prompts_style() {
+    let prompt = FixedPrompt::new("\x1b[1mdir\n", "> ").with_right("RIGHT", true);
+    let paint = Colored {
+        before: "ls",
+        ..Colored::default()
+    };
+
+    let [streaming, frame] = styles_of_a_paint((20, 6), &prompt, paint);
+
+    assert_eq!(
+        streaming,
+        [
+            "{bold bright_green}dir",
+            "{bold bright_cyan}> {}ls           {bold purple}RIGHT"
+        ]
+    );
+    assert_eq!(
+        frame,
+        [
+            "{bold bright_green}dir",
+            "{bold bright_cyan}> {}ls           {purple}RIGHT"
+        ]
+    );
+}
+
+/// The right prompt on the first of two prompt rows. The frame writes it
+/// in row order, between the two rows of the left prompt: it is drawn in
+/// what the first row left open, and its reset ends that for the second
+/// row, whose indicator is no longer bold.
+#[test]
+fn a_right_prompt_above_the_last_prompt_row_ends_the_left_prompts_style_in_the_frame() {
+    let prompt = FixedPrompt::new("\x1b[1mdir\n", "> ").with_right("RIGHT", false);
+    let paint = Colored {
+        before: "ls",
+        ..Colored::default()
+    };
+
+    let [streaming, frame] = styles_of_a_paint((20, 6), &prompt, paint);
+
+    let first_row = "{bold bright_green}dir{}            {bold purple}RIGHT";
+    assert_eq!(streaming, [first_row, "{bold bright_cyan}> {}ls"]);
+    assert_eq!(frame, [first_row, "{bright_cyan}> {}ls"]);
+}
+
+/// A prompt of three rows on a screen of three, so its first row, where
+/// the prompt's color is turned on, is above the screen. The streaming
+/// painter sends the color ahead of the rows it does print. The frame
+/// skips it with the row.
+#[test]
+fn only_the_streaming_painter_keeps_a_color_the_prompt_opened_above_the_screen() {
+    let prompt = FixedPrompt::new("a\nb\n", "> ");
+    let paint = Colored {
+        before: "1\n2",
+        ..Colored::default()
+    };
+
+    let [streaming, frame] = styles_of_a_paint((10, 3), &prompt, paint);
+
+    assert_eq!(streaming, ["{bright_green}b", "{bright_cyan}> {}1", "2"]);
+    assert_eq!(frame, ["b", "{bright_cyan}> {}1", "2"]);
+}
+
+/// One styled line that wraps onto more rows than the screen has. Its
+/// style is turned on at its start, on a row above the screen.
+#[test]
+fn only_the_streaming_painter_keeps_the_style_of_a_wrapped_line_that_starts_above_the_screen() {
+    let prompt = FixedPrompt::new("", "> ");
+    let paint = Colored {
+        before: "\x1b[31m0123456789abcdefghijklmnopqrstuvwxyz\x1b[0m",
+        ..Colored::default()
+    };
+
+    let [streaming, frame] = styles_of_a_paint((10, 3), &prompt, paint);
+
+    assert_eq!(
+        streaming,
+        ["{red}89abcdefgh", "{red}ijklmnopqr", "{red}stuvwxyz"]
+    );
+    assert_eq!(frame, ["89abcdefgh", "ijklmnopqr", "stuvwxyz"]);
+}
+
+/// A style turned on in a line above the screen and still on in the lines
+/// shown. Both painters skip the escape with its line.
+#[test]
+fn a_style_of_a_drawn_buffer_opened_in_a_line_above_the_screen_is_lost_by_both_painters() {
+    let prompt = FixedPrompt::new("", "> ");
+    let paint = Colored {
+        before: "\x1b[31m1\n2\n3\n4\n5\x1b[0m",
+        ..Colored::default()
+    };
+
+    let [streaming, frame] = styles_of_a_paint((10, 3), &prompt, paint);
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame, ["3", "4", "5"]);
+}
+
+/// The exit path prints the text after the cursor again and puts the right
+/// prompt back, each in its style, and takes the status line away.
+#[test]
+fn the_exit_paint_keeps_the_styles_of_what_it_leaves() {
+    let prompt = FixedPrompt::new("~ ", "> ").with_right("RIGHT", false);
+    let paint = Colored {
+        before: "\x1b[31ma\x1b[0m",
+        after: "\x1b[34mb\x1b[0m\nc",
+        status: "\x1b[31mstatus\x1b[0m",
+        ..Colored::default()
+    };
+
+    let [streaming, frame] = styles_of_both_painters(&[], (20, 6), &|s| {
+        s.paint_colored(&prompt, paint);
+        s.painter.move_cursor_to_end().expect("the exit failed");
+        s.screen.sync(s.painter.stdout.captured());
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(
+        frame,
+        [
+            "{bright_green}~ {bright_cyan}> {red}a{blue}b{}         {purple}RIGHT",
+            "c"
+        ]
+    );
+}

@@ -2435,6 +2435,13 @@ impl Painter {
         self.stdout.terminal_screen().rows()
     }
 
+    /// The rows a [`W::screen`] terminal shows with the style of their
+    /// cells, see [`TestScreen::styled_rows`].
+    #[cfg(test)]
+    pub(crate) fn screen_styles_for_test(&mut self) -> Vec<String> {
+        self.stdout.terminal_screen().styled_rows()
+    }
+
     /// Where a [`W::screen`] terminal has its cursor, as `(column, row)`.
     #[cfg(test)]
     pub(crate) fn screen_cursor_for_test(&mut self) -> (u16, u16) {

@@ -861,3 +861,136 @@ fn a_paint_with_a_right_prompt_and_osc_133_is_a_frame_paint() {
         ])[..]
     );
 }
+
+// Styles: the buffer as a highlighter colors it, through both painters.
+
+/// Styles the buffer in runs that end on the bytes in `self.0`: bold red,
+/// then blue on white, then underlined, and round again.
+struct StyledInRuns(&'static [usize]);
+
+impl Highlighter for StyledInRuns {
+    fn highlight(&self, line: &str, _cursor: usize) -> StyledText {
+        let styles = [
+            Style::new().bold().fg(Color::Red),
+            Style::new().fg(Color::Blue).on(Color::White),
+            Style::new().underline(),
+        ];
+        let mut styled = StyledText::new();
+        let mut start = 0;
+        let ends = self.0.iter().copied().chain([line.len()]);
+        for (end, style) in ends.zip(styles.into_iter().cycle()) {
+            let end = end.min(line.len());
+            styled.push((style, line[start..end].to_string()));
+            start = end;
+        }
+        styled
+    }
+}
+
+/// What the screen of each painter shows in color after `text` is typed
+/// and highlighted in runs that end on `ends`, under [`CONTINUED`]: the
+/// rows as `TestScreen::styled_rows` writes them, without the empty ones
+/// at the end.
+fn styles_through_both(
+    size: (u16, u16),
+    ends: &'static [usize],
+    text: &str,
+    cursor: usize,
+) -> [Vec<String>; 2] {
+    both_painters(size, |rl| {
+        rl.use_ansi_coloring = true;
+        rl.highlighter = Box::new(StyledInRuns(ends));
+        set_buffer(rl, text, cursor);
+        rl.repaint(&CONTINUED).expect("repaint failed");
+        let mut rows = rl.painter.screen_styles_for_test();
+        while rows.last().is_some_and(String::is_empty) {
+            rows.pop();
+        }
+        rows
+    })
+}
+
+/// Three runs on one line, wherever the cursor cuts them.
+#[rstest]
+#[case::the_cursor_at_the_end(8)]
+#[case::the_cursor_inside_a_run(4)]
+fn a_highlighted_line_shows_each_run_in_its_style_through_both_painters(#[case] cursor: usize) {
+    let [streaming, frame] = styles_through_both((20, 6), &[2, 3, 5], "ab cd ef", cursor);
+
+    assert_eq!(frame, streaming);
+    assert_eq!(
+        frame,
+        ["{bright_green}> {bold red}ab{blue on white} {underline}cd{bold red} ef"]
+    );
+}
+
+#[test]
+fn a_highlighted_run_keeps_its_style_over_a_soft_wrap_through_both_painters() {
+    let [streaming, frame] = styles_through_both((10, 6), &[2], "abcdefghijklmn", 14);
+
+    assert_eq!(frame, streaming);
+    assert_eq!(
+        frame,
+        [
+            "{bright_green}> {bold red}ab{blue on white}cdefgh",
+            "{blue on white}ijklmn"
+        ]
+    );
+}
+
+/// A run over a newline is styled on both lines and not on the
+/// continuation between them, which has its own color. The blank at the
+/// end of the first line is the newline's: a background shows on it.
+#[rstest]
+#[case::the_cursor_at_the_end(7)]
+#[case::the_cursor_on_the_first_line(1)]
+fn a_highlighted_run_over_a_newline_leaves_the_continuation_its_color(#[case] cursor: usize) {
+    let [streaming, frame] = styles_through_both((20, 6), &[1], "abc\ndef", cursor);
+
+    assert_eq!(frame, streaming);
+    assert_eq!(
+        frame,
+        [
+            "{bright_green}> {bold red}a{blue on white}bc ",
+            "{bright_blue}: {blue on white}def"
+        ]
+    );
+}
+
+/// A buffer of more lines than the screen has rows. The streaming painter
+/// cuts the lines above the screen out of the rendered text, and the color
+/// of the first continuation it shows goes with them. The frame has it in
+/// the row.
+#[test]
+fn only_the_frame_colors_the_first_continuation_of_a_buffer_taller_than_the_screen() {
+    let [streaming, frame] = styles_through_both((10, 3), &[2], "ab\n2\n3\n4\n5", 10);
+
+    let below = [
+        "{bright_blue}: {blue on white}4 ",
+        "{bright_blue}: {blue on white}5",
+    ];
+    assert_eq!(streaming[0], ": {blue on white}3 ");
+    assert_eq!(frame[0], "{bright_blue}: {blue on white}3 ");
+    assert_eq!(streaming[1..], below);
+    assert_eq!(frame[1..], below);
+}
+
+/// One highlighted line that wraps onto more rows than the screen has. The
+/// run's style is turned on where the run starts, on a row above the
+/// screen, and the frame skips it with that row. The streaming painter
+/// prints the whole line and lets the terminal scroll.
+#[test]
+fn only_the_streaming_painter_keeps_the_style_of_a_highlighted_line_that_starts_above_the_screen() {
+    let line = "ab0123456789abcdefghijklmnopqrstuvwxy";
+    let [streaming, frame] = styles_through_both((10, 3), &[2], line, line.len());
+
+    assert_eq!(
+        streaming,
+        [
+            "{blue on white}6789abcdef",
+            "{blue on white}ghijklmnop",
+            "{blue on white}qrstuvwxy"
+        ]
+    );
+    assert_eq!(frame, ["6789abcdef", "ghijklmnop", "qrstuvwxy"]);
+}

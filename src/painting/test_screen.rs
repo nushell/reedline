@@ -116,6 +116,58 @@ impl TestScreen {
             .collect()
     }
 
+    /// Every visible row with the style its cells are drawn in: the text of
+    /// the row, and a tag in braces wherever the style changes.
+    ///
+    /// ```text
+    /// {green}~ {cyan}> {}ls {bold red on white}-l
+    /// ```
+    ///
+    /// A row starts in the default style, which is the empty tag `{}`
+    /// anywhere else. A tag names the attributes first (`bold`, `dim`,
+    /// `italic`, `underline`, `inverse`), then the foreground, then `on` and
+    /// the background. The 16 colors go by name, the other indexed ones by
+    /// number, and RGB as `#rrggbb`.
+    ///
+    /// A cell that was erased, or never written, shows as a blank with its
+    /// background alone: that is all a terminal keeps of the style an erase
+    /// was sent in. A blank that was written keeps its whole style, as any
+    /// other grapheme. Blanks in the default style at the end of a row are
+    /// trimmed, so a row that ends in blanks of another style shows them,
+    /// which is how a color carried into the rest of a row is seen.
+    pub(crate) fn styled_rows(&self) -> Vec<String> {
+        let screen = self.parser.screen();
+        let (height, width) = screen.size();
+        (0..height.get())
+            .map(|row| {
+                let mut cells: Vec<(&str, String)> = (0..width.get())
+                    .filter_map(|col| screen.cell(row, col))
+                    .filter(|cell| !cell.is_wide_continuation())
+                    .map(|cell| match cell.contents() {
+                        "" => (" ", style_tag(cell, false)),
+                        text => (text, style_tag(cell, true)),
+                    })
+                    .collect();
+                while cells
+                    .last()
+                    .is_some_and(|(text, style)| text.trim().is_empty() && style.is_empty())
+                {
+                    cells.pop();
+                }
+                let mut line = String::new();
+                let mut current = String::new();
+                for (text, style) in cells {
+                    if style != current {
+                        line.push_str(&format!("{{{style}}}"));
+                        current = style;
+                    }
+                    line.push_str(text);
+                }
+                line
+            })
+            .collect()
+    }
+
     /// Where the cursor is, as `(column, row)` like the painter and crossterm
     /// count it. The column equals the screen width while a wrap is pending.
     pub(crate) fn cursor(&self) -> (u16, u16) {
@@ -169,6 +221,55 @@ impl TestScreen {
         screen.set_scrollback(0);
         rows
     }
+}
+
+/// The style of `cell` as [`TestScreen::styled_rows`] writes it, empty for
+/// the default style. Of a cell that is not `written` only the background.
+fn style_tag(cell: &vt100::Cell, written: bool) -> String {
+    let color = |color: vt100::Color| match color {
+        vt100::Color::Default => None,
+        vt100::Color::Idx(index) => Some(match index {
+            0 => "black".to_owned(),
+            1 => "red".to_owned(),
+            2 => "green".to_owned(),
+            3 => "yellow".to_owned(),
+            4 => "blue".to_owned(),
+            5 => "purple".to_owned(),
+            6 => "cyan".to_owned(),
+            7 => "white".to_owned(),
+            8 => "bright_black".to_owned(),
+            9 => "bright_red".to_owned(),
+            10 => "bright_green".to_owned(),
+            11 => "bright_yellow".to_owned(),
+            12 => "bright_blue".to_owned(),
+            13 => "bright_purple".to_owned(),
+            14 => "bright_cyan".to_owned(),
+            15 => "bright_white".to_owned(),
+            other => other.to_string(),
+        }),
+        vt100::Color::Rgb(r, g, b) => Some(format!("#{r:02x}{g:02x}{b:02x}")),
+    };
+    let mut words = Vec::new();
+    if written {
+        let attributes = [
+            (cell.bold(), "bold"),
+            (cell.dim(), "dim"),
+            (cell.italic(), "italic"),
+            (cell.underline(), "underline"),
+            (cell.inverse(), "inverse"),
+        ];
+        words.extend(
+            attributes
+                .into_iter()
+                .filter(|(set, _)| *set)
+                .map(|(_, name)| name.to_owned()),
+        );
+        words.extend(color(cell.fgcolor()));
+    }
+    if let Some(background) = color(cell.bgcolor()) {
+        words.push(format!("on {background}"));
+    }
+    words.join(" ")
 }
 
 /// The semantic prompt markers in `bytes`, in the order a terminal gets
@@ -230,8 +331,54 @@ pub(crate) fn semantic_marks(bytes: &[u8]) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
-    use super::semantic_marks;
+    use super::{semantic_marks, TestScreen};
     use pretty_assertions::assert_eq;
+
+    /// What a 12 by 2 screen shows of `bytes`, styles included.
+    fn styled(bytes: &str) -> Vec<String> {
+        let mut screen = TestScreen::new(12, 2);
+        screen.feed(bytes.as_bytes());
+        screen.styled_rows()
+    }
+
+    #[test]
+    fn a_tag_stands_wherever_the_style_changes() {
+        assert_eq!(
+            styled("\x1b[32m~ \x1b[36m> \x1b[0mls \x1b[1;31;47m-l\x1b[0m\r\nplain"),
+            ["{green}~ {cyan}> {}ls {bold red on white}-l", "plain"]
+        );
+    }
+
+    #[test]
+    fn a_tag_names_the_attributes_then_the_colors() {
+        assert_eq!(
+            styled("\x1b[2;3;4;7;94ma\x1b[0;38;5;208mb\x1b[0;48;2;255;136;0mc"),
+            [
+                "{dim italic underline inverse bright_blue}a{208}b{on #ff8800}c",
+                ""
+            ]
+        );
+    }
+
+    #[test]
+    fn a_wide_grapheme_is_one_cell_and_a_style_runs_on_over_a_row_break() {
+        assert_eq!(styled("\x1b[31mあb\r\nc\x1b[0m"), ["{red}あb", "{red}c"]);
+    }
+
+    /// The blanks a clear leaves keep the background it was sent in and
+    /// nothing else of the style, where blanks that were written keep all.
+    #[test]
+    fn an_erased_cell_keeps_only_its_background() {
+        assert_eq!(
+            styled("\x1b[1;31;44mab\x1b[K\x1b[0m\r\n\x1b[1;31mcd  \x1b[K\x1b[0m"),
+            ["{bold red on blue}ab{on blue}          ", "{bold red}cd  "]
+        );
+    }
+
+    #[test]
+    fn blanks_in_the_default_style_are_trimmed_from_the_end_of_a_row() {
+        assert_eq!(styled("ab  \x1b[31m\x1b[0m  "), ["ab", ""]);
+    }
 
     fn marks(bytes: &str) -> Vec<(String, String)> {
         semantic_marks(bytes.as_bytes())
