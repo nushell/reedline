@@ -12,7 +12,7 @@ use crate::{enums::ReedlineRawEvent, external_printer::ExternalOutput, CursorCon
 #[cfg(feature = "bashisms")]
 use crate::{
     history::SearchFilter,
-    menu_functions::{parse_selection_char, ParseAction},
+    utils::selection::{parse_selection_char, ParseAction},
 };
 use {
     crate::{

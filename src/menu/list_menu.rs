@@ -1,5 +1,6 @@
 use {
-    super::{menu_functions::parse_selection_char, Menu, MenuBuilder, MenuEvent, MenuSettings},
+    super::{Menu, MenuBuilder, MenuEvent, MenuSettings},
+    crate::utils::selection::parse_selection_char,
     crate::{
         core_editor::Editor,
         menu_functions::{escape_suggestions, replace_in_buffer, resolve_completer_input},

@@ -1,6 +1,7 @@
 mod query;
 
 pub(crate) mod environment;
+pub(crate) mod selection;
 pub(crate) mod text_manipulation;
 
 pub use query::{
