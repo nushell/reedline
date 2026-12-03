@@ -341,6 +341,43 @@ pub(super) struct Row {
     pub(super) wrapped: bool,
 }
 
+/// How many cells `cells` and `other` start with that leave the same on a
+/// terminal: grapheme for grapheme, each as wide and in the same style.
+///
+/// What a cell comes from is not compared, since it is not drawn: the
+/// cells of a line stay what they are on screen when a grapheme typed above
+/// it moves their buffer index. Two semantic marks are the same whatever
+/// they say. Between the cells around it a mark changes only from the one
+/// that starts a new prompt to the one of a prompt drawn again, and the
+/// cells after it on screen were written as what the first one said.
+pub(super) fn same_start(cells: &[Cell], other: &[Cell]) -> usize {
+    cells
+        .iter()
+        .zip(other)
+        .take_while(|(cell, other)| {
+            (cell.source == Source::Mark && other.source == Source::Mark)
+                || (cell.grapheme == other.grapheme
+                    && cell.width == other.width
+                    && cell.style == other.style)
+        })
+        .count()
+}
+
+/// Whether `cells` and `other` leave the same on a terminal, see
+/// [`same_start`].
+pub(super) fn send_the_same(cells: &[Cell], other: &[Cell]) -> bool {
+    cells.len() == other.len() && same_start(cells, other) == cells.len()
+}
+
+/// The last semantic mark among `cells`.
+pub(super) fn last_mark(cells: &[Cell]) -> Option<&str> {
+    cells
+        .iter()
+        .rev()
+        .find(|cell| cell.source == Source::Mark)
+        .map(|cell| cell.grapheme.as_str())
+}
+
 impl Row {
     /// Columns the cells of this row take from the left edge: every cell's
     /// width, added up. An [`Aside`] is not among them, nor does one over
@@ -663,9 +700,7 @@ impl Frame {
             .iter()
             .take(usize::from(row))
             .rev()
-            .flat_map(|row| row.cells.iter().rev())
-            .find(|cell| cell.source == Source::Mark)
-            .map(|cell| cell.grapheme.as_str())
+            .find_map(|row| last_mark(&row.cells))
     }
 
     /// Rows the frame needs on screen: the length of `rows` as a `u16`.
