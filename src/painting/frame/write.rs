@@ -35,11 +35,17 @@ pub(crate) fn make_room(anchor: u16, visible: u16, height: u16) -> Room {
 ///
 /// `shown` is what [`Frame::viewport`] answers: the frame's other rows are
 /// not drawn. Of those rows only what fits between `anchor` and the bottom
-/// of the screen is drawn, and the rows below are cleared. Making room
-/// first, by scrolling, is the caller's job, as are flushing and hiding
-/// the cursor while drawing.
-/// A row that fills the width is not cleared to its end: the terminal's
-/// cursor still sits on its last cell, and the clear would erase it.
+/// of the screen is drawn. Making room first, by scrolling, is the
+/// caller's job, as are flushing and hiding the cursor while drawing.
+///
+/// The screen is cleared from `anchor` down first, and every row is
+/// written onto a blank one. Clearing each row behind its text instead
+/// would leave the same cells, but not the same lines: a terminal that
+/// wrapped off a row keeps the two rows as one line, and tmux drops that
+/// only when the row is erased from its first column. A row that was the
+/// end of a wrapped status line and holds a shorter row now would stay
+/// joined to whatever the row below shows next, for a copy and for the
+/// reflow of a resize.
 ///
 /// Every row starts with a move to its first column, but for a row the
 /// text wrapped onto: there the terminal wraps, see [`wraps_onto`], and
@@ -51,8 +57,7 @@ pub(crate) fn make_room(anchor: u16, visible: u16, height: u16) -> Room {
 /// Every cell is drawn in the style it holds, see [`Styled`]. The terminal
 /// has to be in the default style when this starts, which the reset a
 /// paint begins with sees to, and is left in it: at the end of every row
-/// before the row is cleared or its gap erased, so that no background
-/// goes into the cleared cells, and at the end of an aside. A row thus
+/// and at the end of an aside. A row thus
 /// never depends on what was written for the row above, and one that is
 /// the first shown of a taller frame is drawn as it would be below the
 /// others.
@@ -71,14 +76,19 @@ pub(crate) fn write_frame(
         .saturating_sub(top)
         .min(height.saturating_sub(anchor));
 
+    if anchor < height {
+        out.queue(MoveTo(0, anchor))?
+            .queue(Clear(ClearType::FromCursorDown))?;
+    }
+
     for i in 0..visible {
         let screen_row = anchor + i;
         let row = &frame.rows[(top + i) as usize];
         let soft = i > 0 && wraps_onto(&frame.rows[(top + i - 1) as usize], row, width);
-        if !soft {
-            out.queue(MoveTo(0, screen_row))?;
-        }
         if row.asides.is_empty() {
+            if !soft {
+                out.queue(MoveTo(0, screen_row))?;
+            }
             let mut styled = Styled::default();
             let mut cells = row.cells.as_slice();
             if let (true, Some((first, rest))) = (soft, cells.split_first()) {
@@ -95,18 +105,9 @@ pub(crate) fn write_frame(
             }
             styled.put(cells);
             out.queue(Print(styled.take_plain()))?;
-            if row.width() < width {
-                out.queue(Clear(ClearType::UntilNewLine))?;
-            }
         } else {
             write_row_with_asides(row, screen_row, width, out)?;
         }
-    }
-
-    let below = anchor + visible;
-    if below < height {
-        out.queue(MoveTo(0, below))?
-            .queue(Clear(ClearType::FromCursorDown))?;
     }
 
     out.queue(MoveTo(
@@ -152,12 +153,13 @@ fn wraps_onto(above: &Row, row: &Row, width: u16) -> bool {
         && row.asides.is_empty()
 }
 
-/// Draw `row`, which has asides, on screen row `screen_row`, from the
-/// cursor on its first column, on a screen `width` columns wide.
+/// Draw `row`, which has asides, on screen row `screen_row`, which is
+/// blank, on a screen `width` columns wide.
 ///
 /// The row is written in the stretches it shows as, see [`Row::shown`],
 /// each from a move to its own column unless the cursor is there already.
-/// What an aside covers is not written at all.
+/// What an aside covers is not written at all, and what no stretch covers
+/// stays blank.
 ///
 /// ```text
 /// > ls -l            12:00        prompt, right prompt, buffer
@@ -174,11 +176,6 @@ fn wraps_onto(above: &Row, row: &Row, width: u16) -> bool {
 /// A move changes no style, so a style the row's own cells are in holds
 /// across one, and is ended only by the first cell drawn in another. An
 /// aside ends in the default style.
-///
-/// What no stretch covers is erased last, in the default style: a gap by
-/// as many cells as it has (`ECH`), since clearing to the end of the row
-/// would take along what is written right of it, and the rest of the row
-/// from the last column covered.
 fn write_row_with_asides(
     row: &Row,
     screen_row: u16,
@@ -194,9 +191,10 @@ fn write_row_with_asides(
     });
 
     let mut styled = Styled::default();
-    // The column the terminal's cursor is on. None once a stretch ended on
-    // the margin, where the terminal still owes its wrap.
-    let mut cursor = Some(0);
+    // The column the terminal's cursor is on. None before the first
+    // stretch, and once one ended on the margin, where the terminal still
+    // owes its wrap.
+    let mut cursor = None;
     for stretch in &stretches {
         if cursor != Some(stretch.column) {
             out.queue(MoveTo(stretch.column, screen_row))?;
@@ -209,31 +207,6 @@ fn write_row_with_asides(
         cursor = Some(stretch.end()).filter(|end| *end < width);
     }
     out.queue(Print(styled.take_plain()))?;
-
-    // What is covered, from the left, and the columns between.
-    let mut covered: Vec<(u16, u16)> = stretches
-        .iter()
-        .map(|stretch| (stretch.column, stretch.end()))
-        .filter(|(start, end)| start < end)
-        .collect();
-    covered.sort_unstable();
-    let mut reached = 0;
-    for (start, end) in covered {
-        if start > reached {
-            if cursor != Some(reached) {
-                out.queue(MoveTo(reached, screen_row))?;
-            }
-            out.queue(Print(format!("\x1b[{}X", start - reached)))?;
-            cursor = Some(reached);
-        }
-        reached = reached.max(end);
-    }
-    if reached < width {
-        if cursor != Some(reached) {
-            out.queue(MoveTo(reached, screen_row))?;
-        }
-        out.queue(Clear(ClearType::UntilNewLine))?;
-    }
     Ok(())
 }
 
