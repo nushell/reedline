@@ -360,7 +360,10 @@ impl Completer for DemoCompleter {
         let mut suggestions = vec![];
         for start in starts {
             let typed = &line[start..];
-            if typed.is_empty() {
+            // Nothing typed after a space completes nothing. An empty line
+            // offers every entry, so a menu opened on it has something to
+            // show.
+            if typed.is_empty() && !line.is_empty() {
                 continue;
             }
             let mut matches: Vec<_> = WORDS
