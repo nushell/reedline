@@ -356,3 +356,43 @@ fn the_viewport_cuts_a_menu_to_its_minimum_before_the_block(
     assert_eq!(area_rows(&frame), 3..7);
     assert_eq!(frame.viewport(screen_rows), expected);
 }
+
+/// A menu that keeps to a rectangle moves nothing. Where it has more rows
+/// than the buffer has lines below the cursor's, it is drawn over the
+/// status line and the footer as it is over the buffer: they keep their
+/// rows, and what they hold left and right of the rectangle stays.
+#[test]
+fn an_anchored_menu_is_drawn_over_the_status_line_and_the_footer() {
+    let draw = |_rows: u16, _columns: u16| "    mmm\n    mmm\n    mmm".to_owned();
+    let frame = layout(&LayoutInput {
+        status: "statusline",
+        footer: "footer",
+        menu: Some(MenuSlot {
+            wanted: 3,
+            min: 1,
+            draw: &draw,
+            columns: Some((4, 3)),
+        }),
+        ..input("ab", "\ncd")
+    });
+    assert_eq!(frame.status, 2..3);
+    assert_eq!(frame.footer, 3..4);
+    assert_eq!(area_rows(&frame), 1..4);
+    assert_eq!(
+        frame.region_map(),
+        region_map_of(
+            "
+             0 |> ab|
+               |IIBB|
+               |    B|
+             1 |cd  mmm|
+               |BB..NNN|
+               |  $|
+             2 |statmmmine|
+               |SSSSNNNSSS|
+             3 |footmmm|
+               |FFFFNNN|
+            "
+        )
+    );
+}

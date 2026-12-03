@@ -98,6 +98,11 @@ pub enum MenuPlacement {
     ///      │file_b│
     ///      ╰──────╯
     /// ```
+    ///
+    /// The rectangle takes the rows it needs and moves nothing: it is
+    /// drawn over whatever is in its way, a status line and the prompt
+    /// footer below the buffer included, as a completion box is in an
+    /// editor.
     Anchored {
         /// The first screen column of the rectangle.
         column: u16,
