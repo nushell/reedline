@@ -337,6 +337,22 @@ pub(crate) fn rows_of(text: &str, width: u16) -> u16 {
         .end
 }
 
+/// The rows a menu that needs `min` of them keeps on a screen `height`
+/// rows tall whatever the block above it takes, also when that fills the
+/// screen.
+///
+/// The cursor's row has to stay with them, so never the whole screen. And
+/// no more than half of it: the rows that go for a menu's minimum are the
+/// top of the line being edited, and a menu may say it needs every row it
+/// has, as the IDE menu does.
+///
+/// A menu sizes itself before the paint, so it is told this number too,
+/// see `Painter::kept_menu_rows`: one that counts on more rows than it is
+/// drawn on lets its selection leave them.
+pub(crate) fn kept_menu_rows(min: u16, height: u16) -> u16 {
+    min.min(height.saturating_sub(1)).min((height / 2).max(1))
+}
+
 /// Put `menu` on rows of its own below the last row of `frame`, as wide as
 /// the screen, and record the area. See [`layout`].
 ///
@@ -344,15 +360,7 @@ pub(crate) fn rows_of(text: &str, width: u16) -> u16 {
 /// those the menu draws nothing on, and every row it draws beyond them.
 fn put_menu(frame: &mut Frame, menu: MenuSlot<'_>, width: u16, height: u16) {
     let first = frame.height();
-    // The cursor's row has to stay with them, so never the whole screen.
-    // And no more than half of it: the rows that go for a menu's minimum
-    // are the top of the line being edited, and a menu may say it needs
-    // every row it has, as the IDE menu does.
-    let min = menu
-        .min
-        .min(menu.wanted)
-        .min(height.saturating_sub(1))
-        .min((height / 2).max(1));
+    let min = kept_menu_rows(menu.min, height).min(menu.wanted);
     let asked = height.saturating_sub(first).max(min);
     let text = (menu.draw)(asked, width);
     // A line break after the last row opens no row.

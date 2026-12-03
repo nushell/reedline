@@ -276,7 +276,7 @@ pub(crate) fn available_lines(painter: &Painter, min_rows: u16, max_lines: u16) 
     if lines == 0 {
         // Handle the case where a prompt uses the entire screen.
         // Drawing the menu has priority over the drawing the prompt.
-        painter.remaining_lines().min(min_rows)
+        painter.kept_menu_rows(min_rows)
     } else {
         lines
     }

@@ -911,6 +911,20 @@ impl Painter {
         self.screen_height().saturating_sub(above)
     }
 
+    /// Rows a menu that needs `min_rows` gets where the block above it
+    /// leaves fewer, as below a buffer that fills the screen.
+    ///
+    /// For a frame paint what the layout keeps for a menu, see
+    /// [`kept_menu_rows`](crate::painting::frame::kept_menu_rows). The
+    /// streaming painter draws such a menu from the anchor the paint before
+    /// left, so it answers with the rows below that.
+    pub(crate) fn kept_menu_rows(&self, min_rows: u16) -> u16 {
+        match self.block_under_menu {
+            Some(_) => crate::painting::frame::kept_menu_rows(min_rows, self.screen_height()),
+            None => self.remaining_lines().min(min_rows),
+        }
+    }
+
     /// Returns the number of lines that are available or can be made available by
     /// stripping the prompt, less the rows set aside for the status line and
     /// the footer.

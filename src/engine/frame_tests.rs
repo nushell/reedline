@@ -2019,3 +2019,26 @@ fn only_the_frame_measures_the_room_for_a_status_line_without_the_lines_a_menu_c
         ["> | wx", ">WXA0 wxa1", "wxa2  wxb3", "wxa4  wxa5", "", ""]
     );
 }
+
+/// A buffer that fills the screen leaves a menu the rows the layout keeps
+/// for it: its minimum, up to half the screen. The menu is told that
+/// number before it sizes itself, so the entries scroll when the
+/// selection moves down, and the selected one stays on the rows drawn.
+#[rstest]
+fn the_selection_stays_on_the_rows_drawn_below_a_buffer_that_fills_the_screen(
+    #[values(Kind::Columnar, Kind::Ide, Kind::IdeWithBorder)] kind: Kind,
+) {
+    let mut rl = engine(true, (30, 10));
+    insert(&mut rl, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\nwx");
+    paint(&mut rl, &BARE);
+    open(&mut rl, kind, 16);
+    let next = std::iter::repeat_n(ReedlineEvent::MenuNext, 9);
+
+    for (step, (rows, cursor)) in paints_after(&mut rl, &BARE, next).iter().enumerate() {
+        let menu = &rows[usize::from(cursor.1) + 1..];
+        assert!(
+            menu.iter().any(|row| row.contains('>')),
+            "no selection after {step} steps: {rows:#?}"
+        );
+    }
+}
