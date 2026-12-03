@@ -1876,15 +1876,13 @@ fn only_the_frame_tells_a_menu_the_rows_left_below_a_line_that_wraps() {
     assert!(!streaming.concat().contains(">WXA5"), "{streaming:?}");
 }
 
-/// The rows a menu says it needs stay on screen with the cursor's row, and
-/// rows of the block above the cursor's go for them. The IDE menu says it
-/// needs every row it has, so one with more entries than the screen has
-/// rows takes the whole screen below the cursor's row, and the rows of a
-/// wrapped line or of a prompt above it are not shown while it is open.
-/// The streaming painter gives a menu its minimum only where the cursor
-/// is on the last row of the screen.
+/// The IDE menu says it needs every row it has. Taken at its word, one
+/// with more entries than the screen has rows would push the rows of a
+/// wrapped line above the cursor off the screen while it is open. A menu's
+/// say ends at half the screen, so the line stays and the menu takes the
+/// rows below it, as through the streaming painter.
 #[test]
-fn only_the_frame_gives_the_ide_menu_every_row_it_says_it_needs() {
+fn a_long_ide_menu_leaves_the_wrapped_line_above_it_on_screen() {
     let [streaming, frame] = through_both((10, 8), |rl| {
         insert(rl, "echo 123456789012345 wx");
         open(rl, Kind::Ide, 40);
@@ -1892,15 +1890,40 @@ fn only_the_frame_gives_the_ide_menu_every_row_it_says_it_needs() {
         paint(rl, &BARE)
     });
 
-    assert_eq!(frame.0[..2], ["2345 wx", "    >wxa0"]);
-    assert_eq!(frame.0[7], "     wxa6");
-    assert_eq!(frame.1, (7, 0));
-
     assert_eq!(
-        streaming.0[..4],
+        frame.0[..4],
         ["> | echo 1", "2345678901", "2345 wx", "    >wxa0"]
     );
-    assert_eq!(streaming.1, (7, 2));
+    assert_eq!(frame.1, (7, 2));
+    assert_eq!(frame, streaming);
+}
+
+/// Only where the line being edited leaves a menu less than half the
+/// screen do its top rows go, and then just enough of them.
+#[test]
+fn a_long_ide_menu_takes_half_the_screen_from_a_line_that_fills_it() {
+    let [_, (rows, cursor)] = through_both((10, 8), |rl| {
+        insert(rl, "echo 123456789012345678901234567890123456789012345 wx");
+        open(rl, Kind::Ide, 40);
+        paint(rl, &BARE);
+        paint(rl, &BARE)
+    });
+
+    // Six rows of buffer, the cursor on the last: two go, four stay above
+    // four rows of the menu.
+    assert_eq!(
+        rows[..5],
+        [
+            "2345678901",
+            "2345678901",
+            "2345678901",
+            "2345 wx",
+            "    >wxa0"
+        ]
+    );
+    assert_eq!(cursor.1, 3);
+    assert_eq!(rows.len(), 8);
+    assert!(rows[7].trim_start().starts_with("wx"), "{rows:?}");
 }
 
 /// The IDE menu hangs its box under the cursor, from the column it is told

@@ -787,17 +787,19 @@ frame's behaviour stands:
   status line that has room under the cursor's row is not drawn.
   `only_the_frame_measures_the_room_for_a_status_line_without_the_lines_a_menu_covers`.
 
-One more where the frame differs and it is not settled which is right:
+Settled on 2026-12-03:
 
-- **The IDE menu says it needs every row it has** (`min_rows` is
-  `get_rows`), and the rows a menu needs stay whatever the block takes.
-  So an IDE menu with more entries than the screen has rows takes the
-  whole screen below the cursor's row, and the rows above it, a prompt
-  of two rows or the start of a wrapped line, are not shown while it is
-  open. The streaming painter gives a menu its minimum only with the
-  cursor on the last row of the screen. Either the rule gets a bound, or
-  the IDE menu a real minimum.
-  `only_the_frame_gives_the_ide_menu_every_row_it_says_it_needs`.
+- **A menu's minimum ends at half the screen** (`put_menu` in
+  `layout.rs`). The IDE menu says it needs every row it has (`min_rows`
+  is `get_rows`), and the rows a menu needs stay whatever the block
+  takes, so a long one took the whole screen below the cursor's row and
+  pushed a two-row prompt or the start of a wrapped line off the top.
+  Martin saw it in the demo and asked for a cap. Rows above the cursor's
+  now go only where the line being edited leaves the menu less than half
+  the screen, and then just enough of them. The menus themselves are not
+  changed, since the streaming painter reads the same `min_rows`.
+  `a_long_ide_menu_leaves_the_wrapped_line_above_it_on_screen`,
+  `a_long_ide_menu_takes_half_the_screen_from_a_line_that_fills_it`.
 
 Found with the right prompt, each pinned per painter in
 `screen_tests.rs` under "Where the painters differ on the right prompt".
@@ -914,9 +916,9 @@ twice if the engine stops handing over the bare buffer.
 4. Done: the regions, one `frame_can_paint` condition each. Status line
    and footer (P5), right prompt (P6), semantic markers (P8), the style
    per cell, and menus with their clicks (P7).
-5. Decide the two open points of P7: the IDE menu's minimum (see "Where
-   the streaming painter is wrong"), and whether the frame should scroll
-   for the buffer lines a menu covers, as the streaming painter does.
+5. Decide the open point of P7: whether the frame should scroll for the
+   buffer lines a menu covers, as the streaming painter does. The IDE
+   menu's minimum is settled, capped at half the screen.
 6. The public drawing surface for menus that draw their own cells: the
    maintainer's decision. The shape discussed is `measure` and `render`
    as default methods on `Menu`, the defaults wrapping

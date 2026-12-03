@@ -254,28 +254,35 @@ fn a_menu_keeps_its_minimum_rows_below_a_block_that_fills_the_screen() {
     assert_eq!(frame.viewport(5), 2..7);
 }
 
-/// A menu that needs more rows than it books keeps the ones it books, and
-/// one that needs the whole screen leaves the cursor's row.
+/// A menu that needs more rows than it books keeps the ones it books. One
+/// that says it needs more than half the screen, as the IDE menu does with
+/// every row it has, is held to half: the rows above the cursor's are the
+/// line being edited, and a menu does not get to push most of it off.
 #[rstest]
-#[case::more_than_it_books((2, 5), 2)]
-#[case::the_whole_screen((9, 9), 4)]
-fn the_minimum_of_a_menu_is_cut_to_what_it_books_and_to_the_screen(
+#[case::more_than_it_books(8, (2, 5), 2)]
+#[case::the_whole_screen(8, (9, 9), 4)]
+#[case::half_of_an_odd_screen(5, (9, 9), 2)]
+#[case::less_than_half_stays(8, (9, 3), 3)]
+fn the_minimum_of_a_menu_is_cut_to_what_it_books_and_to_half_the_screen(
+    #[case] height: u16,
     #[case] sizes: (u16, u16),
     #[case] expected: u16,
 ) {
     let frame = with_menu(
         LayoutInput {
-            height: 5,
-            ..input("1\n2\n3\n4\n5\n6", "")
+            height,
+            ..input("1\n2\n3\n4\n5\n6\n7\n8\n9", "")
         },
         sizes,
         "1\n2\n3\n4\n5\n6\n7\n8\n9",
     );
     let area = frame.menu_area().expect("a menu");
     assert_eq!((area.min, area.asked), (expected, expected));
-    let shown = frame.viewport(5);
-    assert_eq!(shown.end - shown.start, 5);
+    let shown = frame.viewport(height);
+    assert_eq!(shown.end - shown.start, height);
     assert!(shown.contains(&frame.cursor.row));
+    // The rows above the cursor's keep what the menu's share leaves them.
+    assert_eq!(shown.start, frame.cursor.row + 1 + expected - height);
 }
 
 /// The menu is laid out by a builder of its own: a style the buffer or the
