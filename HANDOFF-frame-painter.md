@@ -813,14 +813,12 @@ Found with the styles, each pinned per painter:
 Found with the menus (P7), each pinned per painter. In all of them the
 frame's behaviour stands:
 
-- **The streaming painter scrolls for the lines a menu covers.** It makes
-  room for the whole buffer and the menu, though the menu is drawn over
-  the lines below the cursor, and leaves that many rows empty under it.
-  When they do not fit it takes the paint for one that fills the screen
-  and starts it on the top row, over what the host printed. The frame
-  makes room for the rows it draws.
-  `only_the_frame_scrolls_for_no_more_than_a_menu_and_the_rows_above_it`,
-  `only_the_streaming_painter_moves_to_the_top_for_lines_a_menu_covers`.
+- **The streaming painter scrolls for the buffer and the menu added up.**
+  It makes room for the whole buffer and the menu, though the menu is
+  drawn over the lines below the cursor, and leaves that many rows empty
+  under it. The frame makes room for the taller of the two, see "Settled
+  on 2026-12-03" below.
+  `only_the_frame_scrolls_for_no_more_than_the_taller_of_buffer_and_menu`.
 - **Above a buffer that fills the screen the menu is drawn over the
   cursor's line**, and the cursor is left on a row of the menu. The frame
   keeps the cursor's row and the rows the menu needs below it.
@@ -865,6 +863,21 @@ Settled on 2026-12-03:
   changed, since the streaming painter reads the same `min_rows`.
   `a_long_ide_menu_leaves_the_wrapped_line_above_it_on_screen`,
   `a_long_ide_menu_takes_half_the_screen_from_a_line_that_fills_it`.
+- **The screen scrolls once, when a menu opens.** A menu covers the
+  lines below the cursor's, and they are drawn again when it closes.
+  `repaint_frame` lays the paint out a second time without the menu and
+  makes room for the taller of the two frames, so closing the menu
+  scrolls nothing. Martin's call: scrolling first, not on the way out.
+  Before, the frame made room for what it drew, and a buffer with more
+  lines under the cursor than the menu had rows scrolled on Esc. Over a
+  buffer taller than the screen the prompt goes to the top row as the
+  menu opens, where that buffer is drawn once the menu is gone. The host
+  output above goes into the scrollback, it is not drawn over. One more
+  layout on a paint with a menu open. The second frame has the hint,
+  the status line and the footer as this paint was handed them, which is
+  what the next paint draws unless the engine finds other room for them.
+  `closing_a_menu_over_lines_of_the_buffer_scrolls_nothing`,
+  `a_menu_over_a_buffer_taller_than_the_screen_moves_the_prompt_to_the_top`.
 
 Found with the right prompt, each pinned per painter in
 `screen_tests.rs` under "Where the painters differ on the right prompt".
@@ -981,9 +994,11 @@ twice if the engine stops handing over the bare buffer.
 4. Done: the regions, one `frame_can_paint` condition each. Status line
    and footer (P5), right prompt (P6), semantic markers (P8), the style
    per cell, and menus with their clicks (P7).
-5. Decide the open point of P7: whether the frame should scroll for the
-   buffer lines a menu covers, as the streaming painter does. The IDE
-   menu's minimum is settled, capped at half the screen.
+5. Done: the open points of P7. The IDE menu's minimum is capped at half
+   the screen, and the frame scrolls for the buffer lines a menu covers
+   when the menu opens. Left for a follow-up on `main`, since they change
+   the menus under both painters: the list menu's page size and the
+   description menu's rows, see "Where a menu's numbers come from".
 6. The public drawing surface for menus that draw their own cells: the
    maintainer's decision. The shape discussed is `measure` and `render`
    as default methods on `Menu`, the defaults wrapping
