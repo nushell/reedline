@@ -9,7 +9,7 @@
 //! the right answer and the streaming painter to what it does, apart.
 
 use super::*;
-use crate::{ColumnarMenu, DefaultCompleter, MenuBuilder, StyledText};
+use crate::{ColumnarMenu, DefaultCompleter, Menu, MenuBuilder, StyledText};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 use std::borrow::Cow;
@@ -369,9 +369,18 @@ fn a_click_after_the_buffer_scrolled_finds_the_row_on_screen(
     assert_eq!(streaming, frame);
 }
 
-/// Open a completion menu on the buffer, which has to start with `wx`. The
-/// frame cannot draw a menu yet, so the paints that follow fall back to the
-/// streaming painter.
+/// Repaint through the streaming painter whatever the switch says, and
+/// leave the switch as it was: what a host does that turns the frame
+/// painter off between two paints.
+fn paint_streaming(rl: &mut Reedline, prompt: &Fixed) -> (Vec<String>, (u16, u16)) {
+    let frames = rl.painter.paints_frames();
+    rl.painter.set_paints_frames(false);
+    let painted = paint(rl, prompt);
+    rl.painter.set_paints_frames(frames);
+    painted
+}
+
+/// Open a completion menu on the buffer, which has to start with `wx`.
 fn open_menu(rl: &mut Reedline) {
     rl.completer = Box::new(DefaultCompleter::new_with_wordlen(
         vec!["wxyz1".into(), "wxyz2".into()],
@@ -385,18 +394,19 @@ fn open_menu(rl: &mut Reedline) {
     assert!(rl.menus.iter().any(|menu| menu.is_active()), "setup");
 }
 
-/// A paint the frame cannot draw goes through the streaming painter, and a
-/// click after it has to map through that paint, not through the frame of
-/// the one before. Under an open menu a click on the buffer does nothing,
-/// where the frame before had the end of its first line.
+/// A paint by the streaming painter after one by the frame, as when the
+/// switch is turned off: a click after it has to map through that paint,
+/// not through the frame of the one before. Under an open menu a click on
+/// the buffer does nothing, where the frame before had the end of its
+/// first line.
 #[test]
-fn a_click_after_a_paint_that_fell_back_maps_through_the_streaming_layout() {
+fn a_click_after_a_streaming_paint_maps_through_the_streaming_layout() {
     let [streaming, frame] = both_painters((20, 6), |rl| {
         set_buffer(rl, "ab\ncd", 0);
         paint(rl, &BARE);
         set_buffer(rl, "wxyz", 0);
         open_menu(rl);
-        paint(rl, &BARE);
+        paint_streaming(rl, &BARE);
         (click(rl, (5, 0)), painted_a_frame(rl))
     });
 
@@ -412,7 +422,7 @@ fn a_click_after_a_frame_paint_does_not_map_through_an_older_streaming_layout() 
     let [streaming, frame] = both_painters((20, 6), |rl| {
         set_buffer(rl, "wxyz", 0);
         open_menu(rl);
-        paint(rl, &BARE);
+        paint_streaming(rl, &BARE);
         rl.deactivate_menus();
         set_buffer(rl, "あb\ncd", 7);
         paint(rl, &BARE);
@@ -431,7 +441,7 @@ fn a_frame_paint_drops_the_snapshot_of_the_streaming_paint_before_it() {
     set_buffer(&mut rl, "wxyz", 0);
 
     open_menu(&mut rl);
-    paint(&mut rl, &BARE);
+    paint_streaming(&mut rl, &BARE);
     assert!(rl.last_render_snapshot.is_some());
 
     rl.deactivate_menus();
@@ -994,4 +1004,645 @@ fn a_highlighted_line_that_starts_above_the_screen_keeps_its_style_through_both_
             "{blue on white}qrstuvwxy"
         ]
     );
+}
+
+// An open menu through the whole engine: the four menus as hosts use them,
+// sized by their own `update_working_details`, opened and moved by events.
+
+/// Suggests `self.0` values that start with what is typed before the
+/// cursor, `wxa0`, `wxa1`, ... and every fourth one `wxb..`, each with a
+/// description of two lines when `self.1`.
+struct Words(usize, bool);
+
+impl crate::Completer for Words {
+    fn complete(&mut self, line: &str, pos: usize) -> crate::CompletionResult {
+        let typed = line.get(..pos).unwrap_or(line);
+        let word = typed.rsplit(['\n', ' ']).next().unwrap_or(typed);
+        let values: Vec<crate::Suggestion> = (0..self.0)
+            .map(|n| match n % 4 {
+                3 => format!("wxb{n}"),
+                _ => format!("wxa{n}"),
+            })
+            .filter(|value| value.starts_with(word))
+            .map(|value| crate::Suggestion {
+                description: self
+                    .1
+                    .then(|| format!("about {value}\nand a second line of it")),
+                value,
+                span: crate::Span {
+                    start: pos.saturating_sub(word.len()),
+                    end: pos,
+                },
+                ..Default::default()
+            })
+            .collect();
+        crate::CompletionResult::fresh(values)
+    }
+}
+
+/// The menus a host can open, as these tests configure them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    Columnar,
+    List,
+    Ide,
+    IdeWithBorder,
+    IdeWithDescription,
+    Description,
+}
+
+impl Kind {
+    /// The menu, named `completion_menu`.
+    fn menu(self) -> ReedlineMenu {
+        let name = "completion_menu";
+        let menu: Box<dyn Menu> = match self {
+            Kind::Columnar => Box::new(
+                ColumnarMenu::default()
+                    .with_name(name)
+                    .with_columns(2)
+                    .with_column_width(Some(6)),
+            ),
+            Kind::List => Box::new(crate::ListMenu::default().with_name(name).with_page_size(4)),
+            Kind::Ide | Kind::IdeWithDescription => {
+                Box::new(crate::IdeMenu::default().with_name(name))
+            }
+            Kind::IdeWithBorder => Box::new(
+                crate::IdeMenu::default()
+                    .with_name(name)
+                    .with_default_border(),
+            ),
+            Kind::Description => Box::new(
+                crate::DescriptionMenu::default()
+                    .with_name(name)
+                    .with_columns(2)
+                    .with_selection_rows(2)
+                    .with_description_rows(2),
+            ),
+        };
+        ReedlineMenu::EngineCompleter(menu)
+    }
+
+    /// Whether the suggestions of this menu come with a description.
+    fn described(self) -> bool {
+        matches!(self, Kind::IdeWithDescription | Kind::Description)
+    }
+}
+
+/// Send `event` to the engine, as a key bound to it would.
+fn send(rl: &mut Reedline, event: ReedlineEvent) {
+    rl.handle_event(&BARE, event).expect("the event failed");
+}
+
+/// Open a menu of `kind` over `count` suggestions for the word before the
+/// cursor, which has to start with `wx`.
+fn open(rl: &mut Reedline, kind: Kind, count: usize) {
+    rl.completer = Box::new(Words(count, kind.described()));
+    rl.menus.push(kind.menu());
+    send(rl, ReedlineEvent::Menu("completion_menu".into()));
+    assert!(rl.menus.iter().any(|menu| menu.is_active()), "setup");
+}
+
+/// As [`both_painters`], for paints the frame has to draw itself, a menu
+/// included: the last paint of the frame engine must have been a frame
+/// paint, or the test compares the streaming painter with itself.
+fn through_both<T>(size: (u16, u16), run: impl Fn(&mut Reedline) -> T) -> [T; 2] {
+    both_painters(size, |rl| {
+        let out = run(rl);
+        assert_eq!(painted_a_frame(rl), rl.painter.paints_frames());
+        out
+    })
+}
+
+/// Repaint under `prompt` and return the screen in color: its rows as
+/// `TestScreen::styled_rows` writes them, without the empty ones at the
+/// end, and the cursor.
+fn paint_styled(rl: &mut Reedline, prompt: &Fixed) -> (Vec<String>, (u16, u16)) {
+    rl.repaint(prompt).expect("repaint failed");
+    let mut rows = rl.painter.screen_styles_for_test();
+    while rows.last().is_some_and(String::is_empty) {
+        rows.pop();
+    }
+    (rows, rl.painter.screen_cursor_for_test())
+}
+
+/// A screen with its cursor, as [`paint`] and [`paint_styled`] return it.
+type Screen = (Vec<String>, (u16, u16));
+
+/// The paint with a menu open, and the paint after each of `events`.
+fn paints_after(
+    rl: &mut Reedline,
+    prompt: &Fixed,
+    events: impl IntoIterator<Item = ReedlineEvent>,
+) -> Vec<Screen> {
+    let mut screens = vec![paint(rl, prompt)];
+    for event in events {
+        send(rl, event);
+        screens.push(paint(rl, prompt));
+    }
+    screens
+}
+
+/// A paint with a menu open is a frame paint: nothing falls back to the
+/// streaming painter any more but a paint with the switch off.
+#[rstest]
+fn a_paint_with_a_menu_open_is_a_frame_paint(
+    #[values(
+        Kind::Columnar,
+        Kind::List,
+        Kind::Ide,
+        Kind::IdeWithBorder,
+        Kind::IdeWithDescription,
+        Kind::Description
+    )]
+    kind: Kind,
+) {
+    let [streaming, frame] = both_painters((30, 12), |rl| {
+        insert(rl, "wx");
+        open(rl, kind, 6);
+        paint(rl, &BARE);
+        (
+            painted_a_frame(rl),
+            rl.painter
+                .frame_map_for_test()
+                .is_some_and(|map| map.contains("|NN")),
+        )
+    });
+
+    assert_eq!(streaming, (false, false));
+    assert_eq!(frame, (true, true));
+}
+
+/// The columnar menu as it opens, and after the selection moved to its
+/// last entry: the rows both painters draw, written out.
+#[test]
+fn a_columnar_menu_opens_below_the_buffer_through_both_painters() {
+    let [streaming, frame] = through_both((30, 6), |rl| {
+        insert(rl, "wx");
+        open(rl, Kind::Columnar, 6);
+        paints_after(rl, &BARE, [ReedlineEvent::MenuPrevious])
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(
+        frame[0].0[..5],
+        ["> | wx", ">WXA0 wxa1", "wxa2  wxb3", "wxa4  wxa5", ""]
+    );
+    assert_eq!(
+        frame[1].0[..5],
+        ["> | wx", "wxa0  wxa1", "wxa2  wxb3", "wxa4  >WXA5", ""]
+    );
+    assert_eq!(frame[1].1, (6, 0));
+}
+
+/// Each menu as it opens and as the selection moves through it, with the
+/// styles it draws its entries and the selected one in, and without
+/// coloring, where a marker shows the selection.
+#[rstest]
+fn a_menu_and_its_selection_draw_the_same_through_both_painters(
+    #[values(
+        Kind::Columnar,
+        Kind::List,
+        Kind::Ide,
+        Kind::IdeWithBorder,
+        Kind::IdeWithDescription,
+        Kind::Description
+    )]
+    kind: Kind,
+    #[values(false, true)] colors: bool,
+) {
+    let [streaming, frame] = through_both((30, 12), |rl| {
+        rl.use_ansi_coloring = colors;
+        insert(rl, "wx");
+        open(rl, kind, 6);
+        let mut screens = vec![paint_styled(rl, &BARE)];
+        for event in [
+            ReedlineEvent::MenuNext,
+            ReedlineEvent::MenuDown,
+            ReedlineEvent::MenuRight,
+            ReedlineEvent::MenuUp,
+            ReedlineEvent::MenuLeft,
+            ReedlineEvent::MenuPrevious,
+        ] {
+            send(rl, event);
+            screens.push(paint_styled(rl, &BARE));
+        }
+        screens
+    });
+
+    assert_eq!(frame, streaming);
+    // The selection shows, in a style or by its marker.
+    let shown = frame[0].0[1..].concat();
+    assert!(
+        shown.contains(if colors { "inverse" } else { ">" }),
+        "no selection in {shown:?}"
+    );
+}
+
+/// The selected entry of a menu in the frame holds the style the menu
+/// drew it in, and the entries beside it theirs.
+#[test]
+fn the_selected_entry_of_a_menu_keeps_its_style_in_the_frame() {
+    let [streaming, frame] = through_both((30, 6), |rl| {
+        rl.use_ansi_coloring = true;
+        insert(rl, "wx");
+        open(rl, Kind::Columnar, 4);
+        paint_styled(rl, &BARE)
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(
+        frame.0[1..],
+        [
+            "{bold underline inverse green}wx{bold inverse green}a0{}  \
+             {underline bright_black}wx{bright_black}a1",
+            "{underline bright_black}wx{bright_black}a2{}  \
+             {underline bright_black}wx{bright_black}b3",
+        ]
+    );
+}
+
+/// More entries than the screen has rows: the menu scrolls or pages as the
+/// selection moves down, and both painters show the same part of it.
+#[rstest]
+fn a_long_menu_scrolls_the_same_through_both_painters(
+    #[values(
+        Kind::Columnar,
+        Kind::List,
+        Kind::Ide,
+        Kind::IdeWithBorder,
+        Kind::IdeWithDescription,
+        Kind::Description
+    )]
+    kind: Kind,
+) {
+    let [streaming, frame] = through_both((30, 6), |rl| {
+        insert(rl, "wx");
+        open(rl, kind, 40);
+        let down = std::iter::repeat_n(ReedlineEvent::MenuDown, 12);
+        let pages = std::iter::repeat_n(ReedlineEvent::MenuPageNext, 3);
+        paints_after(rl, &BARE, down.chain(pages))
+    });
+
+    assert_eq!(frame, streaming);
+    assert!(
+        frame.iter().any(|screen| screen != &frame[0]),
+        "the menu did not move"
+    );
+    // The prompt stays on the top row and the menu within the screen.
+    assert!(frame.iter().all(|(rows, _)| rows[0].ends_with("wx")));
+}
+
+/// A status line and a footer with a menu open: above the menu while it
+/// leaves them their rows, the footer the first to give way and the status
+/// line after it. Each menu sizes itself around them in its own way, and
+/// both painters agree on what is left.
+#[rstest]
+fn a_status_line_and_a_footer_above_a_menu_draw_the_same_through_both_painters(
+    #[values(
+        Kind::Columnar,
+        Kind::List,
+        Kind::Ide,
+        Kind::IdeWithBorder,
+        Kind::IdeWithDescription,
+        Kind::Description
+    )]
+    kind: Kind,
+    #[values(14, 8, 5)] height: u16,
+) {
+    let [streaming, frame] = through_both((30, height), |rl| {
+        rl.status_line = Some(Box::new(FixedStatus));
+        insert(rl, "wx");
+        open(rl, kind, 6);
+        paints_after(rl, &FOOTED, [ReedlineEvent::MenuNext])
+    });
+
+    assert_eq!(frame, streaming);
+    if height == 14 {
+        assert_eq!(frame[0].0[1..3], ["status", "footer"]);
+    }
+}
+
+/// The columnar menu shrinks to leave the status line its row, and the
+/// footer gives its rows to the menu.
+#[test]
+fn the_footer_gives_way_to_a_columnar_menu_through_both_painters() {
+    let [streaming, frame] = through_both((30, 6), |rl| {
+        rl.status_line = Some(Box::new(FixedStatus));
+        insert(rl, "wx");
+        open(rl, Kind::Columnar, 6);
+        paint(rl, &FOOTED)
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(
+        frame.0,
+        [
+            "> | wx",
+            "status",
+            ">WXA0 wxa1",
+            "wxa2  wxb3",
+            "wxa4  wxa5",
+            ""
+        ]
+    );
+}
+
+/// A buffer of three lines with the cursor on the first: the menu opens
+/// below that line, over the other two.
+#[rstest]
+fn a_menu_under_the_first_line_of_a_buffer_covers_the_lines_below(
+    #[values(
+        Kind::Columnar,
+        Kind::List,
+        Kind::Ide,
+        Kind::IdeWithBorder,
+        Kind::IdeWithDescription,
+        Kind::Description
+    )]
+    kind: Kind,
+) {
+    let [streaming, frame] = through_both((30, 12), |rl| {
+        set_buffer(rl, "wx\nlower\nthird", 2);
+        open(rl, kind, 6);
+        paints_after(rl, &CONTINUED, [ReedlineEvent::MenuNext])
+    });
+
+    assert_eq!(frame, streaming);
+    assert!(frame[0].0[0].ends_with("wx"));
+    assert!(!frame[0].0.concat().contains("lower"));
+    assert_eq!(frame[0].1 .1, 0);
+}
+
+/// The cursor on the last of three lines: the menu opens below the buffer.
+#[rstest]
+fn a_menu_under_the_last_line_of_a_buffer_draws_the_same_through_both_painters(
+    #[values(
+        Kind::Columnar,
+        Kind::List,
+        Kind::Ide,
+        Kind::IdeWithBorder,
+        Kind::IdeWithDescription,
+        Kind::Description
+    )]
+    kind: Kind,
+) {
+    let [streaming, frame] = through_both((30, 12), |rl| {
+        insert(rl, "first\nsecond\nwx");
+        open(rl, kind, 6);
+        paints_after(
+            rl,
+            &CONTINUED,
+            std::iter::repeat_n(ReedlineEvent::MenuDown, 5),
+        )
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame[0].0[1..3], [": second", ": wx"]);
+    assert_eq!(frame[0].1, (4, 2));
+}
+
+/// An engine whose prompt is on the last of `height` rows, below what the
+/// host printed.
+fn at_the_bottom(rl: &mut Reedline, height: u16) {
+    let rows = usize::from(height - 1);
+    rl.painter
+        .host_output_for_test("\r\n".repeat(rows).as_bytes());
+    rl.painter.force_prompt_anchored_for_test(height - 1);
+}
+
+/// A menu opened with the prompt on the last row: the screen scrolls far
+/// enough for the rows the menu needs, and painting again scrolls no
+/// further. (The IDE menu moves its box on the second paint, by the width
+/// of the indicator it had not drawn when it placed the first.)
+#[rstest]
+fn a_menu_opened_on_the_last_row_scrolls_into_view_through_both_painters(
+    #[values(
+        Kind::Columnar,
+        Kind::Ide,
+        Kind::IdeWithBorder,
+        Kind::IdeWithDescription,
+        Kind::Description
+    )]
+    kind: Kind,
+) {
+    let [streaming, frame] = through_both((30, 8), |rl| {
+        at_the_bottom(rl, 8);
+        insert(rl, "wx");
+        open(rl, kind, 6);
+        [paint(rl, &BARE), paint(rl, &BARE)]
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame[0].1, frame[1].1);
+    let (rows, cursor) = &frame[0];
+    assert!(rows[usize::from(cursor.1)].ends_with("wx"));
+    assert_ne!(rows[usize::from(cursor.1) + 1], "");
+}
+
+/// The banner of the list menu is wider than these 30 columns and wraps.
+/// The menu books a row for it, the terminal uses two, and the streaming
+/// painter, which printed the text and let the terminal wrap it, is a row
+/// off from then on: the cursor sits a row below the buffer and the next
+/// paint leaves a copy of the prompt row above. The frame wraps the row
+/// itself and knows the rows it takes.
+#[test]
+fn only_the_frame_counts_the_rows_a_menu_wraps_onto() {
+    let [streaming, frame] = both_painters((30, 8), |rl| {
+        at_the_bottom(rl, 8);
+        insert(rl, "wx");
+        open(rl, Kind::List, 6);
+        [paint(rl, &BARE), paint(rl, &BARE)]
+    });
+
+    let rows = [
+        "",
+        "> ? wx",
+        "0: >WXA0",
+        "1: wxa1",
+        "2: wxa2",
+        "3: wxb3",
+        "Page 1: records 0 - 3  total:",
+        "6",
+    ];
+    assert_eq!(frame[0], (rows.map(String::from).to_vec(), (6, 1)));
+    assert_eq!(frame[1], frame[0]);
+
+    assert_eq!(streaming[0].0, rows);
+    assert_eq!(streaming[0].1, (6, 2));
+    assert_eq!(streaming[1].0[..2], ["> ? wx", "> ? wx"]);
+}
+
+/// A buffer of more lines than the screen has rows, with the cursor on
+/// its last line. The frame keeps the cursor's row on screen and the menu
+/// below it. The streaming painter draws the menu over the cursor's line.
+#[rstest]
+fn only_the_frame_keeps_the_cursors_line_of_a_tall_buffer_above_a_menu(
+    #[values(
+        Kind::Columnar,
+        Kind::List,
+        Kind::Ide,
+        Kind::IdeWithBorder,
+        Kind::IdeWithDescription,
+        Kind::Description
+    )]
+    kind: Kind,
+) {
+    let [streaming, frame] = both_painters((30, 5), |rl| {
+        insert(rl, "1\n2\n3\n4\n5\n6\nwx");
+        paint(rl, &BARE);
+        open(rl, kind, 6);
+        [paint(rl, &BARE), paint(rl, &BARE)]
+    });
+
+    let (rows, cursor) = &frame[0];
+    assert_eq!(rows[usize::from(cursor.1)], "wx");
+    assert_eq!(cursor.0, 2);
+    assert_ne!(rows[usize::from(cursor.1) + 1], "", "no menu below");
+    assert_eq!(frame[1], frame[0]);
+
+    assert!(!streaming[0].0.iter().any(|row| row == "wx"));
+}
+
+/// Esc closes the menu, and the paint after it leaves none of its rows.
+#[rstest]
+fn a_closed_menu_leaves_nothing_on_screen_through_both_painters(
+    #[values(
+        Kind::Columnar,
+        Kind::List,
+        Kind::Ide,
+        Kind::IdeWithBorder,
+        Kind::IdeWithDescription,
+        Kind::Description
+    )]
+    kind: Kind,
+) {
+    let [streaming, frame] = through_both((30, 12), |rl| {
+        rl.status_line = Some(Box::new(FixedStatus));
+        insert(rl, "wx");
+        open(rl, kind, 6);
+        paints_after(rl, &BARE, [ReedlineEvent::Esc])
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame[1].0[..3], ["> wx", "status", ""]);
+    assert!(frame[1].0[2..].iter().all(String::is_empty));
+}
+
+/// Typing narrows the menu to fewer entries and a backspace widens it
+/// again: nothing is left of the rows it gave up.
+#[rstest]
+fn a_menu_that_shrinks_and_grows_draws_the_same_through_both_painters(
+    #[values(
+        Kind::Columnar,
+        Kind::List,
+        Kind::Ide,
+        Kind::IdeWithBorder,
+        Kind::IdeWithDescription,
+        Kind::Description
+    )]
+    kind: Kind,
+) {
+    let [streaming, frame] = through_both((30, 14), |rl| {
+        insert(rl, "wx");
+        open(rl, kind, 9);
+        // The IDE menu places its box a paint late, see above.
+        paint(rl, &BARE);
+        paints_after(
+            rl,
+            &BARE,
+            [
+                ReedlineEvent::Edit(vec![EditCommand::InsertChar('b')]),
+                ReedlineEvent::Edit(vec![EditCommand::Backspace]),
+            ],
+        )
+    });
+
+    assert_eq!(frame, streaming);
+    assert!(frame[0].0.concat().contains("wxa0") || frame[0].0.concat().contains("WXA0"));
+    assert!(!frame[1].0.concat().to_lowercase().contains("wxa"));
+    assert_eq!(frame[2].0, frame[0].0);
+}
+
+/// With persistent menus a menu stays open over an emptied buffer.
+#[rstest]
+fn a_persistent_menu_stays_open_through_both_painters(
+    #[values(
+        Kind::Columnar,
+        Kind::List,
+        Kind::Ide,
+        Kind::IdeWithBorder,
+        Kind::IdeWithDescription,
+        Kind::Description
+    )]
+    kind: Kind,
+    #[values(false, true)] persistent: bool,
+) {
+    let [streaming, frame] = through_both((30, 12), |rl| {
+        rl.persistent_menus = persistent;
+        insert(rl, "wx");
+        open(rl, kind, 6);
+        let backspace = || ReedlineEvent::Edit(vec![EditCommand::Backspace]);
+        paints_after(rl, &BARE, [backspace(), backspace()])
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame[2].0[1].is_empty(), !persistent);
+}
+
+/// A right prompt, colors and OSC 133 while a menu is open: the same
+/// screen and the same markers, and the menu's rows follow the mark that
+/// says the input started.
+#[rstest]
+fn a_menu_below_a_right_prompt_and_markers_draws_the_same_through_both_painters(
+    #[values(
+        Kind::Columnar,
+        Kind::List,
+        Kind::Ide,
+        Kind::IdeWithBorder,
+        Kind::IdeWithDescription,
+        Kind::Description
+    )]
+    kind: Kind,
+) {
+    let [streaming, frame] = through_both((30, 12), |rl| {
+        rl.use_ansi_coloring = true;
+        rl.painter
+            .set_semantic_markers(Some(crate::Osc133Markers::boxed()));
+        insert(rl, "wx");
+        open(rl, kind, 6);
+        let screen = paint_styled(rl, &WITH_RIGHT);
+        let marks: Vec<String> = crate::painting::semantic_marks(rl.painter.captured_for_test())
+            .into_iter()
+            .map(|(mark, _)| mark)
+            .collect();
+        (screen, marks)
+    });
+
+    assert_eq!(frame, streaming);
+    assert!(frame.0 .0[0].ends_with("{purple}R"));
+    assert_eq!(frame.1, ["133;A;k=i", "133;P;k=r", "133;B"]);
+}
+
+/// Enter with a menu open takes the selected entry into the buffer and
+/// closes the menu.
+#[rstest]
+fn accepting_an_entry_of_a_menu_completes_the_buffer_through_both_painters(
+    #[values(
+        Kind::Columnar,
+        Kind::Ide,
+        Kind::IdeWithBorder,
+        Kind::IdeWithDescription
+    )]
+    kind: Kind,
+) {
+    let [streaming, frame] = through_both((30, 12), |rl| {
+        insert(rl, "wx");
+        open(rl, kind, 6);
+        let screens = paints_after(rl, &BARE, [ReedlineEvent::MenuNext, ReedlineEvent::Enter]);
+        (screens, rl.editor.get_buffer().to_owned())
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame.1, "wxa1");
+    assert_eq!(frame.0[2].0[..2], ["> wxa1", ""]);
 }

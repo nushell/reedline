@@ -1259,11 +1259,12 @@ impl Painter {
         let reserved_footer_rows = std::mem::take(&mut self.footer_rows);
 
         // After the takes, so a frame paint consumes the rows too.
-        if self.frame_can_paint(menu) {
+        if self.frame_can_paint() {
             return self.repaint_frame(
                 prompt,
                 lines,
                 prompt_mode,
+                menu,
                 reserved_status_rows,
                 reserved_footer_rows,
                 use_ansi_coloring,
@@ -4152,10 +4153,12 @@ mod tests {
     /// Minimal `Menu` reporting a fixed block of rows. `menu_string` draws them,
     /// `menu_required_lines` books them, and both derive from the same string so
     /// a test cannot describe a menu that draws more rows than it reserved.
+    /// It needs `min_rows` of them, one unless a test says otherwise.
     /// Everything else is unreachable in these tests.
     pub(super) struct TestMenu {
         contents: String,
         settings: MenuSettings,
+        min_rows: u16,
     }
 
     impl TestMenu {
@@ -4163,7 +4166,13 @@ mod tests {
             Self {
                 contents: contents.to_string(),
                 settings: MenuSettings::default(),
+                min_rows: 1,
             }
+        }
+
+        pub(super) fn with_min_rows(mut self, min_rows: u16) -> Self {
+            self.min_rows = min_rows;
+            self
         }
     }
 
@@ -4214,7 +4223,7 @@ mod tests {
             self.contents.lines().count() as u16
         }
         fn min_rows(&self) -> u16 {
-            unimplemented!()
+            self.min_rows
         }
         fn get_values(&self) -> &[Suggestion] {
             unimplemented!()

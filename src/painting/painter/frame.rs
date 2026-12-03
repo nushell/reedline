@@ -1,16 +1,15 @@
 //! The frame painter: lay the paint out as a `Frame` first, then draw it
 //! from the prompt's anchor row.
 //!
-//! The streaming painter in `painter.rs` still draws what the frame cannot
-//! yet, see [`Painter::frame_can_paint`]. Each of its conditions goes away
-//! as the frame learns to draw that part, and the streaming painter with
-//! the last of them.
+//! The streaming painter in `painter.rs` draws every paint while the switch
+//! is off, see [`Painter::frame_can_paint`], and goes away with the switch.
 
 use nu_ansi_term::Style;
 use std::{borrow::Cow, ops::Range};
 
 use crate::painting::frame::{
-    click_offset, layout, make_room, write_frame, Frame, Hit, LayoutInput, Marks, Position,
+    click_offset, layout, make_room, write_frame, Frame, Hit, LayoutInput, Marks, MenuSlot,
+    Position,
 };
 
 use super::*;
@@ -132,14 +131,15 @@ fn reserved_rows_text(text: &str, rows: u16, use_ansi_coloring: bool) -> Cow<'_,
 
 impl Painter {
     /// Whether this paint can go through the frame layout, which draws the
-    /// prompt with its right prompt, the buffer, the hint, the status line
-    /// and the footer, and sends the semantic markers.
+    /// prompt with its right prompt, the buffer, the hint, the status line,
+    /// the footer and an open menu, and sends the semantic markers.
     ///
-    /// What it cannot draw yet is named here: a menu.
+    /// Nothing is refused but by the switch. A part the frame cannot draw
+    /// is named here, and its paints go to the streaming painter:
     /// [`Painter::repaint_frame`] names every part of the lines it is
     /// handed, so a new one cannot go undrawn unnoticed.
-    pub(super) fn frame_can_paint(&self, menu: Option<&ReedlineMenu>) -> bool {
-        self.paints_frames && menu.is_none()
+    pub(super) fn frame_can_paint(&self) -> bool {
+        self.paints_frames
     }
 
     /// The semantic markers a frame painted now carries, `None` while
@@ -165,12 +165,17 @@ impl Painter {
     /// set aside for the status line and the footer. They only say whether
     /// each is drawn: how many rows it takes is the layout's to count, and
     /// whether those fit the screen is [`Frame::viewport`]'s to say.
+    ///
+    /// An open `menu` is handed to the layout as the rows it books, the
+    /// rows it needs and its `menu_string`, see [`MenuSlot`]. The layout
+    /// chooses its area and asks for exactly that.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn repaint_frame(
         &mut self,
         prompt: &dyn Prompt,
         lines: &PromptLines,
         prompt_mode: PromptEditMode,
+        menu: Option<&ReedlineMenu>,
         reserved_status_rows: u16,
         reserved_footer_rows: u16,
         use_ansi_coloring: bool,
@@ -216,6 +221,23 @@ impl Painter {
         let footer = reserved_rows_text(footer, reserved_footer_rows, use_ansi_coloring);
         let (before, after) = lines.frame_buffer();
         let width = self.screen_width();
+        // The menu as the streaming painter prints it: without coloring
+        // whatever a menu left of its SGR is taken out, once for every
+        // menu, see `Painter::print_menu`.
+        let draw_menu = |rows: u16, _columns: u16| {
+            let text = menu.map_or_else(String::new, |menu| {
+                menu.menu_string(rows, use_ansi_coloring)
+            });
+            match use_ansi_coloring {
+                true => text,
+                false => plain_menu_text(&text).into_owned(),
+            }
+        };
+        let slot = menu.map(|menu| MenuSlot {
+            wanted: menu.menu_required_lines(width),
+            min: menu.min_rows(),
+            draw: &draw_menu,
+        });
         let lay_out = |marks: &Option<PaintMarks>, height: u16| {
             layout(&LayoutInput {
                 prompt_left: &parts.left,
@@ -229,22 +251,22 @@ impl Painter {
                 prompt_right: &parts.right,
                 right_prompt_on_last_line: *right_prompt_on_last_line,
                 marks: marks.as_ref().map(PaintMarks::borrowed),
-                menu: None,
+                menu: slot,
                 width,
                 height,
             })
         };
 
         let mut marks = self.paint_marks();
-        let height = self.screen_height();
-        let mut frame = lay_out(&marks, height);
+        let height_before = self.screen_height();
+        let mut frame = lay_out(&marks, height_before);
 
         // As `repaint_buffer` starts, with the frame's own row counts. The
         // layout above is pure, so the reset and the hide are still the
         // first bytes out. Everything that asks the terminal runs in there,
         // before anything is drawn. Its reconcile can grow the height, which
         // changes the rows shown, so they are worked out again after.
-        let shown = frame.viewport(height);
+        let shown = frame.viewport(height_before);
         self.begin_paint(
             frame.prompt_rows(),
             frame
@@ -257,9 +279,10 @@ impl Painter {
         // The reconcile can also find the prompt on another row, and then
         // the full prompt start is due again. The marks take no column, so
         // the frame laid out again has the rows and the cursor of the first.
+        // A height that grew changes the area of a menu, and nothing else.
         let marks_now = self.paint_marks();
         let height = self.screen_height();
-        if marks_now != marks {
+        if marks_now != marks || (slot.is_some() && height != height_before) {
             marks = marks_now;
             frame = lay_out(&marks, height);
         }

@@ -1283,8 +1283,8 @@ fn a_screen_cell_maps_through_the_first_frame_row_shown() {
         .expect("no anchor");
 })]
 #[case::a_paint_by_the_streaming_painter(|s: &mut Session| {
-    let menu = ReedlineMenu::EngineCompleter(Box::new(super::tests::TestMenu::new("m1")));
-    s.paint_with(&FixedPrompt::new("> ", ""), "ab\ncd", "", "", Some(&menu));
+    s.painter.set_paints_frames(false);
+    s.paint(&FixedPrompt::new("> ", ""), "ab\ncd", "");
 })]
 fn the_frame_of_a_paint_is_not_asked_once_something_else_drew(#[case] then: fn(&mut Session)) {
     let mut session = frame_session();
@@ -2866,5 +2866,452 @@ fn the_exit_paint_keeps_the_styles_of_what_it_leaves() {
             "{bright_green}~ {bright_cyan}> {red}a{blue}b{}         {purple}RIGHT",
             "c"
         ]
+    );
+}
+
+// An open menu as rows of the frame, on 20 columns unless a test says
+// otherwise.
+
+/// What a paint under an open menu holds besides the prompt and the menu.
+#[derive(Clone, Copy, Default)]
+struct UnderMenu<'a> {
+    before: &'a str,
+    after: &'a str,
+    hint: &'a str,
+    status: &'a str,
+    footer: &'a str,
+    colored: bool,
+}
+
+/// A menu that draws `rows` whatever it is asked for, books as many rows
+/// as that has, and needs one of them.
+fn fixed_menu(rows: &str) -> ReedlineMenu {
+    ReedlineMenu::EngineCompleter(Box::new(super::tests::TestMenu::new(rows)))
+}
+
+impl Session {
+    /// Paint `prompt` and what `paint` holds with `menu` open, the rows of
+    /// the status line and the footer set aside as the engine sets them
+    /// aside before a paint with an active menu: measured without the hint,
+    /// which such a paint does not draw.
+    fn paint_under_menu(
+        &mut self,
+        prompt: &FixedPrompt,
+        paint: UnderMenu<'_>,
+        menu: &ReedlineMenu,
+    ) {
+        let lines = PromptLines::new(
+            prompt,
+            PromptEditMode::Default,
+            None,
+            paint.before,
+            paint.after,
+            paint.hint,
+        )
+        .with_status(paint.status, paint.colored)
+        .with_footer(paint.footer, paint.colored);
+        let width = self.painter.screen_width();
+        let block_rows = lines
+            .required_lines(width, false, Some(menu))
+            .saturating_sub(menu.menu_required_lines(width));
+        let room = self.painter.status_room(block_rows);
+        self.painter.reserve_status_and_footer_rows(
+            lines.status_rows(width),
+            lines.footer_rows(width),
+            room,
+        );
+        self.painter
+            .repaint_buffer(
+                prompt,
+                &lines,
+                PromptEditMode::Default,
+                Some(menu),
+                paint.colored,
+                &None,
+            )
+            .expect("repaint_buffer failed");
+        self.screen.sync(self.painter.stdout.captured());
+    }
+}
+
+/// What both painters leave after one paint of `paint` under `menu` and
+/// `> `, below one row of host output, which the frame has to draw itself.
+fn under_menu_through_both(
+    size: (u16, u16),
+    paint: UnderMenu<'_>,
+    menu: &ReedlineMenu,
+) -> [(Vec<String>, (u16, u16)); 2] {
+    let prompt = FixedPrompt::new("> ", "");
+    both_painters_through_the_frame(&["out"], size, &|s| {
+        s.paint_under_menu(&prompt, paint, menu);
+    })
+}
+
+/// `rows` as owned strings, to compare with what a session shows.
+fn owned(rows: &[&str]) -> Vec<String> {
+    rows.iter().map(|row| (*row).to_owned()).collect()
+}
+
+/// A menu opens on the row below the cursor's. The hint is not drawn while
+/// it is open.
+#[test]
+fn a_menu_opens_below_the_cursors_row_and_hides_the_hint() {
+    let paint = UnderMenu {
+        before: "pwd",
+        hint: " hint",
+        ..UnderMenu::default()
+    };
+
+    let [streaming, frame] = under_menu_through_both((20, 8), paint, &fixed_menu("m1\nm2"));
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame, (owned(&["out", "> pwd", "m1", "m2"]), (5, 1)));
+}
+
+/// The text after the cursor stays on the cursor's row and goes from every
+/// row below it, whether a line break or a wrap put it there. A line that
+/// fills the width leaves the cursor on the next row, and the menu opens
+/// below that one.
+#[rstest::rstest]
+#[case::lines_below_the_cursor("a", "b\nc\nd", &["out", "> ab", "m1", "m2"], (3, 1))]
+#[case::a_line_that_wraps_after_the_cursor(
+    "abc",
+    "defghijklmnopqrstuvwxyz",
+    &["out", "> abcdefghijklmnopqr", "m1", "m2"],
+    (5, 1)
+)]
+#[case::a_line_that_fills_the_width(
+    "abcdefghijklmnopqr",
+    "",
+    &["out", "> abcdefghijklmnopqr", "", "m1", "m2"],
+    (0, 2)
+)]
+#[case::the_cursor_on_the_last_of_three_lines("a\nb\nc", "", &["out", "> a", "b", "c", "m1", "m2"], (1, 3))]
+fn a_menu_takes_the_rows_below_the_cursors_row(
+    #[case] before: &str,
+    #[case] after: &str,
+    #[case] rows: &[&str],
+    #[case] cursor: (u16, u16),
+) {
+    let paint = UnderMenu {
+        before,
+        after,
+        ..UnderMenu::default()
+    };
+
+    let [streaming, frame] = under_menu_through_both((20, 8), paint, &fixed_menu("m1\nm2"));
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame, (owned(rows), cursor));
+}
+
+/// The status line and the footer sit between the cursor's row and the
+/// menu, each only with a row to spare below the rows the menu books. A
+/// buffer of one row and a menu of two: the footer gives way on five rows,
+/// the status line on four.
+#[rstest::rstest]
+#[case::room_for_both(6, &["out", "> a", "status", "footer", "m1", "m2"])]
+#[case::the_footer_gives_way(5, &["out", "> a", "status", "m1", "m2"])]
+#[case::the_status_line_gives_way(4, &["out", "> a", "m1", "m2"])]
+fn the_footer_then_the_status_line_give_way_to_a_menu(#[case] height: u16, #[case] rows: &[&str]) {
+    let paint = UnderMenu {
+        before: "a",
+        status: "status",
+        footer: "footer",
+        ..UnderMenu::default()
+    };
+
+    let [streaming, frame] = under_menu_through_both((20, height), paint, &fixed_menu("m1\nm2"));
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame.0, rows);
+}
+
+/// A prompt on the last row scrolls up by the rows the menu takes, and the
+/// second paint of the same moves nothing.
+#[test]
+fn a_menu_at_the_bottom_of_the_screen_scrolls_into_view_once() {
+    let prompt = FixedPrompt::new("> ", "");
+    let menu = fixed_menu("m1\nm2");
+    let paint = UnderMenu {
+        before: "a",
+        ..UnderMenu::default()
+    };
+
+    let [streaming, frame] =
+        both_painters_through_the_frame(&["o1", "o2", "o3", "o4", "o5"], (20, 6), &|s| {
+            s.paint_under_menu(&prompt, paint, &menu);
+            s.paint_under_menu(&prompt, paint, &menu);
+        });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(
+        frame,
+        (
+            owned(&["o1", "o2", "o3", "o4", "o5", "> a", "m1", "m2"]),
+            (3, 3)
+        )
+    );
+}
+
+/// With lines of the buffer below the cursor's row the painters scroll by
+/// different amounts. The streaming painter makes room for the whole
+/// buffer and the menu, though the menu is drawn over the lines below the
+/// cursor, and leaves as many rows empty under it. The frame makes room
+/// for what it draws.
+#[test]
+fn only_the_frame_scrolls_for_no_more_than_a_menu_and_the_rows_above_it() {
+    let prompt = FixedPrompt::new("> ", "");
+    let menu = fixed_menu("m1\nm2");
+    let paint = UnderMenu {
+        before: "a",
+        after: "\nb\nc",
+        ..UnderMenu::default()
+    };
+
+    let [streaming, frame] =
+        both_painters_through_the_frame(&["o1", "o2", "o3", "o4", "o5"], (20, 6), &|s| {
+            s.paint_under_menu(&prompt, paint, &menu);
+        });
+
+    let rows = owned(&["o1", "o2", "o3", "o4", "o5", "> a", "m1", "m2"]);
+    assert_eq!(streaming, (rows.clone(), (3, 1)));
+    assert_eq!(frame, (rows, (3, 3)));
+}
+
+/// A menu that closes leaves none of its rows, nor the status line that
+/// was above it.
+#[test]
+fn a_menu_that_closes_leaves_nothing_on_screen() {
+    let prompt = FixedPrompt::new("> ", "");
+    let menu = fixed_menu("m1\nm2\nm3");
+    let paint = UnderMenu {
+        before: "a",
+        status: "status",
+        ..UnderMenu::default()
+    };
+
+    let [streaming, frame] = both_painters_through_the_frame(&["out"], (20, 8), &|s| {
+        s.paint_under_menu(&prompt, paint, &menu);
+        s.paint(&prompt, "a", "");
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame, (owned(&["out", "> a"]), (3, 1)));
+}
+
+/// A menu that draws fewer rows than on the paint before leaves none of
+/// the rows it gave up, and one with shorter rows nothing behind them.
+#[test]
+fn a_menu_that_shrinks_leaves_nothing_of_the_larger_one() {
+    let prompt = FixedPrompt::new("> ", "");
+    let paint = UnderMenu {
+        before: "a",
+        ..UnderMenu::default()
+    };
+
+    let [streaming, frame] = both_painters_through_the_frame(&["out"], (20, 8), &|s| {
+        s.paint_under_menu(&prompt, paint, &fixed_menu("long1\nlong2\nlong3\nlong4"));
+        s.paint_under_menu(&prompt, paint, &fixed_menu("m1\nm2"));
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame, (owned(&["out", "> a", "m1", "m2"]), (3, 1)));
+}
+
+/// With coloring off the escape sequences a menu left in its text are
+/// taken out by either painter, and with it on they color its cells.
+#[test]
+fn a_menu_is_colored_only_while_coloring_is_on() {
+    let prompt = FixedPrompt::new("> ", "");
+    let menu = fixed_menu("\x1b[7mm1\x1b[0m m2\n\x1b[33mm3\x1b[0m");
+    let paint = |colored| UnderMenu {
+        before: "a",
+        colored,
+        ..UnderMenu::default()
+    };
+
+    let [streaming, frame] = styles_of_both_painters(&[], (20, 6), &|s| {
+        s.paint_under_menu(&prompt, paint(true), &menu);
+    });
+    assert_eq!(frame, streaming);
+    assert_eq!(
+        frame,
+        ["{bright_green}> {}a", "{inverse}m1{} m2", "{yellow}m3"]
+    );
+
+    let [streaming, frame] = styles_of_both_painters(&[], (20, 6), &|s| {
+        s.paint_under_menu(&prompt, paint(false), &menu);
+    });
+    assert_eq!(frame, streaming);
+    assert_eq!(frame, ["> a", "m1 m2", "m3"]);
+}
+
+/// A style the buffer leaves on does not reach the menu through the frame,
+/// which lays the menu out apart. The streaming painter prints the menu in
+/// whatever is on.
+#[test]
+fn only_the_streaming_painter_takes_a_style_the_buffer_leaves_open_into_a_menu() {
+    let prompt = FixedPrompt::new("> ", "");
+    let paint = UnderMenu {
+        before: "\x1b[31ma",
+        colored: true,
+        ..UnderMenu::default()
+    };
+
+    let [streaming, frame] = styles_of_both_painters(&[], (20, 6), &|s| {
+        s.paint_under_menu(&prompt, paint, &fixed_menu("m1"));
+    });
+
+    assert_eq!(streaming, ["{bright_green}> {red}a", "{red}m1"]);
+    assert_eq!(frame, ["{bright_green}> {red}a", "m1"]);
+}
+
+/// The right prompt stays while a menu is open. The streaming painter
+/// measures the row with the hint, which it does not draw under a menu,
+/// and hides a right prompt that has room.
+#[test]
+fn only_the_frame_keeps_a_right_prompt_that_a_hint_not_drawn_would_reach() {
+    let prompt = FixedPrompt::new("> ", "").with_right("RIGHT", false);
+    let menu = fixed_menu("m1");
+    let paint = |hint| UnderMenu {
+        before: "abc",
+        hint,
+        ..UnderMenu::default()
+    };
+    let through_both = |hint| {
+        both_painters_through_the_frame(&[], (20, 6), &|s| {
+            s.paint_under_menu(&prompt, paint(hint), &menu);
+        })
+    };
+
+    let [streaming, frame] = through_both("");
+    assert_eq!(frame, streaming);
+    assert_eq!(frame.0, ["> abc          RIGHT", "m1"]);
+
+    let [streaming, frame] = through_both("0123456789abcdef");
+    assert_eq!(streaming.0, ["> abc", "m1"]);
+    assert_eq!(frame.0, ["> abc          RIGHT", "m1"]);
+}
+
+/// A buffer of more rows than the screen has, with the cursor on its last
+/// line. The frame shows the cursor's row and, below it, the rows the menu
+/// needs. The streaming painter cuts the buffer above the cursor's line,
+/// leaves the cursor on a row of the menu, and draws from the top row over
+/// what the host printed.
+#[rstest::rstest]
+#[case::the_cursor_on_the_last_line("1\n2\n3\n4\n5\n6", "", &["4", "5", "6", "m1"], &["4", "5", "m1", "m2"])]
+#[case::the_cursor_on_a_line_in_the_middle("1\n2\n3\n4", "\n5\n6", &["2", "3", "4", "m1"], &["2", "3", "m1", "m2"])]
+fn only_the_frame_keeps_the_cursors_row_of_a_tall_buffer_above_a_menu(
+    #[case] before: &str,
+    #[case] after: &str,
+    #[case] frame_rows: &[&str],
+    #[case] streaming_rows: &[&str],
+) {
+    let prompt = FixedPrompt::new("> ", "");
+    let menu = fixed_menu("m1\nm2");
+    let paint = UnderMenu {
+        before,
+        after,
+        ..UnderMenu::default()
+    };
+
+    let [streaming, frame] = [false, true].map(|frames| {
+        let mut session = Session::after_output(20, 4, &["out"]);
+        session.painter.set_paints_frames(frames);
+        session.paint_under_menu(&prompt, paint, &menu);
+        (session.screen.rows(), session.screen.cursor())
+    });
+
+    assert_eq!(frame, (owned(frame_rows), (1, 2)));
+    assert_eq!(streaming, (owned(streaming_rows), (1, 3)));
+}
+
+/// The rows a menu needs stay with the cursor's row, and rows above the
+/// cursor's go for them: a buffer that fills the screen with a menu that
+/// needs two rows.
+#[test]
+fn the_rows_a_menu_needs_stay_below_the_cursors_row_of_a_tall_buffer() {
+    let mut session = Session::after_output(20, 4, &["out"]);
+    session.painter.set_paints_frames(true);
+    let menu = ReedlineMenu::EngineCompleter(Box::new(
+        super::tests::TestMenu::new("m1\nm2\nm3").with_min_rows(2),
+    ));
+    let paint = UnderMenu {
+        before: "1\n2\n3\n4",
+        ..UnderMenu::default()
+    };
+
+    session.paint_under_menu(&FixedPrompt::new("> ", ""), paint, &menu);
+
+    assert_eq!(session.screen.rows(), ["3", "4", "m1", "m2"]);
+    assert_eq!(session.screen.cursor(), (1, 1));
+}
+
+/// A tall buffer with the cursor on its first line needs no more than the
+/// cursor's row and the menu. The frame draws them where the prompt is.
+/// The streaming painter counts the lines the menu covers, takes the paint
+/// for one that fills the screen and starts it on the top row.
+#[test]
+fn only_the_streaming_painter_moves_to_the_top_for_lines_a_menu_covers() {
+    let paint = UnderMenu {
+        before: "1",
+        after: "\n2\n3\n4\n5\n6",
+        ..UnderMenu::default()
+    };
+
+    let [streaming, frame] = under_menu_through_both((20, 4), paint, &fixed_menu("m1\nm2"));
+
+    let rows = owned(&["out", "> 1", "m1", "m2"]);
+    assert_eq!(streaming, (rows.clone(), (3, 0)));
+    assert_eq!(frame, (rows, (3, 1)));
+}
+
+/// A menu that draws more rows than it is asked for. The frame cuts it to
+/// its area, which ends with the screen. The streaming painter prints all
+/// of it and the terminal scrolls, the prompt with it.
+#[test]
+fn only_the_frame_cuts_a_menu_that_draws_past_the_rows_it_was_asked_for() {
+    let paint = UnderMenu {
+        before: "a",
+        ..UnderMenu::default()
+    };
+
+    let [streaming, frame] =
+        under_menu_through_both((20, 4), paint, &fixed_menu("1\n2\n3\n4\n5\n6"));
+
+    assert_eq!(frame, (owned(&["out", "> a", "1", "2", "3"]), (3, 0)));
+    assert_eq!(streaming.0, ["out", "> a", "1", "2", "3", "4", "5", "6"]);
+}
+
+/// The frame of a paint with a menu holds the menu's rows as its own, and
+/// the area they are.
+#[test]
+fn the_rows_of_a_menu_are_cells_of_the_frame() {
+    let mut session = Session::new(20, 8, 0);
+    session.painter.set_paints_frames(true);
+    let paint = UnderMenu {
+        before: "a",
+        status: "status",
+        ..UnderMenu::default()
+    };
+
+    session.paint_under_menu(&FixedPrompt::new("> ", ""), paint, &fixed_menu("m1\nm2"));
+
+    assert_eq!(
+        session.painter.frame_map_for_test(),
+        Some(crate::painting::frame::region_map_of(
+            "
+             0 |> a|
+               |PPB|
+               |   $|
+             1 |status|
+               |SSSSSS|
+             2 |m1|
+               |NN|
+             3 |m2|
+               |NN|
+            "
+        ))
     );
 }
