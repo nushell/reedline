@@ -3461,9 +3461,13 @@ fn a_menu_is_told_the_rows_and_the_cursor_of_the_frame_it_is_drawn_in(
     let lines = Session::lines(&prompt, before, after);
     let streaming_rows = session.painter.remaining_lines_after_scroll();
 
-    let block = session
-        .painter
-        .measure_block_under_menu(&prompt, &lines, None, false, false);
+    let block = session.painter.measure_block_under_menu(
+        &prompt,
+        &lines,
+        None,
+        crate::MenuPlacement::Block,
+        false,
+    );
     let told = session.painter.remaining_lines_after_scroll();
     session.paint_under_menu(
         &prompt,

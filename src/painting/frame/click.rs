@@ -38,40 +38,27 @@ pub(crate) fn click_offset(hit: Hit, buffer: &str) -> Option<usize> {
             .nth(index)
             .map_or(buffer.len(), |(offset, _)| offset)
     };
-    match hit {
-        Hit::On(Source::Buffer(index)) => Some(offset_of(index)),
-        Hit::After(Source::Buffer(index)) => {
+    let (Hit::On(source) | Hit::After(source)) = hit;
+    match source {
+        Source::Buffer(index) if matches!(hit, Hit::On(_)) => Some(offset_of(index)),
+        Source::Buffer(index) => {
             let is_line_break = buffer
                 .graphemes(true)
                 .nth(index)
                 .is_some_and(|grapheme| matches!(grapheme, "\n" | "\r\n"));
             Some(offset_of(if is_line_break { index } else { index + 1 }))
         }
-        Hit::On(Source::BufferEnd | Source::Hint)
-        | Hit::After(Source::BufferEnd | Source::Hint) => Some(buffer.len()),
+        Source::BufferEnd | Source::Hint => Some(buffer.len()),
         // Named one by one, so that a new source has to say here what a
         // click on it means.
-        Hit::On(
-            Source::Prompt
-            | Source::Indicator
-            | Source::Continuation
-            | Source::Status
-            | Source::Footer
-            | Source::RightPrompt
-            | Source::Escape
-            | Source::Mark
-            | Source::Menu,
-        )
-        | Hit::After(
-            Source::Prompt
-            | Source::Indicator
-            | Source::Continuation
-            | Source::Status
-            | Source::Footer
-            | Source::RightPrompt
-            | Source::Escape
-            | Source::Mark
-            | Source::Menu,
-        ) => None,
+        Source::Prompt
+        | Source::Indicator
+        | Source::Continuation
+        | Source::Status
+        | Source::Footer
+        | Source::RightPrompt
+        | Source::Escape
+        | Source::Mark
+        | Source::Menu => None,
     }
 }

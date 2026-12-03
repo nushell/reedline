@@ -1,8 +1,8 @@
-#![allow(dead_code)]
 mod builder;
 mod click;
 mod grid;
 mod layout;
+#[cfg(test)]
 mod map;
 mod style;
 #[cfg(test)]
@@ -11,7 +11,7 @@ mod token;
 mod write;
 
 pub(crate) use click::click_offset;
-pub(crate) use grid::{Frame, Hit, Position, Source};
+pub(crate) use grid::{rows_in, Frame, Hit, Position, Source};
 pub(crate) use layout::{
     kept_menu_rows, layout, rows_of, BufferText, LayoutInput, Marks, MenuSlot, Span,
 };

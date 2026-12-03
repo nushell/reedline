@@ -1314,7 +1314,7 @@ impl Painter {
         self.block_under_menu = None;
 
         // After the takes, so a frame paint consumes the rows too.
-        if self.frame_can_paint() {
+        if self.paints_frames {
             return self.repaint_frame(
                 prompt,
                 lines,
@@ -2170,8 +2170,8 @@ impl Painter {
     /// paint is then on the row of the stale layout, and the next resize
     /// takes it for the row of its own, which leaves the top of the block
     /// behind above the prompt. So the size is the terminal's own where it
-    /// gives one, and is read again once the cursor has answered, since the
-    /// two belong together only when no resize came between them.
+    /// gives one. A resize that comes while the cursor answers is caught
+    /// by the paint, see [`Painter::catch_up_with_terminal`].
     pub(crate) fn handle_resize(&mut self, width: u16, height: u16) {
         self.terminal_size = self.stdout.size().unwrap_or((width, height));
         // The terminal may have reflowed or cleared the marked row.
@@ -2194,16 +2194,8 @@ impl Painter {
         // paint takes this row as verified and never asks again, which leaves
         // this read as the only proof of the height until the next reported
         // size.
-        const ATTEMPTS: usize = 3;
-        for _ in 0..ATTEMPTS {
-            let Ok(Some((_, cursor_row))) = self.measure_cursor_position() else {
-                break;
-            };
+        if let Ok(Some((_, cursor_row))) = self.measure_cursor_position() {
             self.prompt_start_row = PromptStartRow::Resized { cursor_row };
-            match self.stdout.size() {
-                Some(size) if size.0 != self.terminal_size.0 => self.terminal_size = size,
-                _ => break,
-            }
         }
     }
 

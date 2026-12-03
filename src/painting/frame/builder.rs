@@ -10,7 +10,7 @@ use crate::painting::{
         style::StyleTracker,
         token::{tokens, Token},
     },
-    utils::{advance_grapheme, escape_control, TAB_STOP},
+    utils::{advance_grapheme, escape_control, resolve_wrap, TAB_STOP},
 };
 
 use super::grid::{Frame, Row};
@@ -86,17 +86,8 @@ impl Builder {
     /// opened: if nothing follows, the frame keeps the full row as its last,
     /// unless [`Builder::frame`] is told the cursor is below it.
     pub(super) fn position(&self) -> Position {
-        if self.col >= self.width {
-            Position {
-                row: self.row.saturating_add(1),
-                col: 0,
-            }
-        } else {
-            Position {
-                row: self.row,
-                col: self.col,
-            }
-        }
+        let (col, row) = resolve_wrap((self.col, self.row), self.width);
+        Position { row, col }
     }
 
     /// Append `text` that is not the buffer's, as `source`: wrapping at the
@@ -162,6 +153,7 @@ impl Builder {
     /// A line break in `text` is drawn as [`Builder::newline_cell`] without
     /// a visible cell. A caller with more to say about a break, as the
     /// layout has, puts the text line by line.
+    #[cfg(test)]
     pub(super) fn put_raw(&mut self, text: &str, index: &mut usize) {
         for grapheme in text.graphemes(true) {
             match grapheme {
@@ -210,14 +202,14 @@ impl Builder {
         if shown {
             self.glyph(" ", source);
         } else {
-            self.mark(source);
+            self.mark("", source);
         }
     }
 
     /// Mark the end of the buffer where the walk stands, as a cell of no
     /// width tagged [`Source::BufferEnd`].
     pub(super) fn buffer_end(&mut self) {
-        self.mark(Source::BufferEnd);
+        self.mark("", Source::BufferEnd);
     }
 
     /// The walk behind [`Builder::put`] and [`Builder::put_buffer`]:
@@ -233,7 +225,7 @@ impl Builder {
                             // Only a newline of the buffer is a place a
                             // click can mean.
                             if matches!(source, Source::Buffer(_)) {
-                                self.mark(source);
+                                self.mark("", source);
                             }
                             self.newline();
                         }
@@ -323,16 +315,9 @@ impl Builder {
     /// would have read it. One that arrives while a wrap is owed stays on
     /// the filled row, where the terminal's cursor still is.
     pub(super) fn escape(&mut self, seq: &str) {
-        if self.tracker.apply(seq) {
-            return;
+        if !self.tracker.apply(seq) {
+            self.mark(seq, Source::Escape);
         }
-        self.ensure_row(self.row);
-        self.rows[self.row as usize].cells.push(Cell {
-            grapheme: String::from(seq),
-            width: 0,
-            source: Source::Escape,
-            style: self.tracker.style(),
-        });
     }
 
     /// Take every escape sequence in `escapes`, each as [`Builder::escape`]
@@ -350,22 +335,18 @@ impl Builder {
     /// no width tagged [`Source::Mark`]. Like an escape it stays on a
     /// filled row.
     pub(super) fn semantic_mark(&mut self, seq: &str) {
-        self.ensure_row(self.row);
-        self.rows[self.row as usize].cells.push(Cell {
-            grapheme: String::from(seq),
-            width: 0,
-            source: Source::Mark,
-            style: self.tracker.style(),
-        });
+        self.mark(seq, Source::Mark);
     }
 
-    /// Leave a cell that draws nothing and takes no column on the row the
-    /// walk stands on, tagged `source`: a place a click can resolve to
-    /// where there is no glyph. Like an escape it stays on a filled row.
-    fn mark(&mut self, source: Source) {
+    /// Leave a cell that takes no column on the row the walk stands on,
+    /// tagged `source` and holding `text`: a sequence kept in place, or
+    /// with no text a place a click can resolve to where there is no
+    /// glyph. It stays on a filled row, where the terminal's cursor still
+    /// is while a wrap is owed.
+    fn mark(&mut self, text: &str, source: Source) {
         self.ensure_row(self.row);
         self.rows[self.row as usize].cells.push(Cell {
-            grapheme: String::new(),
+            grapheme: String::from(text),
             width: 0,
             source,
             style: self.tracker.style(),

@@ -113,6 +113,32 @@ pub(super) struct Cell {
     pub(super) style: CellStyle,
 }
 
+impl Cell {
+    /// A blank of one column tagged `source`, in `style`: what fills a
+    /// run up to its width, and what is left of a wide grapheme where only
+    /// one of its columns shows.
+    pub(super) fn blank(source: Source, style: CellStyle) -> Self {
+        Self {
+            grapheme: String::from(" "),
+            width: 1,
+            source,
+            style,
+        }
+    }
+}
+
+/// Columns `cells` take together.
+pub(super) fn width_of(cells: &[Cell]) -> u16 {
+    cells
+        .iter()
+        .fold(0, |width, cell| width.saturating_add(cell.width))
+}
+
+/// How many rows `range` holds.
+pub(crate) fn rows_in(range: &Range<u16>) -> u16 {
+    range.end.saturating_sub(range.start)
+}
+
 /// A run of cells a row draws apart from its own, from a column of its
 /// own: the right prompt up against the right margin, or one row of a
 /// sub-frame placed at a column, as a menu that hangs under the cursor.
@@ -167,9 +193,7 @@ pub(super) struct Stretch {
 impl Stretch {
     /// The column after its last cell.
     pub(super) fn end(&self) -> u16 {
-        self.cells
-            .iter()
-            .fold(self.column, |end, cell| end.saturating_add(cell.width))
+        self.column.saturating_add(width_of(&self.cells))
     }
 }
 
@@ -200,7 +224,7 @@ pub(super) struct Rectangle {
 impl Aside {
     /// Columns the aside takes.
     pub(super) fn width(&self) -> u16 {
-        self.cells.iter().map(|cell| cell.width).sum()
+        width_of(&self.cells)
     }
 }
 
@@ -260,29 +284,20 @@ impl MenuArea {
 /// with a blank for the half of a wide grapheme the cut leaves, and filled
 /// up with blanks tagged `fill`, in the default style, where it is short.
 fn fit(cells: Vec<Cell>, width: u16, fill: Source) -> Vec<Cell> {
-    let blank = |source| Cell {
-        grapheme: String::from(" "),
-        width: 1,
-        source,
-        style: CellStyle::default(),
-    };
     let mut run = Vec::with_capacity(cells.len());
     let mut column = 0u16;
     for cell in cells {
         let end = column.saturating_add(cell.width);
         if end > width {
             // What is left of the width is less than this cell takes.
-            run.extend((column..width).map(|_| Cell {
-                style: cell.style.clone(),
-                ..blank(cell.source)
-            }));
+            run.extend((column..width).map(|_| Cell::blank(cell.source, cell.style.clone())));
             column = width;
             break;
         }
         column = end;
         run.push(cell);
     }
-    run.extend((column..width).map(|_| blank(fill)));
+    run.extend((column..width).map(|_| Cell::blank(fill, CellStyle::default())));
     run
 }
 
@@ -301,12 +316,7 @@ pub(super) fn from_column(cells: Vec<Cell>, column: u16) -> Vec<Cell> {
         if at >= column && (cell.width > 0 || !run.is_empty()) {
             run.push(cell);
         } else if end > column {
-            run.extend((column..end).map(|_| Cell {
-                grapheme: String::from(" "),
-                width: 1,
-                source: cell.source,
-                style: cell.style.clone(),
-            }));
+            run.extend((column..end).map(|_| Cell::blank(cell.source, cell.style.clone())));
         }
         at = end;
     }
@@ -345,7 +355,7 @@ impl Row {
     ///
     /// `slot` is a place in [`Row::cells`], not a buffer index.
     pub(super) fn column_of(&self, slot: usize) -> u16 {
-        self.cells.iter().take(slot).map(|c| c.width).sum()
+        width_of(&self.cells[..slot.min(self.cells.len())])
     }
 
     /// The source of the cell drawn at `column`, `None` when no cell
@@ -404,7 +414,7 @@ impl Row {
         // Which layer shows on each column: the last one that reaches it.
         let mut owner: Vec<Option<Option<usize>>> = Vec::new();
         for (layer, start, cells) in layers() {
-            let width: u16 = cells.iter().map(|cell| cell.width).sum();
+            let width = width_of(cells);
             let end = usize::from(start.saturating_add(width));
             if owner.len() < end {
                 owner.resize(end, None);
@@ -426,12 +436,17 @@ impl Row {
             // Whether the cell before this one shows whole, for the cells
             // of no width after it. Those before the first cell show.
             let mut whole = true;
-            let put = |stretches: &mut Vec<Stretch>, at: u16, slot: usize, cell: Cell| {
+            // The column after the last cell put, which is where the open
+            // stretch of this layer ends. Kept here: asking the stretch
+            // adds up its cells for every cell that goes onto it.
+            let mut open_end = start;
+            let mut put = |stretches: &mut Vec<Stretch>, at: u16, slot: usize, cell: Cell| {
                 let cut = layer.is_none() && self.asides.iter().any(|aside| aside.after == slot);
                 // Only onto a stretch of this layer, and one that ends here.
-                let goes_on = stretches.len() > first && !cut;
+                let goes_on = stretches.len() > first && !cut && open_end == at;
+                open_end = at.saturating_add(cell.width);
                 match stretches.last_mut() {
-                    Some(open) if goes_on && open.end() == at => open.cells.push(cell),
+                    Some(open) if goes_on => open.cells.push(cell),
                     _ => stretches.push(Stretch {
                         column: at,
                         cells: vec![cell],
@@ -454,11 +469,7 @@ impl Row {
                     put(&mut stretches, column, slot, cell.clone());
                 } else {
                     for at in columns.filter(|at| shows(layer, *at)) {
-                        let blank = Cell {
-                            grapheme: String::from(" "),
-                            width: 1,
-                            ..cell.clone()
-                        };
+                        let blank = Cell::blank(cell.source, cell.style.clone());
                         put(&mut stretches, at, slot, blank);
                     }
                 }
@@ -525,11 +536,13 @@ impl Frame {
     }
 
     /// The rows of the status line, empty without one.
+    #[cfg(test)]
     pub(crate) fn status_rows(&self) -> Range<u16> {
         self.status.clone()
     }
 
     /// The rows of the prompt footer, empty without one.
+    #[cfg(test)]
     pub(crate) fn footer_rows(&self) -> Range<u16> {
         self.footer.clone()
     }
@@ -732,7 +745,7 @@ impl Frame {
     /// On a screen too short for the cursor's row and that minimum, the
     /// cursor's row stays and the menu is cut from the bottom.
     pub(crate) fn viewport(&self, screen_rows: u16) -> Range<u16> {
-        let rows = |range: &Range<u16>| range.end.saturating_sub(range.start);
+        let rows = rows_in;
         if let Some(menu) = &self.menu {
             let must_show = menu
                 .rows

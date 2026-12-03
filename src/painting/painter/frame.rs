@@ -2,14 +2,14 @@
 //! from the prompt's anchor row.
 //!
 //! The streaming painter in `painter.rs` draws every paint while the switch
-//! is off, see [`Painter::frame_can_paint`], and goes away with the switch.
+//! is off, see [`Painter::paints_frames`], and goes away with the switch.
 
 use crate::MenuPlacement;
 use nu_ansi_term::Style;
 use std::{borrow::Cow, ops::Range};
 
 use crate::painting::frame::{
-    click_offset, layout, make_room, rows_of, write_frame, Frame, Hit, LayoutInput, Marks,
+    click_offset, layout, make_room, rows_in, rows_of, write_frame, Frame, Hit, LayoutInput, Marks,
     MenuSlot, Position, Source,
 };
 
@@ -184,18 +184,6 @@ impl PaintedFrame {
 }
 
 impl Painter {
-    /// Whether this paint can go through the frame layout, which draws the
-    /// prompt with its right prompt, the buffer, the hint, the status line,
-    /// the footer and an open menu, and sends the semantic markers.
-    ///
-    /// Nothing is refused but by the switch. A part the frame cannot draw
-    /// is named here, and its paints go to the streaming painter:
-    /// [`Painter::repaint_frame`] names every part of the lines it is
-    /// handed, so a new one cannot go undrawn unnoticed.
-    pub(super) fn frame_can_paint(&self) -> bool {
-        self.paints_frames
-    }
-
     /// Lay out what the next paint draws above an open menu, and answer
     /// from that frame what a menu asks before it sizes itself.
     ///
@@ -214,16 +202,16 @@ impl Painter {
     /// down to the cursor's until the paint, and the prompt's height is
     /// this layout's.
     ///
-    /// `anchored` says the menu keeps to a rectangle,
-    /// [`MenuPlacement::Anchored`]. The lines below the cursor's then stay
-    /// in the block, and the status line goes below them: the rows
-    /// returned count them. The menu still starts under the cursor's row.
+    /// `placement` is the menu's. Under one that keeps to a rectangle,
+    /// [`MenuPlacement::Anchored`], the lines below the cursor's stay in
+    /// the block, and the status line goes below them: the rows returned
+    /// count them. The menu still starts under the cursor's row.
     pub(crate) fn measure_block_under_menu(
         &mut self,
         prompt: &dyn Prompt,
         lines: &PromptLines,
         indicator: Option<&str>,
-        anchored: bool,
+        placement: MenuPlacement,
         use_ansi_coloring: bool,
     ) -> BlockUnderMenu {
         let parts = PromptParts::new(
@@ -253,8 +241,7 @@ impl Painter {
                 wanted: 0,
                 min: 0,
                 draw: &no_menu,
-                // Which columns does not matter to what it displaces.
-                columns: anchored.then_some((0, 1)),
+                columns: MenuSlot::columns_of(placement),
             }),
             width: self.screen_width(),
             height: self.screen_height(),
@@ -320,8 +307,8 @@ impl Painter {
         cursor_config: &Option<CursorConfig>,
     ) -> Result<()> {
         // Every field by name and none left to `..`. A part added to what a
-        // paint carries has to be drawn here or refused in `frame_can_paint`,
-        // or this does not compile: the first frame painter never drew the
+        // paint carries has to be drawn here, or this does not compile: the
+        // first frame painter never drew the
         // prompt footer, since nothing made it look.
         let PromptLines {
             prompt_str_left,
@@ -375,10 +362,7 @@ impl Painter {
             wanted: menu.menu_required_lines(width),
             min: menu.min_rows(),
             draw: &draw_menu,
-            columns: match menu.placement(use_ansi_coloring) {
-                MenuPlacement::Anchored { column, width } if width > 0 => Some((column, width)),
-                MenuPlacement::Anchored { .. } | MenuPlacement::Block => None,
-            },
+            columns: MenuSlot::columns_of(menu.placement(use_ansi_coloring)),
         });
         let lay_out_with = |marks: &Option<PaintMarks>, height: u16, menu| {
             layout(&LayoutInput {
@@ -431,7 +415,7 @@ impl Painter {
         }
 
         let shown = frame.viewport(height);
-        let visible = shown.end.saturating_sub(shown.start);
+        let visible = rows_in(&shown);
         // A menu covers the rows below the cursor's, and they are drawn
         // again when it closes. Room is made for them now, with the menu
         // open, so that closing it scrolls nothing: the screen moves once,
@@ -440,7 +424,7 @@ impl Painter {
         let room_for = match slot {
             Some(_) => {
                 let closed = lay_out_with(&marks, height, None).viewport(height);
-                visible.max(closed.end.saturating_sub(closed.start))
+                visible.max(rows_in(&closed))
             }
             None => visible,
         };

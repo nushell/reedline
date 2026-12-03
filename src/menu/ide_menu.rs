@@ -416,12 +416,18 @@ impl IdeMenu {
         values.max(description_height)
     }
 
+    /// Whether a description is drawn, and left of the completion box.
+    fn has_description_left(&self) -> bool {
+        let details = &self.working_details;
+        !details.description_is_right && details.description_width > 0
+    }
+
     /// Where the plain selection marker goes, `None` with color, which
     /// marks the selection itself. Its column is the menu's indentation,
     /// or the gap after a description on the left.
     fn marker_column(&self, use_ansi_coloring: bool) -> Option<MarkerColumn> {
         let details = &self.working_details;
-        let description_left = !details.description_is_right && details.description_width > 0;
+        let description_left = self.has_description_left();
         let gap = if description_left {
             details.description_offset
         } else {
@@ -1023,8 +1029,7 @@ impl Menu for IdeMenu {
             // Without color a `>` marks the selection, in the column left of
             // the completion box. That is the menu's indentation, or the gap
             // after a description on the left.
-            let details = &self.working_details;
-            let description_left = !details.description_is_right && details.description_width > 0;
+            let description_left = self.has_description_left();
             let marker_column = self.marker_column(use_ansi_coloring);
             let shift = usize::from(marker_column == Some(MarkerColumn::Shift));
             self.marker_shifted_box.store(shift == 1, Ordering::Relaxed);
@@ -1204,7 +1209,7 @@ impl Menu for IdeMenu {
             return MenuPlacement::Block;
         }
         let details = &self.working_details;
-        let description_left = !details.description_is_right && details.description_width > 0;
+        let description_left = self.has_description_left();
         // Columns the marker adds left of the rectangle, and in all. In
         // the gap after a description on the left it is inside already.
         let (left, added) = match self.marker_column(use_ansi_coloring) {

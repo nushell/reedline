@@ -38,6 +38,7 @@ pub(super) struct CellStyle {
 
 impl CellStyle {
     /// Whether this is the default: no attribute and no hyperlink.
+    #[cfg(test)]
     pub(super) fn is_plain(&self) -> bool {
         self.sgr.is_empty() && self.link.is_empty()
     }

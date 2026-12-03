@@ -3,9 +3,11 @@
 
 use super::{
     builder::Builder,
-    grid::{from_column, Aside, Frame, MenuArea, Placement, Position, Row, Source},
+    grid::{
+        from_column, rows_in, width_of, Aside, Frame, MenuArea, Placement, Position, Row, Source,
+    },
 };
-use crate::painting::utils::fit_status_rows;
+use crate::{painting::utils::fit_status_rows, MenuPlacement};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// A run of the buffer in one style, as the editor holds it.
@@ -80,57 +82,17 @@ pub(crate) struct MenuSlot<'a> {
     pub(crate) columns: Option<(u16, u16)>,
 }
 
-/// Put `menu` over the rows below the cursor's, on the `columns` it keeps
-/// to, their first and how many, and record the area. See [`layout`].
-///
-/// The menu draws rows as wide as the screen, as it does for
-/// [`put_menu`], and is asked for as many: the rows the screen has below
-/// the cursor's, or its minimum. Of each row only the rectangle is taken
-/// and placed as an aside of the row it lands on, so what the frame has
-/// left and right of it stays. Rows past the last of the frame are
-/// opened.
-fn put_menu_over(
-    frame: &mut Frame,
-    menu: MenuSlot<'_>,
-    (column, columns): (u16, u16),
-    width: u16,
-    height: u16,
-) {
-    let first = frame.cursor().row.saturating_add(1);
-    let min = kept_menu_rows(menu.min, height).min(menu.wanted);
-    let asked = height.saturating_sub(first).max(min);
-    let text = (menu.draw)(asked, width);
-    let column = column.min(width.saturating_sub(1));
-    let columns = columns.min(width - column);
-    let rows = sub_frame(
-        text.trim_end_matches(['\r', '\n']),
-        Source::Menu,
-        width,
-        asked,
-    )
-    .into_iter()
-    .map(|row| Row {
-        cells: from_column(row.cells, column),
-        ..Row::default()
-    })
-    .collect();
-    let at = Position {
-        row: first,
-        col: column,
-    };
-    let area = frame.place(
-        rows,
-        (columns, Source::Menu),
-        Placement::Anchored(at),
-        width,
-    );
-    frame.menu = Some(MenuArea {
-        rows: area.rows,
-        column: area.column,
-        width: area.width,
-        asked,
-        min,
-    });
+impl MenuSlot<'_> {
+    /// The columns of `placement` as [`MenuSlot::columns`] holds them:
+    /// those of a rectangle that takes any, `None` for a menu on rows of
+    /// its own. The one place the two are told apart, for the paint and
+    /// for what is measured ahead of it.
+    pub(crate) fn columns_of(placement: MenuPlacement) -> Option<(u16, u16)> {
+        match placement {
+            MenuPlacement::Anchored { column, width } if width > 0 => Some((column, width)),
+            MenuPlacement::Anchored { .. } | MenuPlacement::Block => None,
+        }
+    }
 }
 
 /// One side of the buffer, before the cursor or after it.
@@ -251,7 +213,7 @@ pub(crate) struct LayoutInput<'a> {
 /// A menu with [`MenuSlot::columns`] takes nothing away while the buffer
 /// has lines below the cursor's: they stay, the status line and the footer
 /// below them, and the rectangle is drawn over all of it from the row
-/// after the cursor's, see [`put_menu_over`]. Without such lines it is
+/// after the cursor's, see [`put_menu`]. Without such lines it is
 /// laid out as above.
 pub(crate) fn layout(input: &LayoutInput<'_>) -> Frame {
     // Every part by name, so that one added to the input and not drawn
@@ -331,7 +293,7 @@ pub(crate) fn layout(input: &LayoutInput<'_>) -> Frame {
     let mut footer = builder.put_rows(status.end, footer, Source::Footer);
     if let Some(menu) = menu.filter(|_| over.is_none()) {
         // How many rows each takes is known only now that they are put.
-        let rows = |range: &std::ops::Range<u16>| range.end.saturating_sub(range.start);
+        let rows = rows_in;
         let (status_rows, footer_rows) =
             menu.rows_above(height, block_rows, rows(&status), rows(&footer));
         if footer_rows < rows(&footer) {
@@ -353,10 +315,8 @@ pub(crate) fn layout(input: &LayoutInput<'_>) -> Frame {
     let mut frame = builder.frame(cursor, prompt_rows);
     frame.status = status;
     frame.footer = footer;
-    match (menu, over) {
-        (Some(menu), Some(columns)) => put_menu_over(&mut frame, menu, columns, width, height),
-        (Some(menu), None) => put_menu(&mut frame, menu, width, height),
-        (None, _) => {}
+    if let Some(menu) = menu {
+        put_menu(&mut frame, menu, over, width, height);
     }
     let right_mark = marks.map(|marks| marks.right);
     put_right_prompt(
@@ -436,13 +396,31 @@ pub(crate) fn kept_menu_rows(min: u16, height: u16) -> u16 {
     min.min(height.saturating_sub(1)).min((height / 2).max(1))
 }
 
-/// Put `menu` on rows of its own below the last row of `frame`, as wide as
-/// the screen, and record the area. See [`layout`].
+/// Put `menu` into `frame` and record the area. See [`layout`].
 ///
+/// The menu is asked for the rows the screen has below the row it starts
+/// under, or its minimum, and draws rows as wide as the screen.
+///
+/// Without `over` they go on rows of their own below the last of `frame`.
 /// The area has the rows the menu books where the screen has them, also
 /// those the menu draws nothing on, and every row it draws beyond them.
-fn put_menu(frame: &mut Frame, menu: MenuSlot<'_>, width: u16, height: u16) {
-    let first = frame.height();
+///
+/// With `over`, the first column of a rectangle and how many it takes,
+/// they start on the row after the cursor's. Of each only the rectangle
+/// is taken and placed as an aside of the row it lands on, so what the
+/// frame has left and right of it stays. Rows past the last of the frame
+/// are opened.
+fn put_menu(
+    frame: &mut Frame,
+    menu: MenuSlot<'_>,
+    over: Option<(u16, u16)>,
+    width: u16,
+    height: u16,
+) {
+    let first = match over {
+        Some(_) => frame.cursor().row.saturating_add(1),
+        None => frame.height(),
+    };
     let min = kept_menu_rows(menu.min, height).min(menu.wanted);
     let asked = height.saturating_sub(first).max(min);
     let text = (menu.draw)(asked, width);
@@ -453,13 +431,35 @@ fn put_menu(frame: &mut Frame, menu: MenuSlot<'_>, width: u16, height: u16) {
         width,
         asked,
     );
-    let booked = usize::from(menu.wanted.min(asked));
-    if rows.len() < booked {
-        rows.resize_with(booked, Row::default);
-    }
-    // Every menu that draws itself as text is a block: it places itself
-    // inside rows as wide as the screen.
-    let area = frame.place(rows, (width, Source::Menu), Placement::Block(first), width);
+    let area = match over {
+        Some((column, columns)) => {
+            let column = column.min(width.saturating_sub(1));
+            for row in &mut rows {
+                *row = Row {
+                    cells: from_column(std::mem::take(&mut row.cells), column),
+                    ..Row::default()
+                };
+            }
+            let at = Position {
+                row: first,
+                col: column,
+            };
+            let columns = columns.min(width - column);
+            frame.place(
+                rows,
+                (columns, Source::Menu),
+                Placement::Anchored(at),
+                width,
+            )
+        }
+        None => {
+            let booked = usize::from(menu.wanted.min(asked));
+            if rows.len() < booked {
+                rows.resize_with(booked, Row::default);
+            }
+            frame.place(rows, (width, Source::Menu), Placement::Block(first), width)
+        }
+    };
     frame.menu = Some(MenuArea {
         rows: area.rows,
         column: area.column,
@@ -516,7 +516,7 @@ fn put_right_prompt(
     let Some(row) = frame.rows.get_mut(usize::from(row)) else {
         return;
     };
-    let needed: u16 = cells.iter().map(|cell| cell.width).sum();
+    let needed = width_of(&cells);
     let column = width
         .checked_sub(needed)
         .filter(|column| needed > 0 && row.width() <= *column);

@@ -8,9 +8,7 @@ use std::{
 
 use nu_ansi_term::{Color, Style};
 
-use crate::{
-    enums::ReedlineRawEvent, external_printer::ExternalOutput, CursorConfig, MenuPlacement,
-};
+use crate::{enums::ReedlineRawEvent, external_printer::ExternalOutput, CursorConfig};
 #[cfg(feature = "bashisms")]
 use crate::{
     history::SearchFilter,
@@ -935,12 +933,11 @@ impl Reedline {
     /// streaming painter (`false`).
     ///
     /// The frame painter lays the prompt with its right prompt, the buffer,
-    /// the hint, the status line and the prompt footer out into a grid of
-    /// rows and cells first and then writes that grid, semantic markers
-    /// included, where the streaming painter prints over a cleared area. It
-    /// is experimental and off by default. A paint it cannot draw yet, which
-    /// is one with a menu open, falls back to the default painter, so the
-    /// two can take turns within one prompt.
+    /// the hint, the status line, the prompt footer and an open menu out
+    /// into a grid of rows and cells first and then writes that grid,
+    /// semantic markers included, where the streaming painter prints over
+    /// a cleared area. It is experimental and off by default. With it on,
+    /// every paint goes through it.
     #[must_use]
     pub fn with_frame_painter(mut self, enabled: bool) -> Self {
         self.painter.set_paints_frames(enabled);
@@ -3690,12 +3687,12 @@ impl Reedline {
                 // As the menu stood after the last paint. One that opens
                 // on this paint has no rectangle yet, thus the status line
                 // is sized for a menu on rows of its own this once.
-                let anchored = menu.placement(use_ansi_coloring) != MenuPlacement::Block;
+                let placement = menu.placement(use_ansi_coloring);
                 Some(self.painter.measure_block_under_menu(
                     prompt,
                     &lines,
                     indicator,
-                    anchored,
+                    placement,
                     use_ansi_coloring,
                 ))
             }
@@ -3802,7 +3799,7 @@ impl Reedline {
                                         prompt,
                                         &lines,
                                         None,
-                                        menu.placement(use_ansi_coloring) != MenuPlacement::Block,
+                                        menu.placement(use_ansi_coloring),
                                         use_ansi_coloring,
                                     )
                                     .cursor
