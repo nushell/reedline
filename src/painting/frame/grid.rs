@@ -524,7 +524,8 @@ pub(crate) struct Frame {
     /// without one.
     pub(super) footer: Range<u16>,
     /// Where the menu is drawn, `None` without one. Its rows follow the
-    /// footer's.
+    /// footer's, unless it keeps to a rectangle over the lines below the
+    /// cursor's: then they start on the row after the cursor's.
     pub(super) menu: Option<MenuArea>,
 }
 

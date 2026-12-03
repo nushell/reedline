@@ -70,11 +70,13 @@ impl Builder {
             .map_or(0, |row| row.cells.len())
     }
 
+    /// How many rows hold anything so far, at least 1. A row the walk
+    /// stands at the start of, after a line break, is not counted yet.
     pub(super) fn rows_drawn(&self) -> u16 {
         if self.col == 0 && self.row != 0 {
             self.row
         } else {
-            self.row + 1
+            self.row.saturating_add(1)
         }
     }
 
