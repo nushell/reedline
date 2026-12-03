@@ -328,7 +328,7 @@ fn the_writer_sends_the_text_around_a_run_and_then_the_run() {
         concat!(
             // Row 0: the text on both sides of the run, in its style.
             "\x1b[1;1H\x1b[J",
-            "\x1b[1;1H\x1b[31mabc",
+            "\x1b[31mabc",
             "\x1b[1;7Hghij",
             // The run.
             "\x1b[1;4H\x1b[0m\x1b[7mXY\x1b[0m ",
@@ -361,12 +361,7 @@ fn a_run_that_ends_on_the_margin_is_followed_by_a_move() {
 
     assert_eq!(
         sent,
-        concat!(
-            "\x1b[1;1H\x1b[J",
-            "\x1b[1;1Hab",
-            "\x1b[1;9HMENU",
-            "\x1b[1;3H"
-        )
+        concat!("\x1b[1;1H\x1b[J", "ab", "\x1b[1;9HMENU", "\x1b[1;3H")
     );
     let screen = drawn_over_a_full_screen(&frame);
     assert_eq!(screen.row(0), "ab      MENU");

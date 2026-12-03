@@ -1,10 +1,12 @@
-use super::grid::{last_mark, same_start, send_the_same, width_of, Cell, Frame, Row, Source};
+use super::grid::{
+    last_mark, same_start, send_the_same, width_of, Cell, Frame, Position, Row, Source,
+};
 use super::style::CellStyle;
 use std::io::{Result, Write};
 use std::ops::Range;
 
 use crossterm::{
-    cursor::MoveTo,
+    cursor::{MoveDown, MoveTo, MoveToColumn, MoveUp},
     style::Print,
     terminal::{Clear, ClearType},
     QueueableCommand,
@@ -65,6 +67,10 @@ pub(crate) struct OnScreen<'a> {
     /// it: what the terminal takes the next cells for. `None` when it is
     /// not known.
     pub(crate) pen: Option<&'a str>,
+    /// Where the terminal's cursor is, its row counted from the one the
+    /// paint starts on: where that paint left it, or the caller moved it
+    /// since.
+    pub(crate) cursor: Position,
 }
 
 impl OnScreen<'_> {
@@ -144,6 +150,11 @@ impl OnScreen<'_> {
 /// see [`Pen`], so cells written after some that were skipped may need it
 /// told first what they are.
 ///
+/// With `on_screen` the writer also knows the row its cursor is on, and
+/// reaches every other row by moving up or down from there, see [`Moves`]:
+/// `anchor` then only says how many rows the screen has room for. Without
+/// it every move is to a screen row, counted from `anchor`.
+///
 /// Answers the mark sent last, for the [`OnScreen::pen`] of the next
 /// paint, `None` when none was sent and none known before.
 pub(crate) fn write_frame(
@@ -184,16 +195,22 @@ pub(crate) fn write_frame(
         let at = usize::from(i);
         erased[at - 1] |= erased[at] && joined(i);
     }
+    let mut moves = Moves {
+        anchor,
+        relative: on_screen.is_some(),
+        row: on_screen.map(|screen| screen.cursor.row),
+        column: on_screen.map(|screen| screen.cursor.col),
+    };
     match on_screen {
         None if anchor < height => {
-            out.queue(MoveTo(0, anchor))?
-                .queue(Clear(ClearType::FromCursorDown))?;
+            moves.to(0, 0, out)?;
+            out.queue(Clear(ClearType::FromCursorDown))?;
         }
         None => {}
         Some(_) => {
             for i in (0..visible).filter(|i| erased[usize::from(*i)]) {
-                out.queue(MoveTo(0, anchor + i))?
-                    .queue(Clear(ClearType::UntilNewLine))?;
+                moves.to(0, i, out)?;
+                out.queue(Clear(ClearType::UntilNewLine))?;
             }
         }
     }
@@ -207,7 +224,6 @@ pub(crate) fn write_frame(
     // the terminal's wrap pending where the row fills the width.
     let mut pending = false;
     for i in 0..visible {
-        let screen_row = anchor + i;
         let row = row_at(i);
         // What the screen shows on this row: nothing where it was erased,
         // and below the rows that were drawn.
@@ -219,7 +235,7 @@ pub(crate) fn write_frame(
         let above = || frame.mark_above(top + i);
 
         if !row.asides.is_empty() {
-            write_row_with_asides(row, before, above(), &mut pen, screen_row, width, out)?;
+            write_row_with_asides(row, before, above(), &mut pen, (&mut moves, i), width, out)?;
             continue;
         }
 
@@ -247,6 +263,8 @@ pub(crate) fn write_frame(
         let lead = row.cells.first().filter(|_| through_wrap);
         if let Some(first) = lead {
             styled.put([first]);
+            // The wrap takes the cursor down to this row.
+            moves.wrote(Some(i));
         }
         let Some(from) = from else {
             if let Some(first) = lead {
@@ -261,7 +279,7 @@ pub(crate) fn write_frame(
             out.queue(Print(styled.take()))?;
         }
         if lead.is_none() || column < width {
-            out.queue(MoveTo(column, screen_row))?;
+            moves.to(column, i, out)?;
         }
 
         let cells = &row.cells[from..];
@@ -269,6 +287,7 @@ pub(crate) fn write_frame(
         styled.put(cells);
         out.queue(Print(styled.take_plain()))?;
         pen.wrote(cells);
+        moves.wrote(Some(i));
         // Right of the row the screen is blank already, unless what it
         // showed was wider. A row that fills the width is not cleared to
         // its end: the cursor still sits on its last cell, and the clear
@@ -283,15 +302,82 @@ pub(crate) fn write_frame(
     // only where the one before drew more rows than this one.
     let below = anchor + visible;
     if below < height && on_screen.is_some_and(|screen| screen.rows > visible) {
-        out.queue(MoveTo(0, below))?
-            .queue(Clear(ClearType::FromCursorDown))?;
+        moves.to(0, visible, out)?;
+        out.queue(Clear(ClearType::FromCursorDown))?;
     }
 
-    out.queue(MoveTo(
-        frame.cursor.col,
-        anchor.saturating_add(frame.cursor.row).saturating_sub(top),
-    ))?;
+    moves.to(frame.cursor.col, frame.cursor.row.saturating_sub(top), out)?;
     Ok(pen.sent)
+}
+
+/// Where the terminal's cursor is while a frame is written, and how the
+/// writer gets it to another row.
+///
+/// A move to a screen row needs the row the frame starts on, which the
+/// painter has from asking the terminal, and which is wrong as soon as the
+/// terminal moved its rows without telling. A move up or down needs only
+/// the row the cursor is on, counted from the frame's first drawn row, and
+/// that the writer knows from its own writing: text never leaves its row
+/// but through the one wrap the writer makes on purpose, see
+/// [`wraps_onto`].
+///
+/// ```text
+/// cursor on row 1, a write on row 3, column 4
+/// by screen row:  ESC[<anchor + 4>;5H     wrong when the anchor is
+/// from the row:   ESC[2B ESC[5G           right wherever the frame is
+/// ```
+///
+/// The column is set outright, it does not depend on the row. A move to
+/// where the cursor is already is not sent, which only a move tells: how
+/// far text took the cursor is the terminal's count of its widths, and
+/// the writer does not rely on it for more than the row.
+struct Moves {
+    /// The screen row the frame's first drawn row is on, as far as the
+    /// painter knows.
+    anchor: u16,
+    /// Whether rows are reached from the row the cursor is on. Otherwise
+    /// every move is to a screen row, by `anchor`.
+    relative: bool,
+    /// The row the cursor is on, counted from the frame's first drawn row.
+    /// `None` when it is not known: the next move then goes by `anchor`.
+    row: Option<u16>,
+    /// The column the cursor is on, `None` when it is not known.
+    column: Option<u16>,
+}
+
+impl Moves {
+    /// Put the cursor on `column` of `row`, counted as [`Moves::row`].
+    fn to(&mut self, column: u16, row: u16, out: &mut impl Write) -> Result<()> {
+        if (self.row, self.column) == (Some(row), Some(column)) {
+            return Ok(());
+        }
+        match self.row.filter(|_| self.relative) {
+            None => {
+                out.queue(MoveTo(column, self.anchor.saturating_add(row)))?;
+            }
+            Some(at) => {
+                // Neither is sent for no rows: a terminal moves by one then.
+                if row > at {
+                    out.queue(MoveDown(row - at))?;
+                } else if row < at {
+                    out.queue(MoveUp(at - row))?;
+                }
+                if self.column != Some(column) {
+                    out.queue(MoveToColumn(column))?;
+                }
+            }
+        }
+        self.row = Some(row);
+        self.column = Some(column);
+        Ok(())
+    }
+
+    /// Take note that text was written, which left the cursor on `row`
+    /// and on a column that is not known.
+    fn wrote(&mut self, row: Option<u16>) {
+        self.row = row.or(self.row);
+        self.column = None;
+    }
 }
 
 /// What the terminal takes the cells it is sent for: the semantic mark it
@@ -399,8 +485,8 @@ fn wraps_onto(above: &Row, row: &Row, width: u16) -> bool {
         && row.asides.is_empty()
 }
 
-/// Draw `row`, which has asides, on screen row `screen_row`, from the
-/// cursor on its first column, on a screen `width` columns wide.
+/// Draw `row`, which has asides, on a screen `width` columns wide. `at` is
+/// the writer's cursor and the row to draw on, counted as [`Moves::row`].
 ///
 /// The row is written in the stretches it shows as, see [`Row::shown`],
 /// each from a move to its own column unless the cursor is there already.
@@ -440,10 +526,11 @@ fn write_row_with_asides(
     before: &Row,
     above: Option<&str>,
     pen: &mut Pen<'_>,
-    screen_row: u16,
+    at: (&mut Moves, u16),
     width: u16,
     out: &mut impl Write,
 ) -> Result<()> {
+    let (moves, screen_row) = at;
     let mut stretches = row.shown();
     // An aside before the row's own cells it is not after, in the order
     // the asides were put. Stable, so the stretches of one stay in order.
@@ -453,10 +540,8 @@ fn write_row_with_asides(
     });
 
     let mut styled = Styled::default();
-    // The column the terminal's cursor is on. None where it is not known,
-    // and once a stretch ended on the margin, where the terminal still
-    // owes its wrap.
-    let mut cursor = None;
+    // Whether a stretch was written.
+    let mut wrote = false;
     // The stretches the screen shows on this row.
     let before = before.shown();
     for stretch in &stretches {
@@ -478,9 +563,7 @@ fn write_row_with_asides(
         let from = Some(pen.start(&stretch.cells, same))
             .filter(|from| column_of(*from) < width)
             .unwrap_or(0);
-        if cursor != Some(column_of(from)) {
-            out.queue(MoveTo(column_of(from), screen_row))?;
-        }
+        moves.to(column_of(from), screen_row, out)?;
 
         // The row's own cells written before this stretch, as far as they
         // are not its own.
@@ -499,7 +582,8 @@ fn write_row_with_asides(
             None => styled.take(),
         }))?;
         pen.wrote(cells);
-        cursor = Some(stretch.end()).filter(|end| *end < width);
+        moves.column = Some(stretch.end()).filter(|end| *end < width);
+        wrote = true;
     }
     out.queue(Print(styled.take_plain()))?;
 
@@ -519,19 +603,19 @@ fn write_row_with_asides(
     let mut reached = 0;
     for (start, end) in covered {
         if start > reached && was_covered(reached, start) {
-            if cursor != Some(reached) {
-                out.queue(MoveTo(reached, screen_row))?;
-            }
+            moves.to(reached, screen_row, out)?;
             out.queue(Print(format!("\x1b[{}X", start - reached)))?;
-            cursor = Some(reached);
         }
         reached = reached.max(end);
     }
     if reached < width && was_covered(reached, width) {
-        if cursor != Some(reached) {
-            out.queue(MoveTo(reached, screen_row))?;
-        }
+        moves.to(reached, screen_row, out)?;
         out.queue(Clear(ClearType::UntilNewLine))?;
+    }
+    // One stretch follows another on the column the first ended on. Past
+    // the row that column is not relied on, see `Moves`.
+    if wrote {
+        moves.wrote(None);
     }
     Ok(())
 }

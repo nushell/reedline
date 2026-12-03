@@ -3614,7 +3614,7 @@ fn a_keystroke_sends_the_grapheme_typed_and_nothing_around_it() {
 
     let sent = sent_by(&mut s, |s| s.paint(&prompt, "ab\ncde", ""));
 
-    assert!(sent.contains("\x1b[3;3He\x1b[3;4H"), "{sent:?}");
+    assert!(sent.contains("\x1b[?25le\x1b[4G"), "{sent:?}");
     assert!(!sent.contains("cd"), "{sent:?}");
     assert!(!sent.contains("> ab"), "{sent:?}");
     assert_eq!(s.screen.rows()[..3], ["out", "> ab", "cde"]);

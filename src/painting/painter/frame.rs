@@ -195,6 +195,19 @@ impl PaintedFrame {
             col: column,
         })
     }
+
+    /// Where the paint left the terminal's cursor, the row counted from
+    /// the first one drawn: where the frame has it, as far as the screen
+    /// goes, since a terminal stops a move at its last row and column.
+    fn cursor(&self) -> Position {
+        let (width, height) = self.size;
+        let cursor = self.frame.cursor();
+        let last_row = height.saturating_sub(1).saturating_sub(self.anchor);
+        Position {
+            row: cursor.row.saturating_sub(self.shown.start).min(last_row),
+            col: cursor.col.min(width.saturating_sub(1)),
+        }
+    }
 }
 
 impl Painter {
@@ -475,6 +488,15 @@ impl Painter {
                     rows: painted.rows,
                     resume: &resume,
                     pen: painted.pen.as_deref(),
+                    // On the last row after a scroll, else where the
+                    // paint before put it, which is on the screen.
+                    cursor: match room.scroll {
+                        0 => painted.cursor(),
+                        _ => Position {
+                            row: height.saturating_sub(1).saturating_sub(room.anchor),
+                            col: 0,
+                        },
+                    },
                 });
 
             // A frame drawn from below the prompt skips the row that says
