@@ -3099,9 +3099,10 @@ fn a_menu_at_the_bottom_of_the_screen_scrolls_into_view_once() {
 /// different amounts. The streaming painter makes room for the whole
 /// buffer and the menu, though the menu is drawn over the lines below the
 /// cursor, and leaves as many rows empty under it. The frame makes room
-/// for what it draws.
+/// for the taller of what it draws now and what it draws once the menu
+/// closes, three rows either way here: never for the two added up.
 #[test]
-fn only_the_frame_scrolls_for_no_more_than_a_menu_and_the_rows_above_it() {
+fn only_the_frame_scrolls_for_no_more_than_the_taller_of_buffer_and_menu() {
     let prompt = FixedPrompt::new("> ", "");
     let menu = fixed_menu("m1\nm2");
     let paint = UnderMenu {
@@ -3289,12 +3290,15 @@ fn the_rows_a_menu_needs_stay_below_the_cursors_row_of_a_tall_buffer() {
     assert_eq!(session.screen.cursor(), (1, 1));
 }
 
-/// A tall buffer with the cursor on its first line needs no more than the
-/// cursor's row and the menu. The frame draws them where the prompt is.
-/// The streaming painter counts the lines the menu covers, takes the paint
-/// for one that fills the screen and starts it on the top row.
+/// A buffer taller than the screen with the cursor on its first line. The
+/// cursor's row and the menu would fit where the prompt is, but the lines
+/// the menu covers fill the screen once it closes, so the frame makes
+/// room for them and the prompt goes to the top row, what the host
+/// printed into the scrollback. The streaming painter ends on the same
+/// screen: it counts the covered lines too, and takes the paint for one
+/// that fills the screen.
 #[test]
-fn only_the_streaming_painter_moves_to_the_top_for_lines_a_menu_covers() {
+fn a_menu_over_a_buffer_taller_than_the_screen_moves_the_prompt_to_the_top() {
     let paint = UnderMenu {
         before: "1",
         after: "\n2\n3\n4\n5\n6",
@@ -3303,9 +3307,31 @@ fn only_the_streaming_painter_moves_to_the_top_for_lines_a_menu_covers() {
 
     let [streaming, frame] = under_menu_through_both((20, 4), paint, &fixed_menu("m1\nm2"));
 
-    let rows = owned(&["out", "> 1", "m1", "m2"]);
-    assert_eq!(streaming, (rows.clone(), (3, 0)));
-    assert_eq!(frame, (rows, (3, 1)));
+    assert_eq!(frame, streaming);
+    assert_eq!(frame, (owned(&["out", "> 1", "m1", "m2"]), (3, 0)));
+}
+
+/// The lines a menu covers are drawn again when it closes. Room was made
+/// for them when it opened, so closing it scrolls nothing: four rows for
+/// the buffer here, where the cursor's row and the menu take three.
+#[test]
+fn closing_a_menu_over_lines_of_the_buffer_scrolls_nothing() {
+    let prompt = FixedPrompt::new("> ", "");
+    let paint = UnderMenu {
+        before: "a",
+        after: "\nb\nc\nd",
+        ..UnderMenu::default()
+    };
+    let mut session = Session::after_output(20, 6, &["o1", "o2", "o3", "o4", "o5"]);
+    session.painter.set_paints_frames(true);
+
+    session.paint_under_menu(&prompt, paint, &fixed_menu("m1\nm2"));
+    assert_eq!(session.screen.rows(), ["o4", "o5", "> a", "m1", "m2", ""]);
+    let scrolled = session.screen.scrolled();
+
+    session.paint(&prompt, "a", "\nb\nc\nd");
+    assert_eq!(session.screen.rows(), ["o4", "o5", "> a", "b", "c", "d"]);
+    assert_eq!(session.screen.scrolled(), scrolled);
 }
 
 /// A menu that draws more rows than it is asked for. The frame cuts it to

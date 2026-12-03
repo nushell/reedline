@@ -366,7 +366,7 @@ impl Painter {
             min: menu.min_rows(),
             draw: &draw_menu,
         });
-        let lay_out = |marks: &Option<PaintMarks>, height: u16| {
+        let lay_out_with = |marks: &Option<PaintMarks>, height: u16, menu| {
             layout(&LayoutInput {
                 prompt_left: &parts.left,
                 indicator: &parts.indicator,
@@ -379,11 +379,12 @@ impl Painter {
                 prompt_right: &parts.right,
                 right_prompt_on_last_line: *right_prompt_on_last_line,
                 marks: marks.as_ref().map(PaintMarks::borrowed),
-                menu: slot,
+                menu,
                 width,
                 height,
             })
         };
+        let lay_out = |marks: &Option<PaintMarks>, height: u16| lay_out_with(marks, height, slot);
 
         let mut marks = self.paint_marks();
         let height_before = self.screen_height();
@@ -417,11 +418,23 @@ impl Painter {
 
         let shown = frame.viewport(height);
         let visible = shown.end.saturating_sub(shown.start);
+        // A menu covers the rows below the cursor's, and they are drawn
+        // again when it closes. Room is made for them now, with the menu
+        // open, so that closing it scrolls nothing: the screen moves once,
+        // when the menu opens, and by no more than the taller of the two
+        // frames needs. One more layout, on a paint with a menu only.
+        let room_for = match slot {
+            Some(_) => {
+                let closed = lay_out_with(&marks, height, None).viewport(height);
+                visible.max(closed.end.saturating_sub(closed.start))
+            }
+            None => visible,
+        };
 
         // No synchronized update of its own, as in `repaint_buffer` (#1302).
         // One `print_external_message` left open is still ended below.
         let painted = (|| -> Result<()> {
-            let room = make_room(self.prompt_start_row.last_known_row(), visible, height);
+            let room = make_room(self.prompt_start_row.last_known_row(), room_for, height);
             if room.scroll > 0 {
                 self.queue_universal_scroll(room.scroll)?;
             }
