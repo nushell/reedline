@@ -523,9 +523,45 @@ gaps are erased by `ECH` and the rest of the row cleared. A row without
 an aside goes through the code it did, and a row with the right prompt
 sends the bytes it did (the writer tests did not change).
 
-Only block placement is used. `frame/tests/place.rs` holds the anchored
-half: on rows of its own, beside styled text, past the margin, a wide
-grapheme cut by either edge, two runs on a row, the bytes written.
+`frame/tests/place.rs` holds the anchored half: on rows of its own,
+beside styled text, past the margin, a wide grapheme cut by either edge,
+two runs on a row, the bytes written.
+
+### A menu says where it goes: `MenuPlacement`
+
+Public since 2026-12-03, and all a menu gets to say: `Menu::placement(
+use_ansi_coloring) -> MenuPlacement`, a default method that answers
+`Block`. `Anchored { column, width }` names the screen columns that are
+the menu's on every row of `menu_string`. No frame type is public, and
+`menu_string` stays what it was: rows of the screen from its first
+column, so the streaming painter prints an anchored menu as before and
+`selection_at` still takes the screen column of a click.
+
+`repaint_frame` carries the answer in `MenuSlot::columns`. With lines of
+the buffer below the cursor's, `layout` keeps them, the status line and
+the footer below them, and `put_menu_over` cuts the rectangle out of
+each row the menu drew (`from_column`, then `fit` in `Frame::place`) and
+hangs it from the row under the cursor's as asides. Without such lines
+an anchored menu is laid out as a block, below the status line: there is
+nothing to draw it over, and the two painters agree as before.
+
+The IDE menu answers `Anchored` with its box, its description and the
+column of the plain marker where that is outside both. Without values
+it answers `Block`, for its message.
+
+`measure_block_under_menu` takes `anchored`, so the rows it returns to
+the engine for the status room count the lines that stay. The engine
+asks the menu before its update, thus a menu opening on this paint is
+measured as a block that once.
+
+Not decided: whether the lines below should stay visible. To look at it,
+`cargo run --example demo -- --frame`, a buffer of several lines
+(Alt-Enter), the cursor on an upper one after a word, F2. To have the
+IDE menu hide them again, drop `IdeMenu::placement`.
+
+The tests: `only_the_frame_draws_an_ide_menu_over_the_lines_below_the_cursor`,
+`a_click_on_an_ide_menu_over_the_buffer_selects_the_entry_under_it`,
+`an_ide_menu_under_the_last_line_takes_rows_of_its_own`.
 
 ### Where a menu's numbers come from
 
@@ -999,13 +1035,11 @@ twice if the engine stops handing over the bare buffer.
    when the menu opens. Left for a follow-up on `main`, since they change
    the menus under both painters: the list menu's page size and the
    description menu's rows, see "Where a menu's numbers come from".
-6. The public drawing surface for menus that draw their own cells: the
-   maintainer's decision. The shape discussed is `measure` and `render`
-   as default methods on `Menu`, the defaults wrapping
-   `menu_required_lines`, `min_rows` and `menu_string` as `MenuSlot`
-   does now. A native menu then gets a rectangle, block or anchored, and
-   its cells can carry the entry they show, which `Source::Menu` does
-   not. The anchored half of `Frame::place` is waiting for it.
+6. Done, the placement half: `Menu::placement` and `MenuPlacement`, see
+   "A menu says where it goes". Left for after the streaming painter is
+   gone: a surface for menus that draw their own cells (`measure` and
+   `render` as default methods on `Menu`), whose cells can carry the
+   entry they show, which `Source::Menu` does not.
 7. Real terminal testing with the switch on: the four menus in nushell,
    a tall buffer, a narrow window, clicks on entries, tmux.
 8. Delete the streaming painter and the switch, `with_frame_painter`
@@ -1018,6 +1052,23 @@ depends on what was written before it.
 
 ## Open
 
+- **A window resized faster than the prompt repaints leaves copies of
+  the prompt above it.** Reported on 2026-12-03 with a buffer that wraps
+  over four rows. Both painters do it, the frame more: in tmux, 24 width
+  steps 0.15 s apart leave one stale row under the streaming painter and
+  several under the frame, and nothing at 0.3 s or slower. What is known:
+  the anchor after a resize is the cursor row the terminal reports less
+  the cursor's row in the new layout, which holds only while the
+  terminal's reflow gives the rows the layout does. tmux hands the pty
+  its new size up to 250 ms late (`terminal::size()` still read 91
+  columns on a screen of 88), so a paint lands on a width it was not
+  laid out for, and the next reflow joins rows the layout does not.
+  tmux also reflows the blank end of a row that once held the padded
+  footer, which the streaming painter's clear from the cursor down
+  frees and the frame's clear per row does not. Tried without effect:
+  taking the size from the terminal in `handle_resize`, and writing a
+  wrapped row without the move after its first cell. Not yet known:
+  which of this a terminal other than tmux shares.
 - **The frame places the cursor by its own column count.** `write_frame`
   ends with a `MoveTo` to the column the layout worked out. The streaming
   painter leaves the cursor where the terminal put it after printing, or
@@ -1123,10 +1174,10 @@ with `semantic_marks`. `TestScreen` was not taught OSC 133.
 
 ## Pushed and not pushed
 
-The fork holds the branch up to `ab7ce97`, checked on 2026-12-03: P7, the
-demo and the menu's half-screen cap are all there. Not pushed: the soft
-wrap and this note's update, which sit on top, so a plain
-`git push origin feat/frame-painter-v2` does it, no force.
+The fork holds the branch up to `38bb30b`, checked on 2026-12-03: the
+soft wrap, the menu fixes and the scroll on opening are all there. Not
+pushed: `MenuPlacement` and this note's update, which sit on top, so a
+plain `git push origin feat/frame-painter-v2` does it, no force.
 
 `c2e1e42` is this branch's own copy of the OSC 133 fix. #1352 carries the
 same fix to `main`. The two are not reconciled yet: when #1352 merges, the
