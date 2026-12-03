@@ -20,7 +20,7 @@ fn row(text: &str, first: Option<usize>) -> Row {
         .collect();
     Row {
         cells,
-        asides: Vec::new(),
+        ..Row::default()
     }
 }
 
@@ -145,7 +145,7 @@ fn a_row_that_draws_nothing_is_hit_nowhere() {
     assert_eq!(Row::default().hit(0), None);
     let escapes = Row {
         cells: vec![mark(Source::Escape)],
-        asides: Vec::new(),
+        ..Row::default()
     };
     assert_eq!(escapes.hit(0), None);
 }

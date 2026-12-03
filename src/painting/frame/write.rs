@@ -1,4 +1,4 @@
-use super::grid::{Cell, Frame, Row};
+use super::grid::{Cell, Frame, Row, Source};
 use super::style::CellStyle;
 use std::io::{Result, Write};
 use std::ops::Range;
@@ -41,6 +41,10 @@ pub(crate) fn make_room(anchor: u16, visible: u16, height: u16) -> Room {
 /// A row that fills the width is not cleared to its end: the terminal's
 /// cursor still sits on its last cell, and the clear would erase it.
 ///
+/// Every row starts with a move to its first column, but for a row the
+/// text wrapped onto: there the terminal wraps, see [`wraps_onto`], and
+/// one cell later the writer moves to where the frame has the cursor.
+///
 /// A row with an [`Aside`](super::grid::Aside), as the right prompt is one,
 /// is not written left to right, see [`write_row_with_asides`].
 ///
@@ -69,11 +73,27 @@ pub(crate) fn write_frame(
 
     for i in 0..visible {
         let screen_row = anchor + i;
-        out.queue(MoveTo(0, screen_row))?;
         let row = &frame.rows[(top + i) as usize];
+        let soft = i > 0 && wraps_onto(&frame.rows[(top + i - 1) as usize], row, width);
+        if !soft {
+            out.queue(MoveTo(0, screen_row))?;
+        }
         if row.asides.is_empty() {
             let mut styled = Styled::default();
-            styled.put(&row.cells);
+            let mut cells = row.cells.as_slice();
+            if let (true, Some((first, rest))) = (soft, cells.split_first()) {
+                // The one cell that goes through the terminal's wrap. From
+                // the column after it the row is written from a move again,
+                // so a terminal that did not wrap where the frame did gets
+                // this one cell wrong and not the row.
+                styled.put([first]);
+                out.queue(Print(styled.take()))?;
+                if first.width < width {
+                    out.queue(MoveTo(first.width, screen_row))?;
+                }
+                cells = rest;
+            }
+            styled.put(cells);
             out.queue(Print(styled.take_plain()))?;
             if row.width() < width {
                 out.queue(Clear(ClearType::UntilNewLine))?;
@@ -94,6 +114,42 @@ pub(crate) fn write_frame(
         anchor.saturating_add(frame.cursor.row).saturating_sub(top),
     ))?;
     Ok(())
+}
+
+/// Whether `row` can be reached by the terminal's own wrap from `above`,
+/// the row drawn right before it on a screen `width` columns wide.
+///
+/// A terminal knows two rows as one line only when it wrapped from one to
+/// the other itself. It joins them again when the window gets wider, and
+/// hands them out as one line when they are copied. A row started with a
+/// move is a line of its own to it, however full the row above is.
+///
+/// So where the text of `above` goes on on `row`, see [`Row::wrapped`],
+/// the writer starts `row` with no move, and its first cell lands there
+/// by the wrap `above` left pending. That needs `above` to leave one:
+///
+/// - It fills the width. A row a wide grapheme did not fit on is a column
+///   short and stays a line of its own: a terminal wraps the grapheme off
+///   it, but whether it then takes the rows for one line differs from one
+///   terminal to the next, and tmux does not.
+/// - Nothing follows its last grapheme that could end the pending wrap. A
+///   style and a semantic mark do not, another escape kept as a cell may.
+/// - Neither row has an [`Aside`](super::grid::Aside), which is written
+///   from moves.
+fn wraps_onto(above: &Row, row: &Row, width: u16) -> bool {
+    let draws_first = row.cells.first().is_some_and(|cell| cell.width > 0);
+    let leaves_wrap = above
+        .cells
+        .iter()
+        .rev()
+        .take_while(|cell| cell.width == 0)
+        .all(|cell| cell.source != Source::Escape);
+    row.wrapped
+        && draws_first
+        && leaves_wrap
+        && above.width() == width
+        && above.asides.is_empty()
+        && row.asides.is_empty()
 }
 
 /// Draw `row`, which has asides, on screen row `screen_row`, from the

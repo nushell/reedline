@@ -281,10 +281,11 @@ impl Builder {
     /// the next row, and step past its width.
     fn glyph(&mut self, grapheme: &str, source: Source) {
         let ((row, col), width) = advance_grapheme((self.row, self.col), grapheme, self.width);
+        self.ensure_row(row);
         if row != self.row {
             self.wrapped.push(self.row);
+            self.rows[row as usize].wrapped = true;
         }
-        self.ensure_row(row);
         self.rows[row as usize].cells.push(Cell {
             grapheme: String::from(grapheme),
             width,

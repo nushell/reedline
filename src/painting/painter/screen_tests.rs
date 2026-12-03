@@ -961,6 +961,38 @@ fn the_frame_leaves_the_screen_the_streaming_painter_does(
     assert_eq!(frame, streaming);
 }
 
+/// A line that wraps is one line to the terminal after either painter: it
+/// wrapped off each row of the line itself. No row of the screen shows
+/// that, so [`both_painters`] cannot see a painter that starts each row
+/// with a move, as the frame did. Such a line is not joined again when the
+/// window gets wider, and is copied with a break at every margin.
+#[rstest::rstest]
+#[case::a_line_that_wraps("> ", "abcdefghijklmn", "", 1)]
+#[case::a_line_over_three_rows("> ", "abcdefghijklmnopqrstuvwxyz", "", 2)]
+#[case::the_cursor_before_the_wrap("> ", "abc", "defghijklmn", 1)]
+#[case::a_prompt_that_wraps("a/long/prompt> ", "ls", "", 1)]
+#[case::a_line_that_fills_the_width("> ", "abcdefgh", "", 0)]
+#[case::a_buffer_over_two_rows("> ", "ab\ncd", "", 0)]
+fn the_terminal_takes_a_wrapped_line_for_one_after_either_painter(
+    #[case] left: &'static str,
+    #[case] before: &str,
+    #[case] after: &str,
+    #[case] wraps: usize,
+    #[values(false, true)] frames: bool,
+) {
+    let prompt = FixedPrompt::new(left, "");
+    let mut session = Session::after_output(10, 6, &["out"]);
+    session.painter.set_paints_frames(frames);
+    session.paint(&prompt, before, after);
+    // A second paint, as every keystroke is one: the rows are written over
+    // themselves and have to stay one line.
+    session.paint(&prompt, before, after);
+
+    let wrapped = session.screen.wrapped_rows();
+    let expected: Vec<bool> = (0..6).map(|row| (1..=wraps).contains(&row)).collect();
+    assert_eq!(wrapped, expected);
+}
+
 /// The continuation follows the newlines of the editor's own text, which
 /// the engine hands over in runs. Text handed over drawn gets none, as a
 /// history search match.

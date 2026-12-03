@@ -168,6 +168,19 @@ impl TestScreen {
             .collect()
     }
 
+    /// For every visible row, whether the terminal wrapped off it onto the
+    /// row below itself. Only then does a terminal know the two as one
+    /// line, which it joins again when the window gets wider and copies
+    /// without a break. No row's text shows it: a row started with a move
+    /// reads the same.
+    pub(crate) fn wrapped_rows(&self) -> Vec<bool> {
+        let screen = self.parser.screen();
+        let (height, _) = screen.size();
+        (0..height.get())
+            .map(|row| screen.row_wrapped(row))
+            .collect()
+    }
+
     /// Where the cursor is, as `(column, row)` like the painter and crossterm
     /// count it. The column equals the screen width while a wrap is pending.
     pub(crate) fn cursor(&self) -> (u16, u16) {

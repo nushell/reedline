@@ -256,7 +256,9 @@ fn a_row_is_written_in_the_styles_of_its_cells_and_ends_plain_before_the_clear()
 
 /// A style still on at the end of a row is ended there, and turned on
 /// again for the row below. A row that fills the width is not cleared,
-/// and ends plain all the same.
+/// and ends plain all the same. The row below is one the text wrapped
+/// onto, so its first cell follows with no move, see "Rows the text
+/// wrapped onto" below, and the style holds across the move after it.
 #[test]
 fn a_style_is_ended_on_every_row_and_started_again_on_the_next() {
     let frame = frame("\x1b[41mabcd", "", 4);
@@ -264,11 +266,128 @@ fn a_style_is_ended_on_every_row_and_started_again_on_the_next() {
         written(&frame, 4),
         concat!(
             "\x1b[1;1H> \x1b[41mab\x1b[0m",
-            "\x1b[2;1H\x1b[41mcd\x1b[0m\x1b[K",
+            "\x1b[41mc\x1b[2;2Hd\x1b[0m\x1b[K",
             "\x1b[3;1H\x1b[J",
             "\x1b[2;3H"
         )
     );
+}
+
+// Rows the text wrapped onto. A terminal takes two rows for one line only
+// when it wrapped between them itself, so the writer leaves that wrap to
+// it. No row reads differently for it: these ask the screen which rows it
+// wrapped off, and the bytes for the moves.
+
+/// The rows of `frame` the terminal wrapped off, written from the top of
+/// a screen `width` columns wide and as tall as the frame.
+fn wrapped(frame: &Frame, width: u16) -> Vec<bool> {
+    screen(b"", frame, 0, 0, width, frame.height()).wrapped_rows()
+}
+
+#[test]
+fn the_terminal_wraps_onto_a_row_the_text_wrapped_onto() {
+    let frame = lines("abcdefghij", "", 4);
+    let screen = screen(b"", &frame, 0, 0, 4, 3);
+    assert_eq!(screen.rows(), ["abcd", "efgh", "ij"]);
+    assert_eq!(screen.wrapped_rows(), [true, true, false]);
+    assert_eq!(screen.cursor(), (2, 2));
+}
+
+/// One cell goes through the wrap, and the rest of the row is written
+/// from a move to the column after it. A terminal that counts a grapheme
+/// of the row above narrower or wider than the frame does has that one
+/// cell in the wrong place, and the row is where the frame has it.
+#[test]
+fn a_row_the_text_wrapped_onto_is_written_from_a_move_after_its_first_cell() {
+    assert_eq!(
+        written(&lines("abcdefg", "", 4), 4),
+        concat!(
+            "\x1b[1;1Habcd",
+            "e\x1b[2;2Hfg\x1b[K",
+            "\x1b[3;1H\x1b[J",
+            "\x1b[2;4H"
+        )
+    );
+}
+
+#[test]
+fn a_line_break_is_not_a_wrap_even_after_a_row_that_fills_the_width() {
+    let frame = lines("abcd\nef", "", 4);
+    assert_eq!(frame.height(), 2);
+    assert_eq!(wrapped(&frame, 4), [false, false]);
+}
+
+/// A wide grapheme that does not fit on the last column leaves it free.
+/// A terminal wraps such a grapheme off the row, but not every one takes
+/// the two rows for one line then, so the row below starts from a move.
+#[test]
+fn a_row_a_wide_grapheme_did_not_fit_on_is_a_line_of_its_own() {
+    let frame = lines("abcあd", "", 4);
+    assert_eq!(
+        written(&frame, 4),
+        concat!(
+            "\x1b[1;1Habc\x1b[K",
+            "\x1b[2;1Hあd\x1b[K",
+            "\x1b[3;1H\x1b[J",
+            "\x1b[2;4H"
+        )
+    );
+}
+
+/// Each row of a line that fills several is wrapped off, whatever the
+/// rows hold besides: the prompt before the line, a style that changes
+/// at the margin.
+#[rstest]
+#[case::after_a_prompt(frame("abcde", "", 4), [true, false])]
+#[case::a_style_changing_at_the_margin(lines("ab\x1b[31mcd\x1b[0mef", "", 4), [true, false])]
+#[case::the_cursor_on_the_first_row(lines("ab", "cdef", 4), [true, false])]
+fn the_terminal_wraps_whatever_else_the_rows_hold(
+    #[case] frame: Frame,
+    #[case] expected: [bool; 2],
+) {
+    assert_eq!(wrapped(&frame, 4), expected);
+}
+
+/// An escape kept as a cell after the last grapheme of a full row is sent
+/// while the wrap is pending, and may end it. The row below then starts
+/// from a move, as a line of its own.
+#[test]
+fn a_row_ending_in_an_escape_that_is_no_style_is_not_wrapped_off() {
+    let frame = lines("abcd\x1b[?25hef", "", 4);
+    assert_eq!(
+        written(&frame, 4),
+        concat!(
+            "\x1b[1;1Habcd\x1b[?25h",
+            "\x1b[2;1Hef\x1b[K",
+            "\x1b[3;1H\x1b[J",
+            "\x1b[2;3H"
+        )
+    );
+}
+
+/// The first row shown has no row written before it to wrap off, also
+/// when the frame's text wrapped onto it.
+#[test]
+fn the_first_row_shown_starts_from_a_move() {
+    let frame = lines("abcdefghij", "", 4);
+    let mut out = Vec::new();
+    write_frame(&frame, 1..3, 0, 4, 2, &mut out).unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "\x1b[1;1Hefghi\x1b[2;2Hj\x1b[K\x1b[2;3H"
+    );
+}
+
+/// The right prompt is written from moves, and its row is never one the
+/// text wrapped off: a row that wraps hides it.
+#[test]
+fn a_row_with_the_right_prompt_starts_the_row_below_from_a_move() {
+    let frame = layout(&LayoutInput {
+        prompt_left: "~/dir\n",
+        prompt_right: "RIGHT",
+        ..prompt_input("ab", "", 20)
+    });
+    assert_eq!(wrapped(&frame, 20), [false, false]);
 }
 
 /// The right prompt is written from a move to its column, in its own

@@ -296,6 +296,12 @@ pub(super) struct Row {
     /// What the row draws apart from its cells and over them, in the order
     /// it was put: a later one is over an earlier. See [`Aside`].
     pub(super) asides: Vec<Aside>,
+    /// Whether the row goes on from the one above with no line break
+    /// between them: its first cell is the grapheme that did not fit there.
+    /// The writer lets the terminal wrap onto such a row where it can, see
+    /// [`write_frame`](super::write::write_frame), so that the terminal
+    /// knows the two rows as one line.
+    pub(super) wrapped: bool,
 }
 
 impl Row {
