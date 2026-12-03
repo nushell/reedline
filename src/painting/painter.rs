@@ -647,6 +647,10 @@ pub struct Painter {
     /// paint by the streaming painter, which leaves `last_layout` instead.
     /// Read through `Painter::painted_frame`, which knows when it is stale.
     painted_frame: Option<frame::PaintedFrame>,
+    /// Rows the frame of the paint being prepared has above its menu, from
+    /// `Painter::measure_block_under_menu`. That paint takes them, as it
+    /// takes `status_rows`. `None` while the streaming painter paints.
+    block_under_menu: Option<u16>,
 }
 
 impl Painter {
@@ -677,6 +681,7 @@ impl Painter {
             cursor_queries: 0,
             paints_frames: false,
             painted_frame: None,
+            block_under_menu: None,
         }
     }
 
@@ -896,8 +901,14 @@ impl Painter {
     /// A paint scrolls the prompt up to fit the menu below it, so this is the
     /// room a menu laid out now gets when drawn, even when
     /// [`Painter::remaining_lines_real`] still reads the space before the scroll.
+    ///
+    /// For a frame paint the rows below the block the frame has above its
+    /// menu, down to the cursor's row, which is where the layout starts the
+    /// menu's area: see `Painter::measure_block_under_menu`. The streaming
+    /// painter counts the prompt alone, also under a buffer of several rows.
     pub(crate) fn remaining_lines_after_scroll(&self) -> u16 {
-        self.screen_height().saturating_sub(self.prompt_height)
+        let above = self.block_under_menu.unwrap_or(self.prompt_height);
+        self.screen_height().saturating_sub(above)
     }
 
     /// Returns the number of lines that are available or can be made available by
@@ -1257,6 +1268,8 @@ impl Painter {
         // does, never inherits the rows of the one before.
         let reserved_status_rows = std::mem::take(&mut self.status_rows);
         let reserved_footer_rows = std::mem::take(&mut self.footer_rows);
+        // What a menu was told for this paint is not true of the next.
+        self.block_under_menu = None;
 
         // After the takes, so a frame paint consumes the rows too.
         if self.frame_can_paint() {

@@ -3324,3 +3324,98 @@ fn the_rows_of_a_menu_are_cells_of_the_frame() {
         ))
     );
 }
+
+// What a menu is told before a paint: with the frame painter on it is
+// measured on the frame that paint draws.
+
+/// The rows a menu is told it has left are the rows the layout then asks
+/// it for, and the cursor it is told is where the paint puts the cursor.
+/// `estimate` says whether the streaming painter's own answers, which a
+/// menu gets with the switch off, are the same: its rows count the prompt
+/// alone, and its cursor column gives a tab no width.
+#[rstest::rstest]
+#[case::one_row("> ", "ab", "", true)]
+#[case::a_prompt_of_two_rows("~/dir\n> ", "ab", "", true)]
+// The estimate counts the column from the prompt's text, a row up.
+#[case::a_prompt_ending_in_a_newline("~/dir\n", "ab", "", false)]
+#[case::the_last_of_three_lines("> ", "a\nb\nc", "", false)]
+#[case::the_first_of_three_lines("> ", "a", "\nb\nc", true)]
+#[case::an_empty_last_line("> ", "a\n", "", false)]
+#[case::a_line_that_wraps("> ", "0123456789abcdefghijklmn", "", false)]
+#[case::a_line_that_fills_the_width("> ", "0123456789abcdefgh", "", false)]
+#[case::a_wide_grapheme_at_the_margin("> ", "0123456789abcdefgあb", "", false)]
+#[case::a_tab("> ", "a\tb", "", false)]
+fn a_menu_is_told_the_rows_and_the_cursor_of_the_frame_it_is_drawn_in(
+    #[case] left: &'static str,
+    #[case] before: &str,
+    #[case] after: &str,
+    #[case] estimate: bool,
+) {
+    let prompt = FixedPrompt::new(left, "");
+    let mut session = Session::new(20, 8, 0);
+    session.painter.set_paints_frames(true);
+    let lines = Session::lines(&prompt, before, after);
+    let streaming_rows = session.painter.remaining_lines_after_scroll();
+
+    let block = session
+        .painter
+        .measure_block_under_menu(&prompt, &lines, None, false);
+    let told = session.painter.remaining_lines_after_scroll();
+    session.paint_under_menu(
+        &prompt,
+        UnderMenu {
+            before,
+            after,
+            ..UnderMenu::default()
+        },
+        &fixed_menu("m1"),
+    );
+
+    let (rows, asked) = session.painter.frame_menu_for_test().expect("a menu");
+    assert_eq!(told, asked);
+    assert_eq!(block.rows, rows.start);
+    let (column, row) = session.screen.cursor();
+    let prompt_rows = session.painter.prompt_height;
+    assert_eq!(block.cursor, (column, row + 1 - prompt_rows));
+
+    let estimated = (
+        lines.cursor_pos(20),
+        // What the streaming painter answers once it has drawn the prompt.
+        8 - prompt_rows,
+    );
+    assert_eq!(estimated == (block.cursor, told), estimate);
+    // Nothing was measured before, and the answer is for one paint.
+    assert_eq!(streaming_rows, 8);
+    assert_eq!(session.painter.remaining_lines_after_scroll(), estimated.1);
+}
+
+/// With the switch off nothing is measured: a menu gets the streaming
+/// painter's answers, as it does on `main`.
+#[test]
+fn without_a_measure_a_menu_is_told_the_rows_below_the_prompt() {
+    let mut session = Session::new(20, 8, 0);
+    let prompt = FixedPrompt::new("> ", "");
+
+    session.paint(&prompt, "a\nb\nc", "");
+
+    assert_eq!(session.painter.remaining_lines_after_scroll(), 7);
+}
+
+/// The status line and the footer are counted for a menu's room as the
+/// frame lays them out: a wide grapheme that does not fit the end of a
+/// row wraps, and leaves the row a column short.
+#[rstest::rstest]
+#[case::none("", 0)]
+#[case::one_row("status", 1)]
+#[case::two_lines("error\nhelp", 2)]
+#[case::a_row_that_fills_the_width("0123456789abcdefghij", 1)]
+#[case::a_wide_grapheme_that_wraps("0123456789abcdefghiあ", 2)]
+#[case::two_rows_a_column_short_each("0123456789abcdefghiあ0123456789abcdefgあb", 3)]
+fn the_rows_of_a_status_line_are_counted_as_the_frame_lays_it_out(
+    #[case] status: &str,
+    #[case] rows: u16,
+) {
+    let session = Session::new(20, 8, 0);
+
+    assert_eq!(session.painter.frame_rows_of(status), rows);
+}

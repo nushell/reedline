@@ -1017,7 +1017,7 @@ struct Words(usize, bool);
 impl crate::Completer for Words {
     fn complete(&mut self, line: &str, pos: usize) -> crate::CompletionResult {
         let typed = line.get(..pos).unwrap_or(line);
-        let word = typed.rsplit(['\n', ' ']).next().unwrap_or(typed);
+        let word = typed.rsplit(char::is_whitespace).next().unwrap_or(typed);
         let values: Vec<crate::Suggestion> = (0..self.0)
             .map(|n| match n % 4 {
                 3 => format!("wxb{n}"),
@@ -1780,11 +1780,9 @@ fn a_click_on_a_menu_that_scrolled_selects_the_entry_shown() {
     let [streaming, frame] = through_both((30, 6), |rl| {
         insert(rl, "wx");
         open(rl, Kind::Columnar, 40);
-        paint(rl, &BARE);
-        for _ in 0..8 {
-            send(rl, ReedlineEvent::MenuDown);
-        }
-        let (rows, _) = paint(rl, &BARE);
+        // A menu takes an event with the paint after it, so one at a time.
+        let screens = paints_after(rl, &BARE, std::iter::repeat_n(ReedlineEvent::MenuDown, 8));
+        let rows = &screens[8].0;
         click(rl, (1, 1));
         (rows[1].clone(), selected(rl))
     });
@@ -1817,4 +1815,182 @@ fn a_click_on_a_menu_maps_through_the_paint_on_screen(#[case] first: bool, #[cas
 
     click(&mut rl, (7, 2));
     assert_eq!(selected(&rl).as_deref(), Some("wxa1"));
+}
+
+// The numbers a menu sizes itself from. Before a paint the engine tells the
+// menu where the cursor is, and the menu asks the painter how many rows it
+// has. With the frame painter on, both come from the frame of that paint,
+// so the menu is told about the area it is then drawn in. The streaming
+// painter answers from estimates, pinned here where they are off.
+
+/// The column `text` starts on in the first row of `rows` that has it.
+fn column_of(rows: &[String], text: &str) -> Option<usize> {
+    rows.iter().find_map(|row| row.find(text))
+}
+
+/// A menu of 20 rows below a buffer of three lines, on eight rows of
+/// screen: five are left for the menu. The streaming painter tells the
+/// menu what is left below the prompt's one row, seven, so the menu does
+/// not scroll until the selection is two rows past the last one drawn.
+/// Told by the frame, it scrolls with the selection.
+#[test]
+fn only_the_frame_tells_a_menu_the_rows_left_below_a_buffer_of_several_lines() {
+    let [streaming, frame] = through_both((30, 8), |rl| {
+        insert(rl, "first\nsecond\nwx");
+        open(rl, Kind::Columnar, 40);
+        let mut screens = paints_after(rl, &BARE, std::iter::repeat_n(ReedlineEvent::MenuDown, 6));
+        screens.remove(6).0
+    });
+
+    assert_eq!(
+        frame,
+        [
+            "> | first",
+            "second",
+            "wx",
+            "wxa4   wxa5",
+            "wxa6   wxb7",
+            "wxa8   wxa9",
+            "wxa10  wxb11",
+            ">WXA12 wxa13"
+        ]
+    );
+    assert_eq!(streaming[..3], frame[..3]);
+    assert_eq!(streaming[3], "wxa0   wxa1");
+    assert!(!streaming.concat().contains(">WXA12"), "{streaming:?}");
+}
+
+/// The same below one line that wraps onto three rows.
+#[test]
+fn only_the_frame_tells_a_menu_the_rows_left_below_a_line_that_wraps() {
+    let [streaming, frame] = through_both((10, 8), |rl| {
+        insert(rl, "echo 123456789012345 wx");
+        open(rl, Kind::Columnar, 40);
+        let mut screens = paints_after(rl, &BARE, std::iter::repeat_n(ReedlineEvent::MenuDown, 5));
+        screens.remove(5).0
+    });
+
+    assert_eq!(frame[..3], ["> | echo 1", "2345678901", "2345 wx"]);
+    assert_eq!(frame[7], ">WXA5");
+    assert_eq!(streaming[..3], frame[..3]);
+    assert!(!streaming.concat().contains(">WXA5"), "{streaming:?}");
+}
+
+/// The rows a menu says it needs stay on screen with the cursor's row, and
+/// rows of the block above the cursor's go for them. The IDE menu says it
+/// needs every row it has, so one with more entries than the screen has
+/// rows takes the whole screen below the cursor's row, and the rows of a
+/// wrapped line or of a prompt above it are not shown while it is open.
+/// The streaming painter gives a menu its minimum only where the cursor
+/// is on the last row of the screen.
+#[test]
+fn only_the_frame_gives_the_ide_menu_every_row_it_says_it_needs() {
+    let [streaming, frame] = through_both((10, 8), |rl| {
+        insert(rl, "echo 123456789012345 wx");
+        open(rl, Kind::Ide, 40);
+        paint(rl, &BARE);
+        paint(rl, &BARE)
+    });
+
+    assert_eq!(frame.0[..2], ["2345 wx", "    >wxa0"]);
+    assert_eq!(frame.0[7], "     wxa6");
+    assert_eq!(frame.1, (7, 0));
+
+    assert_eq!(
+        streaming.0[..4],
+        ["> | echo 1", "2345678901", "2345 wx", "    >wxa0"]
+    );
+    assert_eq!(streaming.1, (7, 2));
+}
+
+/// The IDE menu hangs its box under the cursor, from the column it is told
+/// the cursor is on. A tab before the cursor: the streaming painter's
+/// estimate gives the tab no width, and the box lands left of the word.
+/// The frame's column is the one the cursor is drawn on.
+#[test]
+fn only_the_frame_tells_the_ide_menu_the_column_of_a_cursor_after_a_tab() {
+    let [streaming, frame] = through_both((40, 8), |rl| {
+        insert(rl, "a\twx");
+        open(rl, Kind::Ide, 3);
+        paint(rl, &BARE);
+        paint(rl, &BARE)
+    });
+
+    let (rows, cursor) = &frame;
+    assert_eq!(rows[0], "> | a   wx");
+    assert_eq!(*cursor, (10, 0));
+    assert_eq!(column_of(&rows[1..], "wxa0"), Some(10));
+
+    // The test screen shows no cell for the columns a tab skipped.
+    assert_eq!(streaming.0[0], "> | awx");
+    assert_eq!(column_of(&streaming.0[1..], "wxa0"), Some(7));
+}
+
+/// A prompt whose last line is the indicator alone, after a newline: the
+/// cursor's column is counted on that line by both.
+#[test]
+fn the_ide_menu_hangs_under_the_cursor_below_a_prompt_of_two_rows() {
+    struct TwoRows;
+    impl Prompt for TwoRows {
+        fn render_prompt_left(&self) -> Cow<'_, str> {
+            "~/some/dir\n".into()
+        }
+        fn render_prompt_right(&self) -> Cow<'_, str> {
+            "".into()
+        }
+        fn render_prompt_indicator(&self, _prompt_mode: PromptEditMode) -> Cow<'_, str> {
+            "> ".into()
+        }
+        fn render_prompt_multiline_indicator(&self) -> Cow<'_, str> {
+            "".into()
+        }
+        fn render_prompt_history_search_indicator(
+            &self,
+            _history_search: PromptHistorySearch,
+        ) -> Cow<'_, str> {
+            "".into()
+        }
+    }
+
+    let [streaming, frame] = through_both((40, 8), |rl| {
+        insert(rl, "ls wx");
+        open(rl, Kind::Ide, 3);
+        rl.repaint(&TwoRows).expect("repaint failed");
+        rl.repaint(&TwoRows).expect("repaint failed");
+        rl.painter.screen_rows_for_test()
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame[..2], ["~/some/dir", "| ls wx"]);
+    assert_eq!(column_of(&frame[2..], "wxa0"), Some(7));
+}
+
+/// A status line with the cursor on the first of three lines. The menu
+/// covers the two lines below, so the status line has room under the
+/// cursor's row. The streaming painter measures the room with those lines
+/// counted, finds none on six rows and draws no status line.
+#[test]
+fn only_the_frame_measures_the_room_for_a_status_line_without_the_lines_a_menu_covers() {
+    let [streaming, frame] = through_both((30, 6), |rl| {
+        rl.status_line = Some(Box::new(FixedStatus));
+        set_buffer(rl, "wx\nlower\nthird", 2);
+        open(rl, Kind::Columnar, 6);
+        paint(rl, &BARE).0
+    });
+
+    assert_eq!(
+        frame,
+        [
+            "> | wx",
+            "status",
+            ">WXA0 wxa1",
+            "wxa2  wxb3",
+            "wxa4  wxa5",
+            ""
+        ]
+    );
+    assert_eq!(
+        streaming,
+        ["> | wx", ">WXA0 wxa1", "wxa2  wxb3", "wxa4  wxa5", "", ""]
+    );
 }

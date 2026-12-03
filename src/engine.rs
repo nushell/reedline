@@ -3672,6 +3672,22 @@ impl Reedline {
             Some((before, after)) => lines.with_bare_buffer(before, after),
             None => lines,
         };
+        // With the frame painter on, what an active menu is told below, the
+        // cursor and the rows it has, comes from the frame this paint draws
+        // above it. Visible or not yet: a menu that turns visible in its
+        // update shows its indicator from the next paint on.
+        let block_under_menu = match self.menus.iter().find(|menu| menu.is_active()) {
+            Some(menu) if self.painter.paints_frames() => {
+                let indicator = menu.is_visible().then(|| menu.indicator());
+                Some(self.painter.measure_block_under_menu(
+                    prompt,
+                    &lines,
+                    indicator,
+                    use_ansi_coloring,
+                ))
+            }
+            _ => None,
+        };
         // History search paints elsewhere, so only submit hides the status
         // line and the prompt footer here. Measured only with one to show,
         // since the measure walks the whole buffer.
@@ -3683,11 +3699,15 @@ impl Reedline {
             // draws above it. Active, not visible: a menu opening on this
             // paint turns visible only in its update below. One that stays
             // hidden gets its status line checked again by the painter.
-            let block_rows = match self.menus.iter().find(|menu| menu.is_active()) {
-                Some(menu) => lines
+            let block_rows = match (
+                block_under_menu,
+                self.menus.iter().find(|menu| menu.is_active()),
+            ) {
+                (Some(block), _) => block.rows,
+                (None, Some(menu)) => lines
                     .required_lines(screen_width, false, Some(menu))
                     .saturating_sub(menu.menu_required_lines(screen_width)),
-                None => lines.required_lines(screen_width, false, None),
+                (None, None) => lines.required_lines(screen_width, false, None),
             };
             self.painter.status_room(block_rows)
         } else {
@@ -3711,12 +3731,20 @@ impl Reedline {
         let mut lines = lines
             .with_status(&status, use_ansi_coloring)
             .with_footer(&footer, use_ansi_coloring);
-        // Before the menus size themselves below the status line.
-        self.painter.reserve_status_and_footer_rows(
-            lines.status_rows(screen_width),
-            lines.footer_rows(screen_width),
-            status_room,
-        );
+        // Before the menus size themselves below the status line. Counted
+        // as the frame counts them where the room is the frame's.
+        let (status_rows, footer_rows) = match block_under_menu {
+            Some(_) => (
+                self.painter.frame_rows_of(&lines.status),
+                self.painter.frame_rows_of(&lines.footer),
+            ),
+            None => (
+                lines.status_rows(screen_width),
+                lines.footer_rows(screen_width),
+            ),
+        };
+        self.painter
+            .reserve_status_and_footer_rows(status_rows, footer_rows, status_room);
 
         // Updating the working details of the active menu
         for menu in self.menus.iter_mut() {
@@ -3727,7 +3755,8 @@ impl Reedline {
                     lines.prompt_indicator = menu.indicator().to_owned().into();
                 }
                 // If the menu requires the cursor position, update it (ide menu)
-                let cursor_pos = lines.cursor_pos(screen_width);
+                let cursor_pos = block_under_menu
+                    .map_or_else(|| lines.cursor_pos(screen_width), |block| block.cursor);
                 menu.set_cursor_pos(cursor_pos);
 
                 menu.update_working_details(

@@ -329,6 +329,14 @@ fn sub_frame(text: &str, source: Source, width: u16, rows: u16) -> Vec<Row> {
     drawn
 }
 
+/// Rows `text` takes on rows of its own on a screen `width` columns wide,
+/// as [`layout`] puts a status line or a footer: 0 for none.
+pub(crate) fn rows_of(text: &str, width: u16) -> u16 {
+    Builder::new(width.max(1))
+        .put_rows(0, text, Source::Status)
+        .end
+}
+
 /// Put `menu` on rows of its own below the last row of `frame`, as wide as
 /// the screen, and record the area. See [`layout`].
 ///

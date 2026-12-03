@@ -12,7 +12,7 @@ mod write;
 
 pub(crate) use click::click_offset;
 pub(crate) use grid::{Frame, Hit, Position, Source};
-pub(crate) use layout::{layout, BufferText, LayoutInput, Marks, MenuSlot, Span};
+pub(crate) use layout::{layout, rows_of, BufferText, LayoutInput, Marks, MenuSlot, Span};
 #[cfg(test)]
 pub(crate) use map::region_map_of;
 pub(crate) use write::{make_room, write_frame};

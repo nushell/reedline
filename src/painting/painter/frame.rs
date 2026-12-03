@@ -8,8 +8,8 @@ use nu_ansi_term::Style;
 use std::{borrow::Cow, ops::Range};
 
 use crate::painting::frame::{
-    click_offset, layout, make_room, write_frame, Frame, Hit, LayoutInput, Marks, MenuSlot,
-    Position, Source,
+    click_offset, layout, make_room, rows_of, write_frame, Frame, Hit, LayoutInput, Marks,
+    MenuSlot, Position, Source,
 };
 
 use super::*;
@@ -39,6 +39,18 @@ pub(super) struct PaintedFrame {
     anchor: u16,
     /// Columns and rows of the screen it was drawn on.
     size: (u16, u16),
+}
+
+/// What the frame of the next paint has above its menu, measured before the
+/// menu sizes itself. See [`Painter::measure_block_under_menu`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BlockUnderMenu {
+    /// Where the cursor is, as `Menu::set_cursor_pos` takes it: the column,
+    /// and the row counted from the prompt's last row.
+    pub(crate) cursor: (u16, u16),
+    /// Rows from the first row of the prompt down to the cursor's, which
+    /// is the row the status line or the menu starts below.
+    pub(crate) rows: u16,
 }
 
 /// What a click on a screen cell means, as the frame on screen answers it.
@@ -181,6 +193,81 @@ impl Painter {
     /// handed, so a new one cannot go undrawn unnoticed.
     pub(super) fn frame_can_paint(&self) -> bool {
         self.paints_frames
+    }
+
+    /// Lay out what the next paint draws above an open menu, and answer
+    /// from that frame what a menu asks before it sizes itself.
+    ///
+    /// A menu is told where the cursor is and asks the painter how many
+    /// rows it has, in `Menu::update_working_details`, before the paint.
+    /// The streaming painter answers from estimates of its own row model.
+    /// Here the block is laid out as the paint will lay it out: the prompt
+    /// with `indicator` in place of the one in `lines` when a menu shows
+    /// its own, and the buffer down to the cursor's row, since a menu
+    /// covers what is below it. One layout more, on a paint with an active
+    /// menu only, of a buffer that is rendered already.
+    ///
+    /// The cursor and the rows are returned for the engine, which sizes
+    /// the status line from them. For the menu
+    /// [`Painter::remaining_lines_after_scroll`] answers from the same
+    /// rows until the paint, and the prompt's height is this layout's.
+    pub(crate) fn measure_block_under_menu(
+        &mut self,
+        prompt: &dyn Prompt,
+        lines: &PromptLines,
+        indicator: Option<&str>,
+        use_ansi_coloring: bool,
+    ) -> BlockUnderMenu {
+        let parts = PromptParts::new(
+            prompt,
+            &lines.prompt_str_left,
+            indicator.unwrap_or(&lines.prompt_indicator),
+            &lines.continuation,
+            "",
+            use_ansi_coloring,
+        );
+        let (before, after) = lines.frame_buffer();
+        // A menu of no rows: only what it displaces is asked for.
+        let no_menu = |_rows: u16, _columns: u16| String::new();
+        let frame = layout(&LayoutInput {
+            prompt_left: &parts.left,
+            indicator: &parts.indicator,
+            continuation: &parts.continuation,
+            before,
+            after,
+            hint: "",
+            status: "",
+            footer: "",
+            prompt_right: "",
+            right_prompt_on_last_line: false,
+            marks: None,
+            menu: Some(MenuSlot {
+                wanted: 0,
+                min: 0,
+                draw: &no_menu,
+            }),
+            width: self.screen_width(),
+            height: self.screen_height(),
+        });
+        let cursor = frame.cursor();
+        let rows = frame.block_rows();
+        self.prompt_height = frame.prompt_rows();
+        self.block_under_menu = Some(rows);
+        BlockUnderMenu {
+            cursor: (
+                cursor.col,
+                cursor
+                    .row
+                    .saturating_sub(frame.prompt_rows().saturating_sub(1)),
+            ),
+            rows,
+        }
+    }
+
+    /// Rows `text` takes as a status line or a footer of a frame, wrapping
+    /// included: what the layout counts, for the engine to set aside.
+    pub(crate) fn frame_rows_of(&self, text: &str) -> u16 {
+        rows_of(text, self.screen_width())
     }
 
     /// The semantic markers a frame painted now carries, `None` while
@@ -445,6 +532,14 @@ impl Painter {
     pub(crate) fn frame_map_for_test(&self) -> Option<String> {
         self.painted_frame()
             .map(|painted| painted.frame.region_map())
+    }
+
+    /// The rows of the menu's area in the frame the screen shows, and the
+    /// rows the menu was asked to draw. `None` without a menu in it.
+    #[cfg(test)]
+    pub(crate) fn frame_menu_for_test(&self) -> Option<(Range<u16>, u16)> {
+        let area = self.painted_frame()?.frame.menu_area()?;
+        Some((area.rows.clone(), area.asked))
     }
 
     /// Keep what the exit and suspend paths read after a frame paint, as
