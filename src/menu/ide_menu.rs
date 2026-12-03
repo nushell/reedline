@@ -1,4 +1,4 @@
-use super::{Menu, MenuBuilder, MenuEvent, MenuSettings};
+use super::{Menu, MenuBuilder, MenuEvent, MenuPlacement, MenuSettings};
 use crate::{
     core_editor::Editor,
     menu_functions::{
@@ -414,6 +414,20 @@ impl IdeMenu {
             .min(self.default_details.max_description_height);
 
         values.max(description_height)
+    }
+
+    /// Where the plain selection marker goes, `None` with color, which
+    /// marks the selection itself. Its column is the menu's indentation,
+    /// or the gap after a description on the left.
+    fn marker_column(&self, use_ansi_coloring: bool) -> Option<MarkerColumn> {
+        let details = &self.working_details;
+        let description_left = !details.description_is_right && details.description_width > 0;
+        let gap = if description_left {
+            details.description_offset
+        } else {
+            details.space_left
+        };
+        (!use_ansi_coloring).then(|| MarkerColumn::new(gap, details.space_right))
     }
 
     fn no_records_msg(&self, use_ansi_coloring: bool) -> String {
@@ -1011,13 +1025,7 @@ impl Menu for IdeMenu {
             // after a description on the left.
             let details = &self.working_details;
             let description_left = !details.description_is_right && details.description_width > 0;
-            let marker_gap = if description_left {
-                details.description_offset
-            } else {
-                details.space_left
-            };
-            let marker_column =
-                (!use_ansi_coloring).then(|| MarkerColumn::new(marker_gap, details.space_right));
+            let marker_column = self.marker_column(use_ansi_coloring);
             let shift = usize::from(marker_column == Some(MarkerColumn::Shift));
             self.marker_shifted_box.store(shift == 1, Ordering::Relaxed);
 
@@ -1186,6 +1194,28 @@ impl Menu for IdeMenu {
 
     fn set_cursor_pos(&mut self, pos: (u16, u16)) {
         self.working_details.cursor_col = pos.0;
+    }
+
+    /// The completion box with its description, and the column of the
+    /// plain marker where that is outside both. The message of a menu
+    /// without values is no box and takes rows of its own.
+    fn placement(&self, use_ansi_coloring: bool) -> MenuPlacement {
+        if self.get_values().is_empty() {
+            return MenuPlacement::Block;
+        }
+        let details = &self.working_details;
+        let description_left = !details.description_is_right && details.description_width > 0;
+        // Columns the marker adds left of the rectangle, and in all. In
+        // the gap after a description on the left it is inside already.
+        let (left, added) = match self.marker_column(use_ansi_coloring) {
+            Some(MarkerColumn::Gap) if !description_left => (1, 1),
+            Some(MarkerColumn::Shift) => (0, 1),
+            Some(MarkerColumn::Gap | MarkerColumn::Value) | None => (0, 0),
+        };
+        MenuPlacement::Anchored {
+            column: details.space_left.saturating_sub(left),
+            width: details.menu_width.saturating_add(added),
+        }
     }
 }
 

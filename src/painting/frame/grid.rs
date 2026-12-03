@@ -286,6 +286,33 @@ fn fit(cells: Vec<Cell>, width: u16, fill: Source) -> Vec<Cell> {
     run
 }
 
+/// `cells` from screen column `column` on: what is left of it is dropped,
+/// and a wide grapheme the cut goes through leaves a blank in its style
+/// for the half that stays. A cell of no width goes with the columns
+/// before it.
+///
+/// For a row drawn as wide as the screen of which only a rectangle is
+/// kept, see [`Placement::Anchored`]. [`fit`] cuts the other side.
+pub(super) fn from_column(cells: Vec<Cell>, column: u16) -> Vec<Cell> {
+    let mut run = Vec::with_capacity(cells.len());
+    let mut at = 0u16;
+    for cell in cells {
+        let end = at.saturating_add(cell.width);
+        if at >= column && (cell.width > 0 || !run.is_empty()) {
+            run.push(cell);
+        } else if end > column {
+            run.extend((column..end).map(|_| Cell {
+                grapheme: String::from(" "),
+                width: 1,
+                source: cell.source,
+                style: cell.style.clone(),
+            }));
+        }
+        at = end;
+    }
+    run
+}
+
 /// One screen row: its cells from left to right.
 ///
 /// Wrapping has already happened when a row is built, so a row is never

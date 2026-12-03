@@ -39,6 +39,7 @@ fn with_menu(input: LayoutInput<'_>, (wanted, min): (u16, u16), text: &str) -> F
             wanted,
             min,
             draw: &draw,
+            columns: None,
         }),
         ..input
     })
@@ -120,6 +121,7 @@ fn a_menu_is_asked_for_the_rows_the_screen_has_left(
             wanted: 1,
             min: 1,
             draw: &draw,
+            columns: None,
         }),
         ..input(before, after)
     });
@@ -245,6 +247,7 @@ fn a_menu_keeps_its_minimum_rows_below_a_block_that_fills_the_screen() {
             wanted: 4,
             min: 2,
             draw: &draw,
+            columns: None,
         }),
         height: 5,
         ..input("1\n2\n3\n4\n5", "")

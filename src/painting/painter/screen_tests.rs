@@ -3417,7 +3417,7 @@ fn a_menu_is_told_the_rows_and_the_cursor_of_the_frame_it_is_drawn_in(
 
     let block = session
         .painter
-        .measure_block_under_menu(&prompt, &lines, None, false);
+        .measure_block_under_menu(&prompt, &lines, None, false, false);
     let told = session.painter.remaining_lines_after_scroll();
     session.paint_under_menu(
         &prompt,

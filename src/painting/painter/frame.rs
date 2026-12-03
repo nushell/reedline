@@ -4,6 +4,7 @@
 //! The streaming painter in `painter.rs` draws every paint while the switch
 //! is off, see [`Painter::frame_can_paint`], and goes away with the switch.
 
+use crate::MenuPlacement;
 use nu_ansi_term::Style;
 use std::{borrow::Cow, ops::Range};
 
@@ -209,13 +210,20 @@ impl Painter {
     ///
     /// The cursor and the rows are returned for the engine, which sizes
     /// the status line from them. For the menu
-    /// [`Painter::remaining_lines_after_scroll`] answers from the same
-    /// rows until the paint, and the prompt's height is this layout's.
+    /// [`Painter::remaining_lines_after_scroll`] answers from the rows
+    /// down to the cursor's until the paint, and the prompt's height is
+    /// this layout's.
+    ///
+    /// `anchored` says the menu keeps to a rectangle,
+    /// [`MenuPlacement::Anchored`]. The lines below the cursor's then stay
+    /// in the block, and the status line goes below them: the rows
+    /// returned count them. The menu still starts under the cursor's row.
     pub(crate) fn measure_block_under_menu(
         &mut self,
         prompt: &dyn Prompt,
         lines: &PromptLines,
         indicator: Option<&str>,
+        anchored: bool,
         use_ansi_coloring: bool,
     ) -> BlockUnderMenu {
         let parts = PromptParts::new(
@@ -245,6 +253,8 @@ impl Painter {
                 wanted: 0,
                 min: 0,
                 draw: &no_menu,
+                // Which columns does not matter to what it displaces.
+                columns: anchored.then_some((0, 1)),
             }),
             width: self.screen_width(),
             height: self.screen_height(),
@@ -252,7 +262,7 @@ impl Painter {
         let cursor = frame.cursor();
         let rows = frame.block_rows();
         self.prompt_height = frame.prompt_rows();
-        self.block_under_menu = Some(rows);
+        self.block_under_menu = Some(cursor.row.saturating_add(1));
         BlockUnderMenu {
             cursor: (
                 cursor.col,
@@ -365,6 +375,10 @@ impl Painter {
             wanted: menu.menu_required_lines(width),
             min: menu.min_rows(),
             draw: &draw_menu,
+            columns: match menu.placement(use_ansi_coloring) {
+                MenuPlacement::Anchored { column, width } if width > 0 => Some((column, width)),
+                MenuPlacement::Anchored { .. } | MenuPlacement::Block => None,
+            },
         });
         let lay_out_with = |marks: &Option<PaintMarks>, height: u16, menu| {
             layout(&LayoutInput {

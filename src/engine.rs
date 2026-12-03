@@ -8,7 +8,9 @@ use std::{
 
 use nu_ansi_term::{Color, Style};
 
-use crate::{enums::ReedlineRawEvent, external_printer::ExternalOutput, CursorConfig};
+use crate::{
+    enums::ReedlineRawEvent, external_printer::ExternalOutput, CursorConfig, MenuPlacement,
+};
 #[cfg(feature = "bashisms")]
 use crate::{
     history::SearchFilter,
@@ -3679,10 +3681,15 @@ impl Reedline {
         let block_under_menu = match self.menus.iter().find(|menu| menu.is_active()) {
             Some(menu) if self.painter.paints_frames() => {
                 let indicator = menu.is_visible().then(|| menu.indicator());
+                // As the menu stood after the last paint. One that opens
+                // on this paint has no rectangle yet, thus the status line
+                // is sized for a menu on rows of its own this once.
+                let anchored = menu.placement(use_ansi_coloring) != MenuPlacement::Block;
                 Some(self.painter.measure_block_under_menu(
                     prompt,
                     &lines,
                     indicator,
+                    anchored,
                     use_ansi_coloring,
                 ))
             }
@@ -3789,6 +3796,7 @@ impl Reedline {
                                         prompt,
                                         &lines,
                                         None,
+                                        menu.placement(use_ansi_coloring) != MenuPlacement::Block,
                                         use_ansi_coloring,
                                     )
                                     .cursor

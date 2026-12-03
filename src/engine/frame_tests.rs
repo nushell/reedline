@@ -1347,19 +1347,11 @@ fn the_footer_gives_way_to_a_columnar_menu_through_both_painters() {
     );
 }
 
-/// A buffer of three lines with the cursor on the first: the menu opens
-/// below that line, over the other two.
+/// A buffer of three lines with the cursor on the first: a menu that
+/// takes whole rows opens below that line, over the other two.
 #[rstest]
 fn a_menu_under_the_first_line_of_a_buffer_covers_the_lines_below(
-    #[values(
-        Kind::Columnar,
-        Kind::List,
-        Kind::Ide,
-        Kind::IdeWithBorder,
-        Kind::IdeWithDescription,
-        Kind::Description
-    )]
-    kind: Kind,
+    #[values(Kind::Columnar, Kind::List, Kind::Description)] kind: Kind,
 ) {
     let [streaming, frame] = through_both((30, 12), |rl| {
         set_buffer(rl, "wx\nlower\nthird", 2);
@@ -1371,6 +1363,65 @@ fn a_menu_under_the_first_line_of_a_buffer_covers_the_lines_below(
     assert!(frame[0].0[0].ends_with("wx"));
     assert!(!frame[0].0.concat().contains("lower"));
     assert_eq!(frame[0].1 .1, 0);
+}
+
+/// The IDE menu keeps to its box, `MenuPlacement::Anchored`, so the frame
+/// draws it over the lines below the cursor's and leaves what is beside
+/// it. The streaming painter prints every menu on rows of its own.
+#[test]
+fn only_the_frame_draws_an_ide_menu_over_the_lines_below_the_cursor() {
+    let [streaming, frame] = through_both((30, 12), |rl| {
+        set_buffer(rl, "wx\nlower line of text\nbottom", 2);
+        open(rl, Kind::Ide, 3);
+        paints_after(rl, &CONTINUED, [ReedlineEvent::MenuNext])
+    });
+
+    // The box with the column of its marker, and the text beside both.
+    assert_eq!(
+        frame[1].0[..4],
+        ["> | wx", ": low wxa0ne of text", ": bot>wxa1", "      wxa2"]
+    );
+    assert_eq!(
+        streaming[1].0[..4],
+        ["> | wx", "      wxa0", "     >wxa1", "      wxa2"]
+    );
+    assert_eq!(frame[1].1, streaming[1].1);
+}
+
+/// A click on an anchored menu selects the entry under it, and one
+/// beside the box, on a line of the buffer, is no click on the menu.
+#[test]
+fn a_click_on_an_ide_menu_over_the_buffer_selects_the_entry_under_it() {
+    let mut rl = engine(true, (30, 12));
+    set_buffer(&mut rl, "wx\nlower line of text\nthird", 2);
+    open(&mut rl, Kind::Ide, 3);
+    paint(&mut rl, &CONTINUED);
+    paint(&mut rl, &CONTINUED);
+
+    // `wxa2` is on the third row below the cursor's, from column 6.
+    click(&mut rl, (7, 3));
+    assert!(selected(&rl).is_some_and(|buffer| buffer.starts_with("wxa2\n")));
+
+    // `of` on the second line, right of the box.
+    assert_eq!(click(&mut rl, (14, 1)), 2);
+    assert!(selected(&rl).is_some_and(|buffer| buffer.starts_with("wxa2\n")));
+}
+
+/// Below the last line of the buffer there is nothing to draw the box
+/// over, so the two painters draw the same.
+#[rstest]
+fn an_ide_menu_under_the_last_line_takes_rows_of_its_own(
+    #[values(Kind::Ide, Kind::IdeWithBorder, Kind::IdeWithDescription)] kind: Kind,
+) {
+    let [streaming, frame] = through_both((30, 12), |rl| {
+        rl.status_line = Some(Box::new(FixedStatus));
+        set_buffer(rl, "upper\nwx", 8);
+        open(rl, kind, 3);
+        paints_after(rl, &CONTINUED, [ReedlineEvent::MenuNext])
+    });
+
+    assert_eq!(frame, streaming);
+    assert!(frame[1].0.iter().any(|row| row == "status"));
 }
 
 /// The cursor on the last of three lines: the menu opens below the buffer.
