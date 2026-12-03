@@ -49,6 +49,10 @@ pub(super) struct PaintedFrame {
     /// How many of the rows shown were drawn, which is all the screen had
     /// rows for.
     rows: u16,
+    /// The rows the screen is known to have from the first one drawn: the
+    /// most a paint made room for since the prompt was last drawn in full.
+    /// Rows below a frame that got shorter are still there.
+    room: u16,
     /// What `W::writes` said when the paint was flushed.
     writes: u64,
     /// The semantic mark the paint sent last, which is what the terminal
@@ -461,17 +465,49 @@ impl Painter {
         let previous = self.painted_frame.take();
         let painted = (|| -> Result<()> {
             let room = make_room(self.prompt_start_row.last_known_row(), room_for, height);
-            if room.scroll > 0 {
-                self.queue_universal_scroll(room.scroll)?;
-            }
+            // The frame before this one is still what the screen shows
+            // where the prompt starts on its row, moved up by what is
+            // scrolled now: a scroll takes its rows along and leaves blank
+            // ones below them.
+            let previous = previous
+                .filter(|painted| room.anchor.checked_add(room.scroll) == Some(painted.anchor));
+            let rows = room_for.min(height);
+            let cursor = match &previous {
+                // More rows than the prompt had room for so far. They are
+                // made from where the cursor is: a line feed for every row
+                // down to the last one takes it there, and scrolls the
+                // screen where it runs out of rows. That needs no count of
+                // the rows below, which is the anchor's, and scrolls by the
+                // same rows when the anchor is right.
+                Some(painted) if rows > painted.room => {
+                    let (at, last) = (painted.cursor(), rows - 1);
+                    self.stdout.queue(Print("\r"))?;
+                    for _ in at.row..last {
+                        self.stdout.queue(Print("\n"))?;
+                    }
+                    Position {
+                        row: at.row.max(last),
+                        col: 0,
+                    }
+                }
+                Some(painted) => painted.cursor(),
+                // Nothing is known of the cursor, so the screen is scrolled
+                // by what the anchor says is missing.
+                None => {
+                    if room.scroll > 0 {
+                        self.queue_universal_scroll(room.scroll)?;
+                    }
+                    Position::default()
+                }
+            };
+            let room_made = previous
+                .as_ref()
+                .map_or(rows, |painted| painted.room.max(rows));
             self.prompt_start_row.mark_verified(room.anchor);
 
-            // The frame before this one is still what the screen shows
-            // where the prompt starts on its row, moved up by what was
-            // scrolled just now: the scroll takes its rows along and leaves
-            // blank ones below them. The marks a row written on its own may
-            // be told again are the one of the input and, once the terminal
-            // has the prompt's start, the one of a prompt drawn again.
+            // The marks a row written on its own may be told again are the
+            // one of the input and, once the terminal has the prompt's
+            // start, the one of a prompt drawn again.
             let resume: Vec<&str> = marks
                 .iter()
                 .flat_map(|marks| {
@@ -479,25 +515,14 @@ impl Painter {
                     prompt.into_iter().chain([marks.input.as_str()])
                 })
                 .collect();
-            let on_screen = previous
-                .as_ref()
-                .filter(|painted| room.anchor.checked_add(room.scroll) == Some(painted.anchor))
-                .map(|painted| OnScreen {
-                    frame: &painted.frame,
-                    top: painted.shown.start,
-                    rows: painted.rows,
-                    resume: &resume,
-                    pen: painted.pen.as_deref(),
-                    // On the last row after a scroll, else where the
-                    // paint before put it, which is on the screen.
-                    cursor: match room.scroll {
-                        0 => painted.cursor(),
-                        _ => Position {
-                            row: height.saturating_sub(1).saturating_sub(room.anchor),
-                            col: 0,
-                        },
-                    },
-                });
+            let on_screen = previous.as_ref().map(|painted| OnScreen {
+                frame: &painted.frame,
+                top: painted.shown.start,
+                rows: painted.rows,
+                resume: &resume,
+                pen: painted.pen.as_deref(),
+                cursor,
+            });
 
             // A frame drawn from below the prompt skips the row that says
             // where the input starts. The rows it does draw are input, so
@@ -531,6 +556,7 @@ impl Painter {
             self.record_frame_exit(&frame, &shown, room.anchor, lines, height);
             self.painted_frame = Some(PaintedFrame {
                 rows: rows_drawn(&frame, &shown, room.anchor, height),
+                room: room_made,
                 frame,
                 shown,
                 anchor: room.anchor,

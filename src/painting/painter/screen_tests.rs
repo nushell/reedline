@@ -3676,3 +3676,24 @@ fn rows_the_screen_scrolled_up_are_not_written_again() {
     assert_eq!(s.screen.rows(), ["o2", "> ab", "cd"]);
     assert_eq!(s.screen.cursor(), (2, 2));
 }
+
+/// A terminal that moved the prompt a row down without a word, as one
+/// does that puts a line in above it: the painter still takes the prompt
+/// for where it asked last. Lines typed after that are written from the
+/// cursor and scroll the screen where it ends, so all of them show. Going
+/// by the anchor, the two more lines fit and the last is never drawn.
+#[test]
+fn a_prompt_the_terminal_moved_still_gets_the_rows_it_grows_by() {
+    let prompt = FixedPrompt::new("> ", "");
+    let mut s = Session::after_output(20, 4, &["o1"]);
+    s.painter.set_paints_frames(true);
+    s.paint(&prompt, "ab", "");
+    // A line inserted on the first row, and the cursor taken along.
+    s.host_output(b"\x1b7\x1b[H\x1b[L\x1b8\x1b[B");
+    assert_eq!(s.screen.rows()[..3], ["", "o1", "> ab"]);
+
+    s.paint(&prompt, "ab\ncd\nef", "");
+
+    assert_eq!(s.screen.rows(), ["o1", "> ab", "cd", "ef"]);
+    assert_eq!(s.screen.cursor(), (2, 3));
+}
