@@ -1646,3 +1646,175 @@ fn accepting_an_entry_of_a_menu_completes_the_buffer_through_both_painters(
     assert_eq!(frame.1, "wxa1");
     assert_eq!(frame.0[2].0[..2], ["> wxa1", ""]);
 }
+
+// Clicks on a menu. Through the frame a click finds the menu's area, and
+// the menu says which entry is on that row and column of it, as it does
+// for the streaming painter's layout.
+
+/// The value the open menu has selected.
+fn selected(rl: &Reedline) -> Option<String> {
+    let menu = rl.menus.iter().find(|menu| menu.is_active())?;
+    // On a copy of the buffer: the entry replaces the word it completes.
+    let mut editor = Editor::default();
+    editor.set_buffer(
+        rl.editor.get_buffer().to_owned(),
+        UndoBehavior::CreateUndoPoint,
+    );
+    editor.edit_buffer(
+        |buffer| buffer.set_insertion_point(rl.editor.insertion_point()),
+        UndoBehavior::MoveCursor,
+    );
+    menu.replace_in_buffer(&mut editor);
+    Some(editor.get_buffer().to_owned())
+}
+
+/// Open a menu of `kind` over six suggestions for `wx`, paint it, click
+/// `at`, and return the value selected after the click with the byte the
+/// cursor is on, through each painter.
+fn click_on_menu(kind: Kind, size: (u16, u16), at: (u16, u16)) -> [(Option<String>, usize); 2] {
+    through_both(size, |rl| {
+        insert(rl, "wx");
+        open(rl, kind, 6);
+        // Twice, since the IDE menu places its box a paint late.
+        paint(rl, &BARE);
+        paint(rl, &BARE);
+        let cursor = click(rl, at);
+        (selected(rl), cursor)
+    })
+}
+
+/// A click on an entry selects it, whichever painter drew the menu. Each
+/// position is that of `wxa2` or `wxb3` as the menu draws it on 30 columns
+/// below `> | wx`.
+#[rstest]
+#[case::columnar_second_row(Kind::Columnar, (1, 2), "wxa2")]
+#[case::columnar_second_column(Kind::Columnar, (7, 2), "wxb3")]
+#[case::list(Kind::List, (4, 3), "wxa2")]
+#[case::ide(Kind::Ide, (7, 3), "wxa2")]
+#[case::ide_with_a_border(Kind::IdeWithBorder, (7, 4), "wxa2")]
+#[case::ide_with_a_description(Kind::IdeWithDescription, (7, 3), "wxa2")]
+#[case::description(Kind::Description, (1, 2), "wxa2")]
+fn a_click_on_an_entry_of_a_menu_selects_it_through_both_painters(
+    #[case] kind: Kind,
+    #[case] at: (u16, u16),
+    #[case] expected: &str,
+) {
+    let [streaming, frame] = click_on_menu(kind, (30, 12), at);
+
+    assert_eq!(frame, streaming);
+    let (value, cursor) = frame;
+    assert!(
+        value
+            .as_deref()
+            .is_some_and(|value| value.ends_with(expected)),
+        "selected {value:?}"
+    );
+    assert_eq!(cursor, 2, "the click moved the cursor");
+}
+
+/// A click on a part of a menu that is no entry leaves the selection on the
+/// first one: the indentation before the IDE menu's box, its border, the
+/// blank end of a row, the description, the banner of the list menu.
+#[rstest]
+#[case::the_indentation_of_the_ide_menu(Kind::Ide, (0, 2))]
+#[case::right_of_the_ide_menu(Kind::Ide, (20, 2))]
+#[case::the_top_border(Kind::IdeWithBorder, (7, 1))]
+#[case::the_left_border(Kind::IdeWithBorder, (5, 3))]
+#[case::the_bottom_border(Kind::IdeWithBorder, (7, 8))]
+#[case::the_description_of_the_ide_menu(Kind::IdeWithDescription, (14, 2))]
+#[case::right_of_the_columnar_menu(Kind::Columnar, (25, 2))]
+#[case::the_description_of_the_description_menu(Kind::Description, (1, 3))]
+#[case::the_banner_of_the_list_menu(Kind::List, (4, 5))]
+fn a_click_on_the_padding_or_the_border_of_a_menu_selects_nothing(
+    #[case] kind: Kind,
+    #[case] at: (u16, u16),
+) {
+    let [streaming, frame] = click_on_menu(kind, (30, 12), at);
+
+    assert_eq!(frame, streaming);
+    let (value, cursor) = frame;
+    assert!(
+        value
+            .as_deref()
+            .is_some_and(|value| value.ends_with("wxa0")),
+        "selected {value:?}"
+    );
+    assert_eq!(cursor, 2);
+}
+
+/// While a menu is open a click on the buffer, on the prompt or below the
+/// menu moves no cursor and selects nothing.
+#[rstest]
+#[case::the_buffer((4, 0))]
+#[case::past_the_end_of_the_buffer((20, 0))]
+#[case::the_prompt((0, 0))]
+#[case::below_the_menu((0, 9))]
+fn a_click_beside_an_open_menu_does_nothing_through_both_painters(#[case] at: (u16, u16)) {
+    let [streaming, frame] = click_on_menu(Kind::Columnar, (30, 12), at);
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame, (Some("wxa0".to_owned()), 2));
+}
+
+/// The row of a click counts from the first row of the menu, below the
+/// status line and the footer drawn above it.
+#[test]
+fn a_click_on_a_menu_below_a_status_line_selects_the_entry_under_it() {
+    let [streaming, frame] = through_both((30, 12), |rl| {
+        rl.status_line = Some(Box::new(FixedStatus));
+        insert(rl, "wx");
+        open(rl, Kind::Columnar, 6);
+        let (rows, _) = paint(rl, &FOOTED);
+        assert_eq!(rows[1..4], ["status", "footer", ">WXA0 wxa1"]);
+        click(rl, (7, 4));
+        selected(rl)
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame.as_deref(), Some("wxb3"));
+}
+
+/// A menu that scrolled answers for the entries it shows now.
+#[test]
+fn a_click_on_a_menu_that_scrolled_selects_the_entry_shown() {
+    let [streaming, frame] = through_both((30, 6), |rl| {
+        insert(rl, "wx");
+        open(rl, Kind::Columnar, 40);
+        paint(rl, &BARE);
+        for _ in 0..8 {
+            send(rl, ReedlineEvent::MenuDown);
+        }
+        let (rows, _) = paint(rl, &BARE);
+        click(rl, (1, 1));
+        (rows[1].clone(), selected(rl))
+    });
+
+    assert_eq!(frame, streaming);
+    let (first_row, value) = frame;
+    let value = value.expect("a selection");
+    assert!(first_row.to_lowercase().starts_with(&value), "{first_row}");
+}
+
+/// A click after a frame paint with a menu must not go through a snapshot
+/// the streaming painter left, and one after a streaming paint not through
+/// the frame before it: the menu moved a row between the two paints, and
+/// each click finds the entry that is under it now.
+#[rstest]
+#[case::a_frame_paint_after_a_streaming_one(false, true)]
+#[case::a_streaming_paint_after_a_frame_one(true, false)]
+fn a_click_on_a_menu_maps_through_the_paint_on_screen(#[case] first: bool, #[case] second: bool) {
+    let mut rl = engine(first, (30, 12));
+    insert(&mut rl, "wx");
+    open(&mut rl, Kind::Columnar, 6);
+    paint(&mut rl, &BARE);
+
+    rl.painter.set_paints_frames(second);
+    rl.status_line = Some(Box::new(FixedStatus));
+    let (rows, _) = paint(&mut rl, &BARE);
+    assert_eq!(rows[1..3], ["status", ">WXA0 wxa1"]);
+    assert_eq!(painted_a_frame(&rl), second);
+    assert_eq!(rl.last_render_snapshot.is_some(), !second);
+
+    click(&mut rl, (7, 2));
+    assert_eq!(selected(&rl).as_deref(), Some("wxa1"));
+}

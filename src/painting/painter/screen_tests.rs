@@ -1306,9 +1306,12 @@ fn an_anchor_that_is_only_stale_keeps_the_frame() {
 
     assert_eq!(
         session.painter.click_in_frame(3, 1, "ab\ncd"),
-        Some(Some(1))
+        Some(FrameClick::Buffer(1))
     );
-    assert_eq!(session.painter.click_in_frame(0, 1, "ab\ncd"), Some(None));
+    assert_eq!(
+        session.painter.click_in_frame(0, 1, "ab\ncd"),
+        Some(FrameClick::Nothing)
+    );
 }
 
 /// The region map of the frame on screen says what each of its cells is. It
@@ -1580,11 +1583,14 @@ fn a_click_on_the_status_line_or_the_footer_lands_nowhere() {
         false,
     );
 
-    assert_eq!(session.painter.click_in_frame(3, 0, "ab"), Some(Some(1)));
+    assert_eq!(
+        session.painter.click_in_frame(3, 0, "ab"),
+        Some(FrameClick::Buffer(1))
+    );
     for (column, row) in [(0, 1), (9, 1), (0, 2), (9, 2), (0, 3)] {
         assert_eq!(
             session.painter.click_in_frame(column, row, "ab"),
-            Some(None),
+            Some(FrameClick::Nothing),
             "({column}, {row})"
         );
     }
@@ -1986,18 +1992,21 @@ fn a_click_on_the_right_prompt_lands_nowhere() {
         "",
     );
 
-    assert_eq!(session.painter.click_in_frame(3, 0, "hi"), Some(Some(1)));
+    assert_eq!(
+        session.painter.click_in_frame(3, 0, "hi"),
+        Some(FrameClick::Buffer(1))
+    );
     for column in [4, 14] {
         assert_eq!(
             session.painter.click_in_frame(column, 0, "hi"),
-            Some(Some(2)),
+            Some(FrameClick::Buffer(2)),
             "column {column}"
         );
     }
     for column in [15, 17, 19] {
         assert_eq!(
             session.painter.click_in_frame(column, 0, "hi"),
-            Some(None),
+            Some(FrameClick::Nothing),
             "column {column}"
         );
     }

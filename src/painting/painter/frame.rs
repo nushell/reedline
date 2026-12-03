@@ -9,7 +9,7 @@ use std::{borrow::Cow, ops::Range};
 
 use crate::painting::frame::{
     click_offset, layout, make_room, write_frame, Frame, Hit, LayoutInput, Marks, MenuSlot,
-    Position,
+    Position, Source,
 };
 
 use super::*;
@@ -39,6 +39,29 @@ pub(super) struct PaintedFrame {
     anchor: u16,
     /// Columns and rows of the screen it was drawn on.
     size: (u16, u16),
+}
+
+/// What a click on a screen cell means, as the frame on screen answers it.
+/// See [`Painter::click_in_frame`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameClick {
+    /// A place in the buffer: the byte the cursor goes to.
+    Buffer(usize),
+    /// A place in the open menu, as `Menu::selection_at` takes it. Which
+    /// entry is there, if any, only the menu can say.
+    Menu {
+        /// The screen column clicked.
+        column: u16,
+        /// The row clicked, counted from the first row of the menu.
+        row: u16,
+        /// Columns of the screen the menu was drawn on.
+        columns: u16,
+        /// Rows the menu was asked to draw at most.
+        rows: u16,
+    },
+    /// Nothing a click can mean: the prompt, an empty part of the screen,
+    /// or anything but the menu while one is open.
+    Nothing,
 }
 
 /// The prompt's own parts as the layout draws them, colored while coloring
@@ -126,6 +149,24 @@ fn reserved_rows_text(text: &str, rows: u16, use_ansi_coloring: bool) -> Cow<'_,
         (false, _) => Cow::Borrowed(""),
         (true, false) => Cow::Borrowed(text),
         (true, true) => Cow::Owned(format!("{text}\x1b[0m")),
+    }
+}
+
+impl PaintedFrame {
+    /// The place in the frame that is drawn on the screen cell
+    /// `(column, row)`, `None` off the screen and on a screen row that
+    /// shows no row of the frame.
+    fn position_of(&self, column: u16, row: u16) -> Option<Position> {
+        let (width, height) = self.size;
+        if column >= width || row >= height {
+            return None;
+        }
+        let below_anchor = row.checked_sub(self.anchor)?;
+        let frame_row = self.shown.start.checked_add(below_anchor)?;
+        self.shown.contains(&frame_row).then_some(Position {
+            row: frame_row,
+            col: column,
+        })
     }
 }
 
@@ -364,44 +405,38 @@ impl Painter {
     /// What the last frame paint drew on the screen cell `(column, row)`,
     /// `None` where it drew nothing, off the screen, and when the last
     /// paint was not a frame paint or is no longer what the screen shows.
+    #[cfg(test)]
     pub(super) fn frame_hit(&self, column: u16, row: u16) -> Option<Hit> {
         let painted = self.painted_frame()?;
-        let (width, height) = painted.size;
-        if column >= width || row >= height {
-            return None;
-        }
-        let below_anchor = row.checked_sub(painted.anchor)?;
-        let frame_row = painted.shown.start.checked_add(below_anchor)?;
-        painted
-            .shown
-            .contains(&frame_row)
-            .then(|| {
-                painted.frame.hit(Position {
-                    row: frame_row,
-                    col: column,
-                })
-            })
-            .flatten()
+        painted.frame.hit(painted.position_of(column, row)?)
     }
 
-    /// The byte of `buffer` a click on the screen cell `(column, row)` puts
-    /// the cursor on, mapped through the frame of the last paint.
+    /// What a click on the screen cell `(column, row)` means, mapped through
+    /// the frame of the last paint: a byte of `buffer` to put the cursor
+    /// on, a place in the open menu, or nothing.
     ///
-    /// The outer `None` says the screen does not show a frame paint, and
-    /// the click is for the streaming painter's layout to map. The inner
-    /// one says the click is on nothing the cursor can go to: the prompt,
-    /// the continuation, an empty part of the screen.
-    pub(crate) fn click_in_frame(
-        &self,
-        column: u16,
-        row: u16,
-        buffer: &str,
-    ) -> Option<Option<usize>> {
-        self.painted_frame()?;
-        Some(
-            self.frame_hit(column, row)
-                .and_then(|hit| click_offset(hit, buffer)),
-        )
+    /// `None` says the screen does not show a frame paint, and the click is
+    /// for the streaming painter's layout to map.
+    ///
+    /// While a menu is open a click is the menu's or nothing: one on the
+    /// buffer moves no cursor, as under the streaming painter. The menu is
+    /// asked before the buffer, see `click_offset`.
+    pub(crate) fn click_in_frame(&self, column: u16, row: u16, buffer: &str) -> Option<FrameClick> {
+        let painted = self.painted_frame()?;
+        let at = painted.position_of(column, row);
+        let hit = at.and_then(|at| painted.frame.hit(at));
+        Some(match (painted.frame.menu_area(), at, hit) {
+            (Some(area), Some(at), Some(Hit::On(Source::Menu))) => FrameClick::Menu {
+                column,
+                row: at.row.saturating_sub(area.rows.start),
+                columns: painted.size.0,
+                rows: area.asked,
+            },
+            (Some(_), _, _) => FrameClick::Nothing,
+            (None, _, hit) => hit
+                .and_then(|hit| click_offset(hit, buffer))
+                .map_or(FrameClick::Nothing, FrameClick::Buffer),
+        })
     }
 
     /// The region map of the frame the screen shows, `None` when it shows

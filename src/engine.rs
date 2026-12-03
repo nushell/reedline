@@ -27,7 +27,7 @@ use {
             HistoryNavigationQuery, HistorySessionId, SearchDirection, SearchQuery,
         },
         painting::{
-            continue_hint_lines, escape_control, escape_control_keep_sgr, Painter,
+            continue_hint_lines, escape_control, escape_control_keep_sgr, FrameClick, Painter,
             PainterSuspendedState, PromptLines, RenderSnapshot, TerminalTakenSignal, W,
         },
         prompt::{PromptEditMode, PromptHistorySearchStatus},
@@ -2632,12 +2632,19 @@ impl Reedline {
         // there is no snapshot to ask: that paint dropped it.
         if self.mouse_click_mode.is_enabled() {
             let buffer = self.editor.get_buffer();
-            if let Some(target) = self.painter.click_in_frame(column, row, buffer) {
-                if let Some(offset) = target {
-                    self.editor.edit_buffer(
+            if let Some(click) = self.painter.click_in_frame(column, row, buffer) {
+                match click {
+                    FrameClick::Buffer(offset) => self.editor.edit_buffer(
                         |buf| buf.set_insertion_point(offset),
                         UndoBehavior::MoveCursor,
-                    );
+                    ),
+                    FrameClick::Menu {
+                        column,
+                        row,
+                        columns,
+                        rows,
+                    } => self.accept_menu_click(column, row, columns, rows),
+                    FrameClick::Nothing => {}
                 }
                 return Ok(());
             }
