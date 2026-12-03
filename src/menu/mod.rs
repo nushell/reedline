@@ -73,6 +73,44 @@ pub enum MenuEvent {
     PreviousPage,
 }
 
+/// Where a menu is drawn below the cursor's row: on rows it has to itself,
+/// or over what those rows hold. See [`Menu::placement`].
+///
+/// The rows [`Menu::menu_string`] returns are rows of the screen either
+/// way, counted from its first column. The placement only says how much of
+/// them is the menu's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MenuPlacement {
+    /// The rows are the menu's from the first column to the last. Whatever
+    /// else would be drawn below the cursor's row, the rest of a buffer of
+    /// several lines, is not drawn while the menu is open.
+    #[default]
+    Block,
+    /// Of each row only the `width` columns from `column` are the menu's,
+    /// and the menu draws nothing but blanks outside them. The lines of
+    /// the buffer below the cursor's stay, and the rectangle is drawn over
+    /// them:
+    ///
+    /// ```text
+    /// > ls fi|            the cursor after `fi`
+    /// : cat╭──────╮txt    the second line, under the box
+    /// : pwd│file_a│
+    ///      │file_b│
+    ///      ╰──────╯
+    /// ```
+    ///
+    /// The rectangle takes the rows it needs and moves nothing: it is
+    /// drawn over whatever is in its way, a status line and the prompt
+    /// footer below the buffer included, as a completion box is in an
+    /// editor.
+    Anchored {
+        /// The first screen column of the rectangle.
+        column: u16,
+        /// Columns the rectangle takes.
+        width: u16,
+    },
+}
+
 /// Trait that defines how a menu will be printed by the painter
 pub trait Menu: Send {
     /// Get MenuSettings
@@ -215,6 +253,24 @@ pub trait Menu: Send {
     /// Sets the position of the cursor (currently only required by the IDE menu)
     fn set_cursor_pos(&mut self, _pos: (u16, u16)) {
         // empty implementation to make it optional
+    }
+
+    /// Where the rows of [`Menu::menu_string`] go, as the menu stands
+    /// after [`Menu::update_working_details`]: on rows of their own, which
+    /// is the default, or as a rectangle over the lines below the cursor's.
+    /// See [`MenuPlacement`].
+    ///
+    /// `use_ansi_coloring` is what `menu_string` is called with, for a
+    /// menu that draws something more without color, as a selection marker
+    /// beside its entries.
+    ///
+    /// Only the frame painter
+    /// ([`Reedline::with_frame_painter`](crate::Reedline::with_frame_painter))
+    /// asks. The streaming painter prints every menu on rows of its own,
+    /// and an anchored menu is drawn there as before, the columns outside
+    /// its rectangle blank.
+    fn placement(&self, _use_ansi_coloring: bool) -> MenuPlacement {
+        MenuPlacement::Block
     }
 
     /// Get the index of the entry in (`column`, `menu_row`), where `column` is
@@ -700,6 +756,10 @@ impl Menu for ReedlineMenu {
 
     fn set_cursor_pos(&mut self, pos: (u16, u16)) {
         self.as_mut().set_cursor_pos(pos);
+    }
+
+    fn placement(&self, use_ansi_coloring: bool) -> MenuPlacement {
+        self.as_ref().placement(use_ansi_coloring)
     }
 
     fn selection_at(

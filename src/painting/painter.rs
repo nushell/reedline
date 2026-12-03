@@ -7,8 +7,8 @@ use crate::painting::test_screen::TestScreen;
 
 use {
     super::utils::{
-        advance_grapheme, certain_line_width, deferred_wrap_row, escape_control, line_width,
-        plain_menu_text, resolve_wrap, sgr_len, wrap_position,
+        advance_grapheme, certain_line_width, deferred_wrap_row, escape_control, fit_status_rows,
+        line_width, plain_menu_text, resolve_wrap, sgr_len, wrap_position,
     },
     crate::{
         menu::{Menu, ReedlineMenu},
@@ -143,6 +143,9 @@ pub struct W {
     /// Whether the last byte written was a `\r`, so a `\n` opening the next
     /// write is known to be the second half of a `\r\n`.
     after_cr: bool,
+    /// The size a test says the terminal has, see [`W::size`].
+    #[cfg(test)]
+    size: Option<(u16, u16)>,
 }
 
 /// Where the bytes of a [`W`] end up.
@@ -180,11 +183,36 @@ impl From<Output> for W {
         Self {
             output,
             after_cr: false,
+            #[cfg(test)]
+            size: None,
         }
     }
 }
 
 impl W {
+    /// The size the terminal has now, as `(columns, rows)`, or `None`
+    /// where it cannot say. A size without columns or rows is no answer.
+    ///
+    /// A test writer has no terminal to ask, and the one the tests were
+    /// started from is not it, so it answers only what
+    /// [`W::terminal_is_now`] told it.
+    pub(crate) fn size(&self) -> Option<(u16, u16)> {
+        #[cfg(test)]
+        let size = self.size;
+        #[cfg(not(test))]
+        let size = match &self.output {
+            Output::Terminal(_) => terminal::size().ok(),
+        };
+        size.filter(|(columns, rows)| *columns > 0 && *rows > 0)
+    }
+
+    /// Have [`W::size`] answer `size` from here on: the window was
+    /// resized, whatever the painter has heard of it.
+    #[cfg(test)]
+    pub(crate) fn terminal_is_now(&mut self, size: (u16, u16)) {
+        self.size = Some(size);
+    }
+
     /// Writer targeting the real terminal (buffered stderr).
     #[cfg_attr(test, allow(dead_code))]
     pub(crate) fn terminal() -> Self {
@@ -467,18 +495,6 @@ fn message_lines(message: &str) -> impl Iterator<Item = &str> {
         .map(|line| line.strip_suffix('\r').unwrap_or(line))
 }
 
-/// The status and footer rows that fit in `room`, as `(status, footer)`. The
-/// footer gives way first; a status line that does not fit alone gets none.
-fn fit_status_rows(status_rows: u16, footer_rows: u16, room: u16) -> (u16, u16) {
-    if status_rows.saturating_add(footer_rows) <= room {
-        (status_rows, footer_rows)
-    } else if status_rows <= room {
-        (status_rows, 0)
-    } else {
-        (0, 0)
-    }
-}
-
 // Selects the row where the next prompt should start on, taking into account whether it should
 // re-use a previous prompt.
 fn select_prompt_row(
@@ -615,6 +631,10 @@ pub struct Painter {
     exit_right_prompt: Option<(String, RightPromptBounds)>,
     /// Optional semantic prompt markers for terminal integration (OSC 133/633)
     semantic_markers: Option<Box<dyn SemanticPromptMarkers>>,
+    /// Whether the prompt on screen got its full prompt start marker, so the
+    /// paints after it send only the repaint marker. See
+    /// [`Painter::primary_prompt_marker`].
+    prompt_marked: bool,
     /// Layout computed during the last paint cycle.
     pub(crate) last_layout: Option<PromptLayout>,
     /// Set by `hide_cursor`, cleared by every Show. See [`Painter::show_cursor`].
@@ -646,6 +666,19 @@ pub struct Painter {
     /// How many times the terminal was asked where the cursor is.
     #[cfg(test)]
     cursor_queries: usize,
+    /// Whether paints go through the frame layout. Off unless the host turns
+    /// it on with `Reedline::with_frame_painter`, while the frame painter
+    /// replaces the streaming one: the switch goes away with the streaming
+    /// painter.
+    paints_frames: bool,
+    /// The frame the last paint drew, for click mapping. `None` after a
+    /// paint by the streaming painter, which leaves `last_layout` instead.
+    /// Read through `Painter::painted_frame`, which knows when it is stale.
+    painted_frame: Option<frame::PaintedFrame>,
+    /// Rows the frame of the paint being prepared has above its menu, from
+    /// `Painter::measure_block_under_menu`. That paint takes them, as it
+    /// takes `status_rows`. `None` while the streaming painter paints.
+    block_under_menu: Option<u16>,
 }
 
 impl Painter {
@@ -663,6 +696,7 @@ impl Painter {
             after_cursor_lines: None,
             exit_right_prompt: None,
             semantic_markers: None,
+            prompt_marked: false,
             last_layout: None,
             cursor_hidden: false,
             frame_open: false,
@@ -673,6 +707,9 @@ impl Painter {
             terminal_taken: None,
             #[cfg(test)]
             cursor_queries: 0,
+            paints_frames: false,
+            painted_frame: None,
+            block_under_menu: None,
         }
     }
 
@@ -687,6 +724,20 @@ impl Painter {
     /// Without one, any host completer is assumed to take it whenever it runs.
     pub(crate) fn completers_report_taking_the_terminal(&self) -> bool {
         self.terminal_taken.is_some()
+    }
+
+    /// Whether paints go through the frame layout, which needs the buffer
+    /// rendered without its continuation (see
+    /// [`PromptLines::with_bare_buffer`]).
+    pub(crate) fn paints_frames(&self) -> bool {
+        self.paints_frames
+    }
+
+    /// Turn the frame layout on or off for the paints it can draw. Off,
+    /// every paint goes through the streaming painter. See
+    /// [`Reedline::with_frame_painter`](crate::Reedline::with_frame_painter).
+    pub(crate) fn set_paints_frames(&mut self, enabled: bool) {
+        self.paints_frames = enabled;
     }
 
     /// Height of the current terminal window.
@@ -710,6 +761,32 @@ impl Painter {
     /// Returns a reference to the semantic prompt markers, if any
     pub fn semantic_markers(&self) -> Option<&dyn SemanticPromptMarkers> {
         self.semantic_markers.as_deref()
+    }
+
+    /// The marker that opens the primary prompt on this paint, if markers
+    /// are on.
+    ///
+    /// The full [`SemanticPromptMarkers::prompt_start`] goes out once per
+    /// prompt, the repaint marker every time after. Not on every paint: OSC
+    /// 133's `A` starts a fresh line, and a terminal that sees it before the
+    /// cursor reaches column 0 (ConPTY passes it ahead of the move) scrolls
+    /// one row per keystroke at the bottom of the screen. Call
+    /// [`Painter::remark_prompt`] where the prompt moved or the screen was
+    /// cleared.
+    fn primary_prompt_marker(&self) -> Option<String> {
+        let markers = self.semantic_markers.as_deref()?;
+        let marker = if self.prompt_marked {
+            markers.prompt_repaint()
+        } else {
+            markers.prompt_start(PromptKind::Primary)
+        };
+        Some(marker.into_owned())
+    }
+
+    /// Send the full prompt start marker again on the next paint, since the
+    /// prompt is new or the row its last one marked no longer holds it.
+    fn remark_prompt(&mut self) {
+        self.prompt_marked = false;
     }
 
     /// Asks the terminal where the cursor is, taking the answer as a floor on
@@ -763,6 +840,10 @@ impl Painter {
                 Ok(Some((_, cursor_row))) if cursor_row + 1 < row => cursor_row,
                 _ => row,
             };
+            if anchor != row {
+                // The prompt draws on another row than the one marked.
+                self.remark_prompt();
+            }
             // The measure above grew the height to fit the row it read, but the
             // anchor kept here can be further down than that. Grow to fit the
             // one actually committed to, or `remaining_lines` reads 0 and the
@@ -848,8 +929,28 @@ impl Painter {
     /// A paint scrolls the prompt up to fit the menu below it, so this is the
     /// room a menu laid out now gets when drawn, even when
     /// [`Painter::remaining_lines_real`] still reads the space before the scroll.
+    ///
+    /// For a frame paint the rows below the block the frame has above its
+    /// menu, down to the cursor's row, which is where the layout starts the
+    /// menu's area: see `Painter::measure_block_under_menu`. The streaming
+    /// painter counts the prompt alone, also under a buffer of several rows.
     pub(crate) fn remaining_lines_after_scroll(&self) -> u16 {
-        self.screen_height().saturating_sub(self.prompt_height)
+        let above = self.block_under_menu.unwrap_or(self.prompt_height);
+        self.screen_height().saturating_sub(above)
+    }
+
+    /// Rows a menu that needs `min_rows` gets where the block above it
+    /// leaves fewer, as below a buffer that fills the screen.
+    ///
+    /// For a frame paint what the layout keeps for a menu, see
+    /// [`kept_menu_rows`](crate::painting::frame::kept_menu_rows). The
+    /// streaming painter draws such a menu from the anchor the paint before
+    /// left, so it answers with the rows below that.
+    pub(crate) fn kept_menu_rows(&self, min_rows: u16) -> u16 {
+        match self.block_under_menu {
+            Some(_) => crate::painting::frame::kept_menu_rows(min_rows, self.screen_height()),
+            None => self.remaining_lines().min(min_rows),
+        }
     }
 
     /// Returns the number of lines that are available or can be made available by
@@ -1065,6 +1166,8 @@ impl Painter {
     /// Establishes the prompt's start row for a new line editor invocation by
     /// asking the terminal where the cursor is.
     fn anchor_prompt(&mut self, suspended_state: Option<&PainterSuspendedState>) -> Result<()> {
+        // A new prompt, wherever it lands.
+        self.remark_prompt();
         // Hide before asking, not only before painting. The exit path leaves
         // the cursor shown at column 0 of the row the next prompt lands on,
         // and the wait for the query's reply is the longest stretch
@@ -1144,6 +1247,40 @@ impl Painter {
         self.prompt_start_row.invalidate();
     }
 
+    /// What every paint starts with, whichever painter draws it: styling and
+    /// cursor out of the way, then the anchor settled, so that nothing is
+    /// drawn before the terminal queries finish.
+    ///
+    /// `prompt_rows` is the height of the prompt as this paint lays it out,
+    /// and `rows_before_cursor` the rows from its first one down to the
+    /// cursor's, which is what a resize leaves to find the anchor by.
+    ///
+    /// Returns whether the anchor was never set. Unreachable in normal flow,
+    /// since `initialize_prompt_position` runs first, thus only a release
+    /// build gets to see `true`.
+    fn begin_paint(&mut self, prompt_rows: u16, rows_before_cursor: u16) -> Result<bool> {
+        // Reset any ANSI styling that may have been left by external commands
+        // This ensures the prompt is not affected by previous output styling
+        // Note: Attribute::Reset (SGR 0) resets all attributes including colors
+        self.stdout.queue(SetAttribute(Attribute::Reset))?;
+
+        self.hide_cursor()?;
+
+        self.prompt_height = prompt_rows;
+
+        // Calibrate prompt start position for multi-line prompt/content before cursor. Check issue #841/#848/#930
+        self.prompt_start_row.resolve_resize(rows_before_cursor);
+
+        self.reconcile_stale_anchor();
+
+        let anchor_uninitialized = self.prompt_start_row == PromptStartRow::Unverified;
+        debug_assert!(
+            !anchor_uninitialized,
+            "a paint reached before initialize_prompt_position"
+        );
+        Ok(anchor_uninitialized)
+    }
+
     /// Main painter for the prompt and buffer
     /// It queues all the actions required to print the prompt together with
     /// lines that make the buffer.
@@ -1165,35 +1302,36 @@ impl Painter {
         use_ansi_coloring: bool,
         cursor_config: &Option<CursorConfig>,
     ) -> Result<()> {
+        // Whichever painter draws this paint, the frame of the one before is
+        // not what the screen shows after it.
+        self.painted_frame = None;
+
         // Taken first, so a paint that reserves none, as history search's
         // does, never inherits the rows of the one before.
         let reserved_status_rows = std::mem::take(&mut self.status_rows);
         let reserved_footer_rows = std::mem::take(&mut self.footer_rows);
+        // What a menu was told for this paint is not true of the next.
+        self.block_under_menu = None;
 
-        // Reset any ANSI styling that may have been left by external commands
-        // This ensures the prompt is not affected by previous output styling
-        // Note: Attribute::Reset (SGR 0) resets all attributes including colors
-        self.stdout.queue(SetAttribute(Attribute::Reset))?;
-
-        self.hide_cursor()?;
+        // After the takes, so a frame paint consumes the rows too.
+        if self.paints_frames {
+            return self.repaint_frame(
+                prompt,
+                lines,
+                prompt_mode,
+                menu,
+                reserved_status_rows,
+                reserved_footer_rows,
+                use_ansi_coloring,
+                cursor_config,
+            );
+        }
 
         let screen_width = self.screen_width();
-
-        self.prompt_height = lines.prompt_height(screen_width);
         let lines_before_cursor = lines.required_lines(screen_width, true, None);
-
-        // Calibrate prompt start position for multi-line prompt/content before cursor. Check issue #841/#848/#930
-        self.prompt_start_row.resolve_resize(lines_before_cursor);
-
-        self.reconcile_stale_anchor();
-
-        // Unreachable in normal flow (initialize_prompt_position runs first);
-        // in release, home to row 0 rather than draw over the content there.
-        let anchor_uninitialized = self.prompt_start_row == PromptStartRow::Unverified;
-        debug_assert!(
-            !anchor_uninitialized,
-            "repaint_buffer reached before initialize_prompt_position"
-        );
+        // In release, home to row 0 rather than draw over the content there.
+        let anchor_uninitialized =
+            self.begin_paint(lines.prompt_height(screen_width), lines_before_cursor)?;
 
         // Distance parameters, computed after reconciling so they reflect the
         // re-anchored row and the height the reconcile may have grown. Reading
@@ -1761,10 +1899,9 @@ impl Painter {
         use_ansi_coloring: bool,
         layout: &PromptLayout,
     ) -> Result<Option<u16>> {
-        // Emit prompt start marker (OSC 133;A;k=i for primary prompt)
-        if let Some(markers) = &self.semantic_markers {
-            self.stdout
-                .queue(Print(markers.prompt_start(PromptKind::Primary)))?;
+        if let Some(marker) = self.primary_prompt_marker() {
+            self.stdout.queue(Print(marker))?;
+            self.prompt_marked = true;
         }
 
         // print our prompt with color
@@ -1888,11 +2025,11 @@ impl Painter {
         let extra_rows = layout.extra_rows;
         let extra_rows_after_prompt = layout.extra_rows_after_prompt;
 
-        // Emit prompt start marker (OSC 133;A;k=i for primary prompt) only if prompt is visible
+        // Only while the start of the prompt is on screen.
         if extra_rows == 0 {
-            if let Some(markers) = &self.semantic_markers {
-                self.stdout
-                    .queue(Print(markers.prompt_start(PromptKind::Primary)))?;
+            if let Some(marker) = self.primary_prompt_marker() {
+                self.stdout.queue(Print(marker))?;
+                self.prompt_marked = true;
             }
         }
 
@@ -2005,9 +2142,40 @@ impl Painter {
         Ok(cursor_row)
     }
 
-    /// Updates prompt origin and offset to handle a screen resize event
+    /// Take the terminal's size where it is no longer the width the painter
+    /// holds, as [`Painter::handle_resize`] takes it, and say whether it
+    /// was. For the start of a paint, which may come before the event of a
+    /// resize is read, or between two of them.
+    ///
+    /// Only the width is compared: it is what the rows are laid out for,
+    /// and the height the painter holds may be one it measured, above what
+    /// the terminal reports.
+    pub(crate) fn catch_up_with_terminal(&mut self) -> bool {
+        match self.stdout.size() {
+            Some((width, height)) if width != self.terminal_size.0 => {
+                self.handle_resize(width, height);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Updates prompt origin and offset to handle a screen resize event.
+    ///
+    /// `width` and `height` are what the event reports, which is the size
+    /// at its signal. While a window is dragged or animated the terminal is
+    /// past that by the time the event is read, and the cursor row measured
+    /// below is the row at the size it has now. A block laid out for the
+    /// one and anchored by the other is drawn rows off: the cursor of that
+    /// paint is then on the row of the stale layout, and the next resize
+    /// takes it for the row of its own, which leaves the top of the block
+    /// behind above the prompt. So the size is the terminal's own where it
+    /// gives one. A resize that comes while the cursor answers is caught
+    /// by the paint, see [`Painter::catch_up_with_terminal`].
     pub(crate) fn handle_resize(&mut self, width: u16, height: u16) {
-        self.terminal_size = (width, height);
+        self.terminal_size = self.stdout.size().unwrap_or((width, height));
+        // The terminal may have reflowed or cleared the marked row.
+        self.remark_prompt();
         let term = var_os("TERM");
         self.term_is_dumb = term_is_dumb(term.as_deref());
 
@@ -2187,6 +2355,8 @@ impl Painter {
     /// Each message is split at its newlines here, since every line needs
     /// its own row count, whatever the source handed over.
     pub(crate) fn print_external_message(&mut self, messages: Vec<String>) -> Result<()> {
+        // The messages take the marked row; the prompt redraws below them.
+        self.remark_prompt();
         // An idle callback leaves the anchor `Stale` on every poll. Check it
         // the way the repaint after this will, so the messages start where
         // that repaint draws the block, and before the frame opens.
@@ -2349,8 +2519,23 @@ impl Painter {
     pub(crate) fn screen_rows_for_test(&mut self) -> Vec<String> {
         self.stdout.terminal_screen().rows()
     }
+
+    /// The rows a [`W::screen`] terminal shows with the style of their
+    /// cells, see [`TestScreen::styled_rows`].
+    #[cfg(test)]
+    pub(crate) fn screen_styles_for_test(&mut self) -> Vec<String> {
+        self.stdout.terminal_screen().styled_rows()
+    }
+
+    /// Where a [`W::screen`] terminal has its cursor, as `(column, row)`.
+    #[cfg(test)]
+    pub(crate) fn screen_cursor_for_test(&mut self) -> (u16, u16) {
+        self.stdout.terminal_screen().cursor()
+    }
 }
 
+mod frame;
+pub(crate) use frame::FrameClick;
 #[cfg(test)]
 mod screen_tests;
 
@@ -3441,6 +3626,8 @@ mod tests {
             exit_after_cursor: None,
             status: Cow::Borrowed(""),
             footer: Cow::Borrowed(""),
+            continuation: Cow::Borrowed(""),
+            bare_buffer: None,
         }
     }
 
@@ -3589,7 +3776,7 @@ mod tests {
     /// at each end marker, which flickered on every keystroke (#1302).
     #[rstest]
     #[case::small_buffer("abc", false)]
-    #[case::large_buffer("l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10", true)]
+    #[case::large_buffer("l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11", true)]
     fn a_plain_paint_sends_no_frame_marker(#[case] before: &str, #[case] expect_large: bool) {
         let lines = make_lines("> ", "", "", before, "");
         let (out, _, large) = capture_repaint(&lines, 0);
@@ -3900,10 +4087,14 @@ mod tests {
         let (out, _reserved, large) = capture_repaint(&lines, 0);
         assert!(large, "meant to exercise the large-buffer path");
 
+        let mut screen = TestScreen::new(20, 10);
+        screen.feed(out.as_bytes());
+        assert_eq!(screen.row(0), "ab", "emitted {out:?}");
         assert!(
-            out.contains("ab\r\n> Z"),
-            "indicator and input landed on the prompt's row; emitted {out:?}"
+            screen.row(1).starts_with("> Zy"),
+            "indicator and input left the row below the prompt; emitted {out:?}"
         );
+        assert_eq!(screen.cursor(), (3, 1));
     }
 
     /// The right prompt saves and restores around its own `MoveTo`, and that
@@ -4047,10 +4238,12 @@ mod tests {
     /// Minimal `Menu` reporting a fixed block of rows. `menu_string` draws them,
     /// `menu_required_lines` books them, and both derive from the same string so
     /// a test cannot describe a menu that draws more rows than it reserved.
+    /// It needs `min_rows` of them, one unless a test says otherwise.
     /// Everything else is unreachable in these tests.
     pub(super) struct TestMenu {
         contents: String,
         settings: MenuSettings,
+        min_rows: u16,
     }
 
     impl TestMenu {
@@ -4058,7 +4251,13 @@ mod tests {
             Self {
                 contents: contents.to_string(),
                 settings: MenuSettings::default(),
+                min_rows: 1,
             }
+        }
+
+        pub(super) fn with_min_rows(mut self, min_rows: u16) -> Self {
+            self.min_rows = min_rows;
+            self
         }
     }
 
@@ -4109,7 +4308,7 @@ mod tests {
             self.contents.lines().count() as u16
         }
         fn min_rows(&self) -> u16 {
-            unimplemented!()
+            self.min_rows
         }
         fn get_values(&self) -> &[Suggestion] {
             unimplemented!()

@@ -4,6 +4,7 @@ use crate::core_editor::{ensure_grapheme_boundary_next, ensure_grapheme_boundary
 use crate::terminal_extensions::semantic_prompt::{PromptKind, SemanticPromptMarkers};
 use crate::Prompt;
 
+use super::frame::Span;
 use super::utils::{escape_control, strip_ansi};
 
 /// A representation of a buffer with styling, used for doing syntax highlighting
@@ -129,6 +130,55 @@ impl StyledText {
         } else {
             (strip_ansi(&left_string), strip_ansi(&right_string))
         }
+    }
+
+    /// The buffer around `insertion_point` as styled runs of its own text,
+    /// split where [`StyledText::render_around_insertion_point`] splits it.
+    ///
+    /// For the frame layout, which draws what that render writes into the
+    /// string itself: the continuation after each newline, the caret form
+    /// of a control character and the blank a selected newline shows on.
+    /// Left to the layout, none of them is counted as a grapheme of the
+    /// buffer, and the text of a run is the editor's, byte for byte.
+    ///
+    /// The style reaches the layout as the escapes [`Style::paint`] would
+    /// write around each line, none without `use_ansi_coloring`.
+    /// [`Span::newline_shows`] is the one thing a style says besides. It
+    /// holds without coloring too, as the blank is drawn without it.
+    pub(crate) fn render_buffer_around(
+        &self,
+        insertion_point: usize,
+        use_ansi_coloring: bool,
+    ) -> (Vec<Span>, Vec<Span>) {
+        let span = |style: &Style, text: &str| {
+            let (prefix, suffix) = if use_ansi_coloring {
+                (style.prefix().to_string(), style.suffix().to_string())
+            } else {
+                (String::new(), String::new())
+            };
+            Span {
+                prefix,
+                text: text.to_string(),
+                suffix,
+                newline_shows: shows_on_a_blank_cell(style),
+            }
+        };
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        let mut start = 0;
+        for (style, text) in &self.buffer {
+            let end = start + text.len();
+            if start >= insertion_point {
+                after.push(span(style, text));
+            } else if end <= insertion_point {
+                before.push(span(style, text));
+            } else {
+                let (left, right) = text.split_at(insertion_point - start);
+                before.push(span(style, left));
+                after.push(span(style, right));
+            }
+            start = end;
+        }
+        (before, after)
     }
 
     /// Apply the ANSI style formatting to the full string.
@@ -477,6 +527,50 @@ mod test {
                 format!("{}\n::: {}", style.paint(" "), style.paint(""))
             );
         }
+    }
+
+    /// What the frame layout gets: the editor's own text, with nothing drawn
+    /// into it. The continuation, the caret form of the `^A` and the blank
+    /// of the selected newline are the layout's to draw, so none of them
+    /// can be taken for a grapheme of the buffer.
+    #[test]
+    fn the_runs_for_the_frame_hold_the_buffer_as_the_editor_has_it() {
+        let sel = Style::new().reverse();
+        let mut styled = StyledText {
+            buffer: vec![(Style::new(), "a\x01 \r\nb".into())],
+        };
+        styled.style_range(2, 5, sel);
+
+        let (before, after) = styled.render_buffer_around(3, true);
+
+        let texts = |spans: &[super::Span]| -> Vec<String> {
+            spans.iter().map(|span| span.text.clone()).collect()
+        };
+        assert_eq!(texts(&before), ["a\x01", " "]);
+        assert_eq!(texts(&after), ["\r\n", "b"]);
+        // Only the selected run shows its newline, and it brings the escapes
+        // `paint` would write.
+        assert!(before[1].newline_shows && after[0].newline_shows);
+        assert!(!before[0].newline_shows && !after[1].newline_shows);
+        assert_eq!(
+            format!("{}x{}", after[0].prefix, after[0].suffix),
+            sel.paint("x").to_string()
+        );
+        assert_eq!(before[0].prefix, "");
+    }
+
+    #[test]
+    fn without_coloring_the_runs_bring_no_escapes_but_still_show_a_newline() {
+        let styled = StyledText {
+            buffer: vec![(Style::new().reverse(), "a\nb".into())],
+        };
+
+        let (before, after) = styled.render_buffer_around(3, false);
+
+        assert!(after.is_empty());
+        assert_eq!(before[0].prefix, "");
+        assert_eq!(before[0].suffix, "");
+        assert!(before[0].newline_shows);
     }
 
     #[test]

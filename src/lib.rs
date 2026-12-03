@@ -337,8 +337,8 @@ pub use status_line::StatusLine;
 mod menu;
 pub use menu::{
     menu_functions, ColumnarMenu, DescriptionMenu, DescriptionMode, DescriptionPosition, IdeMenu,
-    InputMode, ListMenu, Menu, MenuBuilder, MenuEvent, MenuSettings, MenuTextStyle, OutputMode,
-    ReedlineMenu, TraversalDirection,
+    InputMode, ListMenu, Menu, MenuBuilder, MenuEvent, MenuPlacement, MenuSettings, MenuTextStyle,
+    OutputMode, ReedlineMenu, TraversalDirection,
 };
 
 mod terminal_extensions;

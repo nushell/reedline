@@ -1,3 +1,4 @@
+use super::frame::{BufferText, Span};
 use super::utils::{
     escape_control, escape_control_keep_sgr, estimate_required_lines, expand_tabs, line_width,
     resolve_wrap, wrap_position,
@@ -31,6 +32,15 @@ pub(crate) struct PromptLines<'prompt> {
     /// from it so the painter can drop the footer alone when a menu needs
     /// its rows. Empty draws none.
     pub(crate) footer: Cow<'prompt, str>,
+    /// `Prompt::render_prompt_multiline_indicator`, as the prompt returns it.
+    /// The frame layout draws it after each newline of
+    /// [`Self::frame_buffer`].
+    pub(crate) continuation: Cow<'prompt, str>,
+    /// The buffer around the cursor as the editor holds it, in styled runs,
+    /// for the frame layout: `before_cursor` and `after_cursor` have the
+    /// continuation drawn into them and their control characters escaped,
+    /// so their graphemes are not the buffer's. See [`Self::frame_buffer`].
+    pub(crate) bare_buffer: Option<(&'prompt [Span], &'prompt [Span])>,
 }
 
 impl<'prompt> PromptLines<'prompt> {
@@ -54,6 +64,7 @@ impl<'prompt> PromptLines<'prompt> {
         };
 
         let right_prompt_on_last_line = prompt.right_prompt_on_last_line();
+        let continuation = prompt.render_prompt_multiline_indicator();
 
         Self {
             prompt_str_left,
@@ -66,6 +77,35 @@ impl<'prompt> PromptLines<'prompt> {
             exit_after_cursor: None,
             status: Cow::Borrowed(""),
             footer: Cow::Borrowed(""),
+            continuation,
+            bare_buffer: None,
+        }
+    }
+
+    /// Set the buffer the frame layout draws, rendered without the
+    /// continuation. See [`Self::frame_buffer`].
+    pub(crate) fn with_bare_buffer(
+        mut self,
+        before: &'prompt [Span],
+        after: &'prompt [Span],
+    ) -> Self {
+        self.bare_buffer = Some((before, after));
+        self
+    }
+
+    /// The buffer before and after the cursor with bare newlines, for the
+    /// frame layout to put the continuation after.
+    ///
+    /// The editor's own text in styled runs where [`Self::with_bare_buffer`]
+    /// set it. Without, `before_cursor` and `after_cursor` themselves, drawn
+    /// already, as history search hands over its match.
+    pub(crate) fn frame_buffer(&self) -> (BufferText<'_>, BufferText<'_>) {
+        match self.bare_buffer {
+            Some((before, after)) => (BufferText::Spans(before), BufferText::Spans(after)),
+            None => (
+                BufferText::Drawn(self.before_cursor),
+                BufferText::Drawn(self.after_cursor),
+            ),
         }
     }
 
@@ -411,6 +451,8 @@ mod tests {
             exit_after_cursor: None,
             status: Cow::Borrowed(""),
             footer: Cow::Borrowed(""),
+            continuation: Cow::Borrowed(""),
+            bare_buffer: None,
         };
 
         let pos = prompt_lines.cursor_pos(terminal_columns);
@@ -449,6 +491,8 @@ mod tests {
             exit_after_cursor: None,
             status: Cow::Borrowed(""),
             footer: Cow::Borrowed(""),
+            continuation: Cow::Borrowed(""),
+            bare_buffer: None,
         };
 
         assert_eq!(
@@ -495,6 +539,8 @@ mod tests {
             exit_after_cursor: None,
             status: Cow::Borrowed(""),
             footer: Cow::Borrowed(""),
+            continuation: Cow::Borrowed(""),
+            bare_buffer: None,
         };
 
         assert_eq!(
@@ -524,6 +570,8 @@ mod tests {
             exit_after_cursor: None,
             status: Cow::Borrowed(""),
             footer: Cow::Borrowed(""),
+            continuation: Cow::Borrowed(""),
+            bare_buffer: None,
         };
 
         assert_eq!(prompt_lines.prompt_height(20), expected);
@@ -541,6 +589,8 @@ mod tests {
             exit_after_cursor: None,
             status: Cow::Borrowed(""),
             footer: Cow::Borrowed(""),
+            continuation: Cow::Borrowed(""),
+            bare_buffer: None,
         }
         .with_status(status, use_ansi_coloring)
     }

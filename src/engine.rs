@@ -27,7 +27,7 @@ use {
             HistoryNavigationQuery, HistorySessionId, SearchDirection, SearchQuery,
         },
         painting::{
-            continue_hint_lines, escape_control, escape_control_keep_sgr, Painter,
+            continue_hint_lines, escape_control, escape_control_keep_sgr, FrameClick, Painter,
             PainterSuspendedState, PromptLines, RenderSnapshot, TerminalTakenSignal, W,
         },
         prompt::{PromptEditMode, PromptHistorySearchStatus},
@@ -926,6 +926,21 @@ impl Reedline {
             self.painter
                 .set_semantic_markers(Some(Osc133ClickEventsMarkers::boxed()));
         }
+        self
+    }
+
+    /// Paint through the frame painter (`true`) instead of the default,
+    /// streaming painter (`false`).
+    ///
+    /// The frame painter lays the prompt with its right prompt, the buffer,
+    /// the hint, the status line, the prompt footer and an open menu out
+    /// into a grid of rows and cells first and then writes that grid,
+    /// semantic markers included, where the streaming painter prints over
+    /// a cleared area. It is experimental and off by default. With it on,
+    /// every paint goes through it.
+    #[must_use]
+    pub fn with_frame_painter(mut self, enabled: bool) -> Self {
+        self.painter.set_paints_frames(enabled);
         self
     }
 
@@ -2608,13 +2623,36 @@ impl Reedline {
     }
 
     fn handle_mouse_click(&mut self, column: u16, row: u16) -> Result<()> {
+        if self.input_mode != InputMode::Regular {
+            return Ok(());
+        }
+
+        // After a frame paint the frame says what is under the pointer, and
+        // there is no snapshot to ask: that paint dropped it.
+        if self.mouse_click_mode.is_enabled() {
+            let buffer = self.editor.get_buffer();
+            if let Some(click) = self.painter.click_in_frame(column, row, buffer) {
+                match click {
+                    FrameClick::Buffer(offset) => self.editor.edit_buffer(
+                        |buf| buf.set_insertion_point(offset),
+                        UndoBehavior::MoveCursor,
+                    ),
+                    FrameClick::Menu {
+                        column,
+                        row,
+                        columns,
+                        rows,
+                    } => self.accept_menu_click(column, row, columns, rows),
+                    FrameClick::Nothing => {}
+                }
+                return Ok(());
+            }
+        }
+
         let snapshot = match &self.last_render_snapshot {
             Some(snapshot) => snapshot,
             None => return Ok(()),
         };
-        if self.input_mode != InputMode::Regular {
-            return Ok(());
-        }
 
         // Try to select the entry under the pointer if a menu is active
         if snapshot.menu_active {
@@ -3147,6 +3185,12 @@ impl Reedline {
 
     /// Repaint of either the buffer or the parts for reverse history search
     fn repaint(&mut self, prompt: &dyn Prompt) -> io::Result<()> {
+        // A window that is being resized is ahead of the events that say
+        // so. Everything below is laid out for the width the painter holds,
+        // so that is brought up to the terminal's first.
+        if self.painter.catch_up_with_terminal() {
+            self.last_render_snapshot = None;
+        }
         // Repainting
         if self.input_mode == InputMode::HistorySearch {
             self.history_search_paint(prompt)
@@ -3533,6 +3577,11 @@ impl Reedline {
             use_ansi_coloring,
             self.painter.semantic_markers(),
         );
+        // The frame layout puts the continuation in itself, so that it takes
+        // no buffer index. Rendered only for it, as it costs a second pass.
+        let bare_buffer = self.painter.paints_frames().then(|| {
+            styled_text.render_buffer_around(cursor_position_in_buffer, use_ansi_coloring)
+        });
 
         // With only auto-pair closers after the cursor, as in `(gs|)`, a
         // hinter that continues the text before it hints from that text and
@@ -3622,6 +3671,33 @@ impl Reedline {
                 &hint,
             )
         };
+        let lines = match &bare_buffer {
+            // Drawn in place of the closers, as above.
+            Some((before, _)) if hint_replaces_closers => lines.with_bare_buffer(before, &[]),
+            Some((before, after)) => lines.with_bare_buffer(before, after),
+            None => lines,
+        };
+        // With the frame painter on, what an active menu is told below, the
+        // cursor and the rows it has, comes from the frame this paint draws
+        // above it. Visible or not yet: a menu that turns visible in its
+        // update shows its indicator from the next paint on.
+        let block_under_menu = match self.menus.iter().find(|menu| menu.is_active()) {
+            Some(menu) if self.painter.paints_frames() => {
+                let indicator = menu.is_visible().then(|| menu.indicator());
+                // As the menu stood after the last paint. One that opens
+                // on this paint has no rectangle yet, thus the status line
+                // is sized for a menu on rows of its own this once.
+                let placement = menu.placement(use_ansi_coloring);
+                Some(self.painter.measure_block_under_menu(
+                    prompt,
+                    &lines,
+                    indicator,
+                    placement,
+                    use_ansi_coloring,
+                ))
+            }
+            _ => None,
+        };
         // History search paints elsewhere, so only submit hides the status
         // line and the prompt footer here. Measured only with one to show,
         // since the measure walks the whole buffer.
@@ -3633,11 +3709,15 @@ impl Reedline {
             // draws above it. Active, not visible: a menu opening on this
             // paint turns visible only in its update below. One that stays
             // hidden gets its status line checked again by the painter.
-            let block_rows = match self.menus.iter().find(|menu| menu.is_active()) {
-                Some(menu) => lines
+            let block_rows = match (
+                block_under_menu,
+                self.menus.iter().find(|menu| menu.is_active()),
+            ) {
+                (Some(block), _) => block.rows,
+                (None, Some(menu)) => lines
                     .required_lines(screen_width, false, Some(menu))
                     .saturating_sub(menu.menu_required_lines(screen_width)),
-                None => lines.required_lines(screen_width, false, None),
+                (None, None) => lines.required_lines(screen_width, false, None),
             };
             self.painter.status_room(block_rows)
         } else {
@@ -3661,23 +3741,33 @@ impl Reedline {
         let mut lines = lines
             .with_status(&status, use_ansi_coloring)
             .with_footer(&footer, use_ansi_coloring);
-        // Before the menus size themselves below the status line.
-        self.painter.reserve_status_and_footer_rows(
-            lines.status_rows(screen_width),
-            lines.footer_rows(screen_width),
-            status_room,
-        );
+        // Before the menus size themselves below the status line. Counted
+        // as the frame counts them where the room is the frame's.
+        let (status_rows, footer_rows) = match block_under_menu {
+            Some(_) => (
+                self.painter.frame_rows_of(&lines.status),
+                self.painter.frame_rows_of(&lines.footer),
+            ),
+            None => (
+                lines.status_rows(screen_width),
+                lines.footer_rows(screen_width),
+            ),
+        };
+        self.painter
+            .reserve_status_and_footer_rows(status_rows, footer_rows, status_room);
 
         // Updating the working details of the active menu
         for menu in self.menus.iter_mut() {
             if menu.is_active() {
                 // A menu still waiting on its first answer stays off screen, so a Tab
                 // resolving to one suggestion never draws a menu it takes away again.
-                if menu.is_visible() {
+                let was_visible = menu.is_visible();
+                if was_visible {
                     lines.prompt_indicator = menu.indicator().to_owned().into();
                 }
                 // If the menu requires the cursor position, update it (ide menu)
-                let cursor_pos = lines.cursor_pos(screen_width);
+                let cursor_pos = block_under_menu
+                    .map_or_else(|| lines.cursor_pos(screen_width), |block| block.cursor);
                 menu.set_cursor_pos(cursor_pos);
 
                 menu.update_working_details(
@@ -3691,10 +3781,39 @@ impl Reedline {
                 // so ask again: the painter picks the menu to draw below, and an
                 // indicator saying otherwise would draw its rows under the ordinary
                 // prompt. Reading it twice is the price of the loop: the indicator sets
-                // the prompt width that positions the cursor, which the update consumes,
-                // so on the frame a menu opens that width lags by one paint.
+                // the prompt width that positions the cursor, which the update consumes.
                 if menu.is_visible() {
                     lines.prompt_indicator = menu.indicator().to_owned().into();
+                    // A menu that turned visible in that update was told the cursor
+                    // of a prompt with the indicator it replaces. The cursor is
+                    // worked out again with its own, and the menu places itself
+                    // once more: its event is spent, so nothing is asked of the
+                    // completer twice. Otherwise a menu that hangs from the
+                    // cursor, as the IDE menu does, opens where the cursor was and
+                    // moves by the difference on the next paint.
+                    if !was_visible {
+                        let cursor_pos = match block_under_menu {
+                            Some(_) => {
+                                self.painter
+                                    .measure_block_under_menu(
+                                        prompt,
+                                        &lines,
+                                        None,
+                                        menu.placement(use_ansi_coloring),
+                                        use_ansi_coloring,
+                                    )
+                                    .cursor
+                            }
+                            None => lines.cursor_pos(screen_width),
+                        };
+                        menu.set_cursor_pos(cursor_pos);
+                        menu.update_working_details(
+                            &mut self.editor,
+                            self.completer.as_mut(),
+                            self.history.as_ref(),
+                            &self.painter,
+                        );
+                    }
                 }
             }
         }
@@ -3710,18 +3829,19 @@ impl Reedline {
             &self.cursor_shapes,
         )?;
 
-        if self.mouse_click_mode.is_enabled() {
-            if let Some(layout) = &self.painter.last_layout {
+        // A snapshot of this paint or none: a frame paint leaves no layout,
+        // and the snapshot of an earlier paint is of a screen it drew over.
+        self.last_render_snapshot = match &self.painter.last_layout {
+            Some(layout) if self.mouse_click_mode.is_enabled() => {
                 let buffer = self.editor.get_buffer();
                 let (raw_before, raw_after) = buffer.split_at(cursor_position_in_buffer);
-                self.last_render_snapshot = Some(
+                Some(
                     self.painter
                         .render_snapshot(&lines, menu, raw_before, raw_after, layout),
-                );
+                )
             }
-        } else {
-            self.last_render_snapshot = None;
-        }
+            _ => None,
+        };
 
         Ok(())
     }
@@ -3936,6 +4056,9 @@ fn closer_offsets_for_hint(
             });
     sound.then_some(offsets)
 }
+
+#[cfg(test)]
+mod frame_tests;
 
 #[cfg(test)]
 mod tests {
@@ -9579,6 +9702,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_frame_painter_is_off_until_the_host_turns_it_on() {
+        let reedline = Reedline::create();
+        assert!(!reedline.painter.paints_frames());
+
+        let reedline = reedline.with_frame_painter(true);
+        assert!(reedline.painter.paints_frames());
+
+        let reedline = reedline.with_frame_painter(false);
+        assert!(!reedline.painter.paints_frames());
+    }
+
     /// Paints `echo ` with a host hinter offering `hint`, returning the engine
     /// and what reached the terminal. A host hinter, not one of ours: the
     /// engine escapes whatever it returns.
@@ -9588,11 +9723,23 @@ mod tests {
             .with_hinter(Box::new(FixedHinter(hint)));
         // A capturing painter, anchored as `seam_engine` anchors its sink.
         rl.painter = Painter::new(W::capture());
+        // Sized, as a terminal is: only the rows that fit on it are drawn.
+        rl.painter.handle_resize(80, 24);
         rl.painter.force_prompt_anchored_for_test(0);
         rl.run_edit_commands(&[EditCommand::InsertString("echo ".into())]);
-        rl.repaint(&DefaultPrompt::default()).unwrap();
+        rl.repaint(&short_prompt()).unwrap();
         let painted = String::from_utf8_lossy(rl.painter.captured_for_test()).into_owned();
         (rl, painted)
+    }
+
+    /// A prompt of a few columns. The default one shows the working
+    /// directory, and a long one wraps the line a test looks for in the
+    /// painted bytes.
+    fn short_prompt() -> DefaultPrompt {
+        DefaultPrompt::new(
+            crate::DefaultPromptSegment::Basic(String::from("p")),
+            crate::DefaultPromptSegment::Empty,
+        )
     }
 
     #[test]
@@ -9628,17 +9775,35 @@ mod tests {
         let mut rl = Reedline::create()
             .with_ansi_colors(false)
             .with_hinter(Box::new(FixedHinter("a\nb")));
-        rl.painter = Painter::new(W::capture());
+        rl.painter = Painter::new(W::screen(40, 10));
         // Sized, or the painter takes every buffer for one too tall to show.
         rl.painter.handle_resize(40, 10);
         rl.painter.force_prompt_anchored_for_test(0);
         rl.run_edit_commands(&[EditCommand::InsertString("echo ".into())]);
-        rl.repaint(&DefaultPrompt::default()).unwrap();
-        let painted = String::from_utf8_lossy(rl.painter.captured_for_test()).into_owned();
-        assert!(painted.contains("a\r\n::: b"), "no indicator: {painted:?}");
+        rl.repaint(&short_prompt()).unwrap();
+        let rows = rl.painter.screen_rows_for_test();
+        assert!(rows[0].ends_with("echo a"), "no hint: {rows:?}");
+        assert_eq!(rows[1], "::: b");
 
         send(&mut rl, ReedlineEvent::HistoryHintComplete);
         assert_eq!(rl.current_buffer_contents(), "echo a\nb");
+    }
+
+    /// The engine hands the frame the buffer without its continuation, and
+    /// the layout draws one after each newline: once, not twice.
+    #[test]
+    fn through_the_frame_a_buffer_line_starts_with_one_multiline_indicator() {
+        let mut rl = Reedline::create().with_ansi_colors(false);
+        rl.painter = Painter::new(W::screen(40, 10));
+        rl.painter.handle_resize(40, 10);
+        rl.painter.force_prompt_anchored_for_test(0);
+        // After the painter is swapped in, which starts with the switch off.
+        let mut rl = rl.with_frame_painter(true);
+        rl.run_edit_commands(&[EditCommand::InsertString("ab\ncd".into())]);
+        rl.repaint(&short_prompt()).unwrap();
+        let rows = rl.painter.screen_rows_for_test();
+        assert!(rows[0].ends_with("ab"), "no first line: {rows:?}");
+        assert_eq!(rows[1], "::: cd");
     }
 
     fn vi_with_hint(hint: &'static str) -> Reedline {
@@ -9836,8 +10001,10 @@ mod tests {
     /// What one repaint writes to the terminal.
     fn repaint_output(rl: &mut Reedline) -> String {
         rl.painter = Painter::new(W::capture());
+        // Sized, as a terminal is: only the rows that fit on it are drawn.
+        rl.painter.handle_resize(80, 24);
         rl.painter.force_prompt_anchored_for_test(0);
-        rl.repaint(&DefaultPrompt::default()).unwrap();
+        rl.repaint(&short_prompt()).unwrap();
         String::from_utf8_lossy(rl.painter.captured_for_test()).into_owned()
     }
 
