@@ -3627,8 +3627,11 @@ fn a_keystroke_sends_the_grapheme_typed_and_nothing_around_it() {
 #[case::a_message_above_the_prompt(|s: &mut Session| s.commit(&["msg"]))]
 #[case::a_resize(|s: &mut Session| s.painter.handle_resize(20, 4))]
 #[case::a_host_that_took_the_terminal(|s: &mut Session| s.painter.invalidate_prompt_start_row())]
+// As `Painter::clear_screen` does it, which then asks the terminal for its
+// size, and a test has none to ask.
 #[case::a_cleared_screen(|s: &mut Session| {
-    s.painter.clear_screen().expect("the clear failed");
+    let cleared = s.painter.stdout.queue(Clear(ClearType::All));
+    cleared.and_then(|out| out.flush()).expect("the clear failed");
     s.screen.sync(s.painter.stdout.captured());
 })]
 #[case::a_new_prompt(|s: &mut Session| {
