@@ -545,19 +545,37 @@ rows), only on a paint with an active menu. From that frame:
 | `menu_room_below_status()`, `reserved_status_rows()` | from the two above | from the two above |
 | `prompt_height` (`remaining_lines_real()`) | this paint's | the paint before's |
 | `screen_width()`, `screen_height()` | the same | the same |
+| `kept_menu_rows(min)`, where the block leaves no row | `kept_menu_rows` of the layout | `remaining_lines()`, capped at `min` |
+
+The last row was `remaining_lines()` for both until 2026-12-03, which
+counts from the anchor the paint before left. Below a buffer that fills
+the screen the IDE menu was told every row it needs while `put_menu`
+drew it on half the screen, and the selection walked off the rows drawn.
+`available_lines` in `menu_functions.rs` now asks
+`Painter::kept_menu_rows`, and `put_menu` takes its minimum from the same
+function. `the_selection_stays_on_the_rows_drawn_below_a_buffer_that_fills_the_screen`.
+
+A menu that turns visible in its update (the first answer of a
+completer) was told the cursor of a prompt with the indicator it then
+replaces, and the IDE menu moved its box by the difference one paint
+later, under both painters. The engine now works the cursor out again
+under the menu's indicator and has the menu place itself once more, in
+both painters: the fix is in `buffer_paint`, which they share, and a
+fix for the frame alone broke 39 parity tests. The second update costs
+no completer call, since each menu takes its event on the first.
+`a_menu_opened_on_the_last_row_scrolls_into_view_through_both_painters`
+holds the two paints equal. The status room of that one paint is still
+from the first measure, which is off only if the menu's indicator
+changes where the line wraps.
 
 Still not the frame's:
 
-- `remaining_lines()` counts from the anchor the paint before left, in
-  both painters. No layout knows the anchor. `available_lines` in
-  `menu_functions.rs` falls back to it when nothing is left below the
-  block, where the layout hands the menu its minimum.
-- The list menu sizes its pages from `screen_height() - 2`, whatever the
-  buffer takes. Its own arithmetic, not a question to the painter.
-- A menu that turns visible in its update (the first answer of a
-  completer) was measured with the prompt's own indicator. One paint
-  later the indicator is the menu's. The IDE menu moves its box by the
-  difference on that second paint, under both painters.
+- The description menu sizes its description from `remaining_lines()`,
+  the rows below the anchor the paint before left, and the list menu
+  its pages from `screen_height() - 2`, whatever the buffer takes. Both
+  are the menus' own arithmetic under both painters. Asking for the
+  rows after the scroll instead would change how they open near the
+  bottom of the screen, so it is a change to the menus, for `main`.
 - A paint without an active menu still gets its status room from
   `required_lines`, see "Open".
 
