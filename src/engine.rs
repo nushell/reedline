@@ -3751,7 +3751,8 @@ impl Reedline {
             if menu.is_active() {
                 // A menu still waiting on its first answer stays off screen, so a Tab
                 // resolving to one suggestion never draws a menu it takes away again.
-                if menu.is_visible() {
+                let was_visible = menu.is_visible();
+                if was_visible {
                     lines.prompt_indicator = menu.indicator().to_owned().into();
                 }
                 // If the menu requires the cursor position, update it (ide menu)
@@ -3770,10 +3771,38 @@ impl Reedline {
                 // so ask again: the painter picks the menu to draw below, and an
                 // indicator saying otherwise would draw its rows under the ordinary
                 // prompt. Reading it twice is the price of the loop: the indicator sets
-                // the prompt width that positions the cursor, which the update consumes,
-                // so on the frame a menu opens that width lags by one paint.
+                // the prompt width that positions the cursor, which the update consumes.
                 if menu.is_visible() {
                     lines.prompt_indicator = menu.indicator().to_owned().into();
+                    // A menu that turned visible in that update was told the cursor
+                    // of a prompt with the indicator it replaces. The cursor is
+                    // worked out again with its own, and the menu places itself
+                    // once more: its event is spent, so nothing is asked of the
+                    // completer twice. Otherwise a menu that hangs from the
+                    // cursor, as the IDE menu does, opens where the cursor was and
+                    // moves by the difference on the next paint.
+                    if !was_visible {
+                        let cursor_pos = match block_under_menu {
+                            Some(_) => {
+                                self.painter
+                                    .measure_block_under_menu(
+                                        prompt,
+                                        &lines,
+                                        None,
+                                        use_ansi_coloring,
+                                    )
+                                    .cursor
+                            }
+                            None => lines.cursor_pos(screen_width),
+                        };
+                        menu.set_cursor_pos(cursor_pos);
+                        menu.update_working_details(
+                            &mut self.editor,
+                            self.completer.as_mut(),
+                            self.history.as_ref(),
+                            &self.painter,
+                        );
+                    }
                 }
             }
         }

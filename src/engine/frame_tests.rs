@@ -1411,9 +1411,11 @@ fn at_the_bottom(rl: &mut Reedline, height: u16) {
 }
 
 /// A menu opened with the prompt on the last row: the screen scrolls far
-/// enough for the rows the menu needs, and painting again scrolls no
-/// further. (The IDE menu moves its box on the second paint, by the width
-/// of the indicator it had not drawn when it placed the first.)
+/// enough for the rows the menu needs, and painting again changes
+/// nothing. The IDE menu used to move its box on the second paint, by the
+/// width of the indicator it had not drawn when it placed the first: a
+/// menu that turns visible in its update is told the cursor again, under
+/// its own indicator.
 #[rstest]
 fn a_menu_opened_on_the_last_row_scrolls_into_view_through_both_painters(
     #[values(
@@ -1433,7 +1435,7 @@ fn a_menu_opened_on_the_last_row_scrolls_into_view_through_both_painters(
     });
 
     assert_eq!(frame, streaming);
-    assert_eq!(frame[0].1, frame[1].1);
+    assert_eq!(frame[0], frame[1]);
     let (rows, cursor) = &frame[0];
     assert!(rows[usize::from(cursor.1)].ends_with("wx"));
     assert_ne!(rows[usize::from(cursor.1) + 1], "");
