@@ -1052,23 +1052,26 @@ depends on what was written before it.
 
 ## Open
 
-- **A window resized faster than the prompt repaints leaves copies of
-  the prompt above it.** Reported on 2026-12-03 with a buffer that wraps
-  over four rows. Both painters do it, the frame more: in tmux, 24 width
-  steps 0.15 s apart leave one stale row under the streaming painter and
-  several under the frame, and nothing at 0.3 s or slower. What is known:
-  the anchor after a resize is the cursor row the terminal reports less
-  the cursor's row in the new layout, which holds only while the
-  terminal's reflow gives the rows the layout does. tmux hands the pty
-  its new size up to 250 ms late (`terminal::size()` still read 91
-  columns on a screen of 88), so a paint lands on a width it was not
-  laid out for, and the next reflow joins rows the layout does not.
-  tmux also reflows the blank end of a row that once held the padded
-  footer, which the streaming painter's clear from the cursor down
-  frees and the frame's clear per row does not. Tried without effect:
-  taking the size from the terminal in `handle_resize`, and writing a
-  wrapped row without the move after its first cell. Not yet known:
-  which of this a terminal other than tmux shares.
+- **A window resized faster than the prompt repaints left copies of the
+  prompt above it.** Reported on 2026-12-03 in rio under niri, which
+  animates the width, with a buffer wrapped over four rows. Both
+  painters did it. The anchor after a resize is the cursor row the
+  terminal reports less the cursor's row in the new layout. A resize
+  event carries the size at its signal, so a paint was laid out for a
+  width the terminal had left, its cursor went on the row of that
+  layout, and the next event took the row for one of its own layout.
+  Fixed for a terminal that says its size truthfully: `handle_resize`
+  takes the size from the terminal (`W::size`) and reads it again after
+  the cursor answered, and `Reedline::repaint` starts with
+  `Painter::catch_up_with_terminal`, for a paint that comes before the
+  event. `a_resize_event_behind_the_terminal_does_not_move_the_block`
+  fails with the copy above the prompt when the terminal's answer is
+  taken away. Not checked in rio: the sandbox has no display.
+  Still there in tmux at 24 width steps 0.15 s apart, clean at 0.3 s:
+  tmux hands the pty its new size up to 250 ms late (`terminal::size()`
+  read 91 columns on a screen of 88), which nothing here can see past.
+  What is left everywhere is a resize between the size read and the
+  terminal taking the paint.
 - **The frame places the cursor by its own column count.** `write_frame`
   ends with a `MoveTo` to the column the layout worked out. The streaming
   painter leaves the cursor where the terminal put it after printing, or
