@@ -974,10 +974,20 @@ impl Painter {
     ///
     /// If you want the number of empty lines below the prompt,
     /// use [`Painter::remaining_lines_real`] instead.
+    ///
+    /// For a frame paint the rows below the block above the menu once the
+    /// prompt is scrolled to the top, as
+    /// [`Painter::remaining_lines_after_scroll`] has them: the paint makes
+    /// that room, so a menu sized by this is the same wherever on the
+    /// screen the prompt is, and does not go by the prompt's row.
     pub fn remaining_lines(&self) -> u16 {
-        self.screen_height()
-            .saturating_sub(self.prompt_start_row.last_known_row())
-            .saturating_sub(self.reserved_status_rows())
+        let rows = match self.block_under_menu {
+            Some(_) => self.remaining_lines_after_scroll(),
+            None => self
+                .screen_height()
+                .saturating_sub(self.prompt_start_row.last_known_row()),
+        };
+        rows.saturating_sub(self.reserved_status_rows())
     }
 
     /// Computes layout values shared between rendering and snapshot creation.
