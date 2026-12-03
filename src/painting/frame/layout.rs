@@ -3,7 +3,7 @@
 
 use super::{
     builder::Builder,
-    grid::{Aside, Frame, MenuArea, Position, Row, Source},
+    grid::{Aside, Frame, MenuArea, Placement, Position, Row, Source},
 };
 use crate::painting::utils::fit_status_rows;
 use unicode_segmentation::UnicodeSegmentation;
@@ -318,7 +318,7 @@ impl MenuSlot<'_> {
 /// has on, a style it leaves on stays inside it, and a tab counts from its
 /// own first column. Text wider than `width` wraps, and what then runs past
 /// `rows` is cut.
-fn sub_frame(text: &str, source: Source, width: u16, rows: u16) -> Vec<Row> {
+pub(super) fn sub_frame(text: &str, source: Source, width: u16, rows: u16) -> Vec<Row> {
     if text.is_empty() {
         return Vec::new();
     }
@@ -359,11 +359,13 @@ fn put_menu(frame: &mut Frame, menu: MenuSlot<'_>, width: u16, height: u16) {
     if rows.len() < booked {
         rows.resize_with(booked, Row::default);
     }
-    frame.rows.extend(rows);
+    // Every menu that draws itself as text is a block: it places itself
+    // inside rows as wide as the screen.
+    let area = frame.place(rows, (width, Source::Menu), Placement::Block(first), width);
     frame.menu = Some(MenuArea {
-        rows: first..frame.height(),
-        column: 0,
-        width,
+        rows: area.rows,
+        column: area.column,
+        width: area.width,
         asked,
         min,
     });
@@ -417,14 +419,16 @@ fn put_right_prompt(
         return;
     };
     let needed: u16 = cells.iter().map(|cell| cell.width).sum();
-    row.aside = width
+    let column = width
         .checked_sub(needed)
-        .filter(|column| needed > 0 && row.width() <= *column)
-        .map(|column| Aside {
+        .filter(|column| needed > 0 && row.width() <= *column);
+    if let Some(column) = column {
+        row.asides.push(Aside {
             column,
             after,
             cells,
         });
+    }
 }
 
 /// Where the layout is in the buffer, to give each cell the index of its

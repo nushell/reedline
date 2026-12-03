@@ -1,7 +1,7 @@
 //! A [`Frame`] as text, to see what each of its cells is: for tests, and
 //! for a `dbg!` while working on the layout. Nothing draws it.
 
-use super::grid::{Cell, Frame, Row, Source};
+use super::grid::{Cell, Frame, Row, Source, Stretch};
 #[cfg(test)]
 use super::style::CellStyle;
 
@@ -44,8 +44,10 @@ impl Frame {
     /// grapheme on both its columns: `P` prompt, `I` indicator, `C`
     /// continuation, `B` buffer, `H` hint, `S` status line, `F` footer,
     /// `R` right prompt, `N` menu, and `.` for a column no cell covers,
-    /// which is the gap before the right prompt. Past the last cell of a
-    /// row there is nothing, and the line ends.
+    /// which is the gap before the right prompt or before a sub-frame at
+    /// a column. Past the last cell of a row there is nothing, and the
+    /// line ends. The row is what shows: where a sub-frame is over text,
+    /// the map has the sub-frame, see `Row::shown`.
     ///
     /// A cell of no width takes no column, so it is on a line of its own,
     /// under the column the next cell starts on: `^` an escape that is kept
@@ -82,7 +84,7 @@ impl Frame {
 #[cfg(test)]
 impl Frame {
     /// The frame as text with the style of its cells, a line per row: the
-    /// row as drawn, and a tag in braces wherever the style changes.
+    /// row as it shows, and a tag in braces wherever the style changes.
     ///
     /// ```text
     ///  0 |{92}~ {92 96}> {}ls {1;31 4}-l    {35}12:00|
@@ -109,18 +111,16 @@ impl Frame {
                 }
                 line.push_str(text);
             };
-            let drawn = |cell: &&Cell| cell.width > 0;
-            for cell in row.cells.iter().filter(drawn) {
-                put(&cell.grapheme, cell.style.tag());
-            }
-            if let Some(aside) = &row.aside {
-                let gap = usize::from(aside.column.saturating_sub(row.width()));
+            let mut column = 0;
+            for stretch in row.shown_from_the_left() {
+                let gap = usize::from(stretch.column.saturating_sub(column));
                 if gap > 0 {
                     put(&" ".repeat(gap), String::new());
                 }
-                for cell in aside.cells.iter().filter(drawn) {
+                for cell in stretch.cells.iter().filter(|cell| cell.width > 0) {
                     put(&cell.grapheme, cell.style.tag());
                 }
+                column = stretch.end();
             }
             line.push('|');
             line
@@ -234,17 +234,24 @@ impl RegionLines {
 }
 
 impl Row {
+    /// The stretches the row shows as, see [`Row::shown`], in the order
+    /// they are on screen.
+    fn shown_from_the_left(&self) -> Vec<Stretch> {
+        let mut stretches = self.shown();
+        // Stable: a stretch of cells of no width stays before the one that
+        // starts on its column.
+        stretches.sort_by_key(|stretch| stretch.column);
+        stretches
+    }
+
     /// The lines of this row in [`Frame::region_map`], without the frame
     /// around them: the text, the sources, then one line for each cell of
     /// no width that sits before the same column as another.
     fn region_lines(&self) -> Vec<String> {
         let mut lines = RegionLines::default();
-        for cell in &self.cells {
-            lines.put(cell);
-        }
-        if let Some(aside) = &self.aside {
-            lines.skip_to(usize::from(aside.column));
-            for cell in &aside.cells {
+        for stretch in self.shown_from_the_left() {
+            lines.skip_to(usize::from(stretch.column));
+            for cell in &stretch.cells {
                 lines.put(cell);
             }
         }

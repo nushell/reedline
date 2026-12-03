@@ -113,27 +113,88 @@ pub(super) struct Cell {
     pub(super) style: CellStyle,
 }
 
-/// Cells a row draws apart from the others, up against the right margin:
-/// the right prompt.
+/// A run of cells a row draws apart from its own, from a column of its
+/// own: the right prompt up against the right margin, or one row of a
+/// sub-frame placed at a column, as a menu that hangs under the cursor.
 ///
 /// ```text
-/// > ls -l            12:00
-/// cells    the gap   aside
+/// > ls -l            12:00         > ls --color=auto -l
+/// cells    the gap   aside              item1  item2
+///                                  gap  aside
 /// ```
 ///
-/// No cell covers the gap between the two, so a click there is past the
-/// end of the row's text, as it is on a row without an aside. A row has
-/// one only while its other cells end at or before `column`.
+/// No cell covers a gap between the row's cells and an aside, so a click
+/// there is past the end of the row's text, as it is on a row without one.
+///
+/// An aside is drawn over the row. Where its columns are also columns of
+/// the row's own cells, or of an aside put on the row before it, it is the
+/// aside that shows and that a click finds, and what is under it is not
+/// written. The cells under it stay where they are in [`Row::cells`], so
+/// the row is as wide as it was and a click past its end means what it
+/// did. [`Row::shown`] is the row as it shows.
+///
+/// The right prompt is the one aside that is never over anything: the
+/// layout puts it only on a row whose cells end at or before its column.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Aside {
     /// The column the first of its cells starts on.
     pub(super) column: u16,
-    /// How many of the row's [`Row::cells`] are written before these: the
-    /// prompt's. The right prompt is part of the prompt, and whatever says
-    /// that the input starts has to come after it.
+    /// How many of the row's [`Row::cells`] are written before these. For
+    /// the right prompt the prompt's: it is part of the prompt, and
+    /// whatever says that the input starts has to come after it. For a
+    /// sub-frame all of them.
     pub(super) after: usize,
-    /// Its cells from left to right, the last of them ending on the margin.
+    /// Its cells from left to right.
     pub(super) cells: Vec<Cell>,
+}
+
+/// A stretch of a row as it shows: cells next to each other from `column`,
+/// all of them the row's own or all of one [`Aside`]. See [`Row::shown`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Stretch {
+    /// The column its first cell starts on.
+    pub(super) column: u16,
+    /// Its cells, as they are drawn. Not always cells of the row: where an
+    /// aside covers one half of a wide grapheme, the other half is a blank
+    /// here.
+    pub(super) cells: Vec<Cell>,
+    /// Which of [`Row::asides`] it is of, `None` for the row's own cells.
+    pub(super) aside: Option<usize>,
+    /// For the row's own cells, the slot of the first one in it.
+    pub(super) slot: usize,
+}
+
+impl Stretch {
+    /// The column after its last cell.
+    pub(super) fn end(&self) -> u16 {
+        self.cells
+            .iter()
+            .fold(self.column, |end, cell| end.saturating_add(cell.width))
+    }
+}
+
+/// Where [`Frame::place`] puts a sub-frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Placement {
+    /// On rows of its own from this row down, as wide as the screen, in
+    /// place of whatever the frame had from there: the rows of a menu
+    /// below the buffer.
+    Block(u16),
+    /// With its first cell at this place, as wide as it is, over whatever
+    /// the rows it reaches hold: a menu hanging under the cursor. Moved
+    /// left as far as it takes to end on the right margin.
+    Anchored(Position),
+}
+
+/// The rectangle of a frame a sub-frame was placed in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Rectangle {
+    /// The rows of the frame it takes.
+    pub(super) rows: Range<u16>,
+    /// The column it starts on.
+    pub(super) column: u16,
+    /// Columns it takes.
+    pub(super) width: u16,
 }
 
 impl Aside {
@@ -195,6 +256,36 @@ impl MenuArea {
     }
 }
 
+/// `cells` as a run exactly `width` columns wide: cut where it is wider,
+/// with a blank for the half of a wide grapheme the cut leaves, and filled
+/// up with blanks tagged `fill`, in the default style, where it is short.
+fn fit(cells: Vec<Cell>, width: u16, fill: Source) -> Vec<Cell> {
+    let blank = |source| Cell {
+        grapheme: String::from(" "),
+        width: 1,
+        source,
+        style: CellStyle::default(),
+    };
+    let mut run = Vec::with_capacity(cells.len());
+    let mut column = 0u16;
+    for cell in cells {
+        let end = column.saturating_add(cell.width);
+        if end > width {
+            // What is left of the width is less than this cell takes.
+            run.extend((column..width).map(|_| Cell {
+                style: cell.style.clone(),
+                ..blank(cell.source)
+            }));
+            column = width;
+            break;
+        }
+        column = end;
+        run.push(cell);
+    }
+    run.extend((column..width).map(|_| blank(fill)));
+    run
+}
+
 /// One screen row: its cells from left to right.
 ///
 /// Wrapping has already happened when a row is built, so a row is never
@@ -202,13 +293,15 @@ impl MenuArea {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct Row {
     pub(super) cells: Vec<Cell>,
-    /// The right prompt, on the row that has it. See [`Aside`].
-    pub(super) aside: Option<Aside>,
+    /// What the row draws apart from its cells and over them, in the order
+    /// it was put: a later one is over an earlier. See [`Aside`].
+    pub(super) asides: Vec<Aside>,
 }
 
 impl Row {
     /// Columns the cells of this row take from the left edge: every cell's
-    /// width, added up. An [`Aside`] is not among them.
+    /// width, added up. An [`Aside`] is not among them, nor does one over
+    /// the cells take any away.
     pub(super) fn width(&self) -> u16 {
         self.column_of(self.cells.len())
     }
@@ -228,7 +321,9 @@ impl Row {
     /// Found by adding up widths, since `column` is no slot: an escape is a
     /// cell of no width, which no column finds, and a wide cell answers for
     /// each column it covers. The cells of an [`Aside`] are looked through
-    /// from its own column, so the gap before it finds nothing.
+    /// from its own column, so the gap before it finds nothing, and before
+    /// the row's own, the last one put first: an aside is drawn over what
+    /// was there.
     pub(super) fn source_at(&self, column: u16) -> Option<Source> {
         let within = |cells: &[Cell], mut start: u16| {
             cells.iter().find_map(|cell| {
@@ -238,11 +333,106 @@ impl Row {
                 found
             })
         };
-        within(&self.cells, 0).or_else(|| {
-            self.aside
-                .as_ref()
-                .and_then(|aside| within(&aside.cells, aside.column))
-        })
+        self.asides
+            .iter()
+            .rev()
+            .find_map(|aside| within(&aside.cells, aside.column))
+            .or_else(|| within(&self.cells, 0))
+    }
+
+    /// The row as it shows, in stretches of cells: the row's own where no
+    /// aside is over them, and each aside where no later one is over it.
+    /// The row's own first, from the left, then each aside's.
+    ///
+    /// ```text
+    /// cells    a b c d e f g h      an aside of 3 cells on column 2
+    /// shown    a b . . . f g h      own, from column 0 and from column 5
+    ///              X Y Z            the aside, from column 2
+    /// ```
+    ///
+    /// What is under an aside is not in any stretch: it is not written, so
+    /// nothing is drawn twice and no style of the covered text is sent. A
+    /// wide grapheme with one column under an aside cannot be drawn by
+    /// half, so its other column is a blank in its style. A cell of no
+    /// width goes with the cell before it: an escape or a mark kept in
+    /// covered text is not sent.
+    ///
+    /// The row's own cells are also cut where an aside is to be written,
+    /// at the slot [`Aside::after`], so that a stretch is written whole.
+    pub(super) fn shown(&self) -> Vec<Stretch> {
+        let layers = || {
+            std::iter::once((None, 0, self.cells.as_slice())).chain(
+                self.asides
+                    .iter()
+                    .enumerate()
+                    .map(|(index, aside)| (Some(index), aside.column, aside.cells.as_slice())),
+            )
+        };
+        // Which layer shows on each column: the last one that reaches it.
+        let mut owner: Vec<Option<Option<usize>>> = Vec::new();
+        for (layer, start, cells) in layers() {
+            let width: u16 = cells.iter().map(|cell| cell.width).sum();
+            let end = usize::from(start.saturating_add(width));
+            if owner.len() < end {
+                owner.resize(end, None);
+            }
+            for column in &mut owner[usize::from(start).min(end)..end] {
+                *column = Some(layer);
+            }
+        }
+        let shows = |layer: Option<usize>, column: u16| {
+            owner
+                .get(usize::from(column))
+                .is_none_or(|owner| owner.is_none_or(|owner| owner == layer))
+        };
+
+        let mut stretches: Vec<Stretch> = Vec::new();
+        for (layer, start, cells) in layers() {
+            let first = stretches.len();
+            let mut column = start;
+            // Whether the cell before this one shows whole, for the cells
+            // of no width after it. Those before the first cell show.
+            let mut whole = true;
+            let put = |stretches: &mut Vec<Stretch>, at: u16, slot: usize, cell: Cell| {
+                let cut = layer.is_none() && self.asides.iter().any(|aside| aside.after == slot);
+                // Only onto a stretch of this layer, and one that ends here.
+                let goes_on = stretches.len() > first && !cut;
+                match stretches.last_mut() {
+                    Some(open) if goes_on && open.end() == at => open.cells.push(cell),
+                    _ => stretches.push(Stretch {
+                        column: at,
+                        cells: vec![cell],
+                        aside: layer,
+                        slot,
+                    }),
+                }
+            };
+            for (slot, cell) in cells.iter().enumerate() {
+                if cell.width == 0 {
+                    if whole {
+                        put(&mut stretches, column, slot, cell.clone());
+                    }
+                    continue;
+                }
+                let columns = column..column.saturating_add(cell.width);
+                let mine = columns.clone().filter(|at| shows(layer, *at)).count();
+                whole = mine == usize::from(cell.width);
+                if whole {
+                    put(&mut stretches, column, slot, cell.clone());
+                } else {
+                    for at in columns.filter(|at| shows(layer, *at)) {
+                        let blank = Cell {
+                            grapheme: String::from(" "),
+                            width: 1,
+                            ..cell.clone()
+                        };
+                        put(&mut stretches, at, slot, blank);
+                    }
+                }
+                column = column.saturating_add(cell.width);
+            }
+        }
+        stretches
     }
 
     /// What `column` points at on this row: the cell drawn there, or past
@@ -326,10 +516,77 @@ impl Frame {
         self.prompt_rows
     }
 
+    /// Draw the rows of a sub-frame, `rows`, into the frame where
+    /// `placement` says, and return the rectangle it takes.
+    ///
+    /// A sub-frame is `width` columns wide, laid out apart from the frame,
+    /// so its cells hold its own styles and none of the frame's. It goes in
+    /// as a run of cells per row:
+    ///
+    /// - As a [`Placement::Block`], on rows of its own. They are the cells
+    ///   of those rows and take the place of every row the frame had from
+    ///   there down. The rectangle is as wide as the screen.
+    /// - As a [`Placement::Anchored`], as an [`Aside`] on each row it
+    ///   reaches, over what the row holds. Rows the frame does not have
+    ///   yet are opened. Each run is made `width` columns wide with blanks
+    ///   tagged `fill`, so the rectangle is whole and nothing of the row
+    ///   shows through a short line of it.
+    ///
+    /// An anchored sub-frame that would run past the right margin of a
+    /// screen `screen_width` columns wide is moved left until it ends on
+    /// the margin, as the IDE menu moves its box. One wider than the screen
+    /// starts on column 0 and is cut at the margin.
+    pub(super) fn place(
+        &mut self,
+        rows: Vec<Row>,
+        (width, fill): (u16, Source),
+        placement: Placement,
+        screen_width: u16,
+    ) -> Rectangle {
+        let height = u16::try_from(rows.len()).unwrap_or(u16::MAX);
+        match placement {
+            Placement::Block(first) => {
+                self.rows.resize_with(usize::from(first), Row::default);
+                self.rows.extend(rows);
+                Rectangle {
+                    rows: first..first.saturating_add(height),
+                    column: 0,
+                    width: screen_width,
+                }
+            }
+            Placement::Anchored(at) => {
+                let width = width.min(screen_width);
+                let column = at.col.min(screen_width - width);
+                let last = usize::from(at.row) + rows.len();
+                if self.rows.len() < last {
+                    self.rows.resize_with(last, Row::default);
+                }
+                for (row, drawn) in self.rows[usize::from(at.row)..].iter_mut().zip(rows) {
+                    let after = row.cells.len();
+                    row.asides.push(Aside {
+                        column,
+                        after,
+                        cells: fit(drawn.cells, width, fill),
+                    });
+                }
+                Rectangle {
+                    rows: at.row..at.row.saturating_add(height),
+                    column,
+                    width,
+                }
+            }
+        }
+    }
+
     /// The right prompt, when the layout found room for it.
     pub(crate) fn right_prompt(&self) -> Option<RightPrompt> {
         self.rows.iter().zip(0u16..).find_map(|(row, number)| {
-            let aside = row.aside.as_ref()?;
+            let aside = row.asides.iter().find(|aside| {
+                aside
+                    .cells
+                    .iter()
+                    .any(|cell| cell.source == Source::RightPrompt)
+            })?;
             Some(RightPrompt {
                 at: Position {
                     row: number,

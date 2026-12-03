@@ -9,6 +9,7 @@ mod grid;
 mod layout;
 mod map;
 mod menu;
+mod place;
 mod style;
 mod token;
 mod write;

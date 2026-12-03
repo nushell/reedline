@@ -811,7 +811,7 @@ fn the_input_mark_follows_a_prompt_of_several_rows(
     assert_eq!(frame.region_map(), region_map_of(expected));
     let row = usize::from(on_last_line);
     assert_eq!(
-        frame.rows[row].aside.as_ref().map(|aside| aside.after),
+        frame.rows[row].asides.first().map(|aside| aside.after),
         Some(frame.rows[row].cells.len() - if on_last_line { 3 } else { 0 })
     );
 }

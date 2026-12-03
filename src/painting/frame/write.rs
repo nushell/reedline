@@ -1,4 +1,4 @@
-use super::grid::{Cell, Frame};
+use super::grid::{Cell, Frame, Row};
 use super::style::CellStyle;
 use std::io::{Result, Write};
 use std::ops::Range;
@@ -41,10 +41,8 @@ pub(crate) fn make_room(anchor: u16, visible: u16, height: u16) -> Room {
 /// A row that fills the width is not cleared to its end: the terminal's
 /// cursor still sits on its last cell, and the clear would erase it.
 ///
-/// A row with an [`Aside`](super::grid::Aside), the right prompt, is not
-/// written left to right: the aside goes out after the cells of the prompt
-/// and before the rest of the row, each of the two from a move to its own
-/// column.
+/// A row with an [`Aside`](super::grid::Aside), as the right prompt is one,
+/// is not written left to right, see [`write_row_with_asides`].
 ///
 /// Every cell is drawn in the style it holds, see [`Styled`]. The terminal
 /// has to be in the default style when this starts, which the reset a
@@ -73,37 +71,15 @@ pub(crate) fn write_frame(
         let screen_row = anchor + i;
         out.queue(MoveTo(0, screen_row))?;
         let row = &frame.rows[(top + i) as usize];
-        let mut styled = Styled::default();
-        match &row.aside {
-            None => {
-                styled.put(&row.cells);
-                out.queue(Print(styled.take_plain()))?;
-                if row.width() < width {
-                    out.queue(Clear(ClearType::UntilNewLine))?;
-                }
+        if row.asides.is_empty() {
+            let mut styled = Styled::default();
+            styled.put(&row.cells);
+            out.queue(Print(styled.take_plain()))?;
+            if row.width() < width {
+                out.queue(Clear(ClearType::UntilNewLine))?;
             }
-            Some(aside) => {
-                // The prompt's cells, the aside on its own columns, then
-                // back for the rest of the row.
-                let (prompt, rest) = row.cells.split_at(aside.after.min(row.cells.len()));
-                // A move changes no style, so the prompt's is ended only
-                // by the first cell of the aside that is drawn in another.
-                styled.put(prompt);
-                out.queue(Print(styled.take()))?
-                    .queue(MoveTo(aside.column, screen_row))?;
-                styled.put(&aside.cells);
-                out.queue(Print(styled.take_plain()))?
-                    .queue(MoveTo(row.column_of(aside.after), screen_row))?;
-                styled.put(rest);
-                out.queue(Print(styled.take_plain()))?;
-                // Clearing to the end of the row would take the aside
-                // along, so only the gap before it is erased, by as many
-                // cells as it has. The cursor stays where the row ended.
-                let gap = aside.column.saturating_sub(row.width());
-                if gap > 0 {
-                    out.queue(Print(format!("\x1b[{gap}X")))?;
-                }
-            }
+        } else {
+            write_row_with_asides(row, screen_row, width, out)?;
         }
     }
 
@@ -117,6 +93,91 @@ pub(crate) fn write_frame(
         frame.cursor.col,
         anchor.saturating_add(frame.cursor.row).saturating_sub(top),
     ))?;
+    Ok(())
+}
+
+/// Draw `row`, which has asides, on screen row `screen_row`, from the
+/// cursor on its first column, on a screen `width` columns wide.
+///
+/// The row is written in the stretches it shows as, see [`Row::shown`],
+/// each from a move to its own column unless the cursor is there already.
+/// What an aside covers is not written at all.
+///
+/// ```text
+/// > ls -l            12:00        prompt, right prompt, buffer
+/// 1 1 3 3 3   gap    2 2 2 2 2    the order written
+/// ```
+///
+/// The row's own cells go out in their order, and an aside before the
+/// first of them it is not after, see `Aside::after`. For the right
+/// prompt that is between the prompt and the buffer, which the semantic
+/// marks need: the mark that the input starts has to follow all of the
+/// prompt, and reach the terminal with the cursor on the buffer's first
+/// column. A sub-frame is written after all of the row's own cells.
+///
+/// A move changes no style, so a style the row's own cells are in holds
+/// across one, and is ended only by the first cell drawn in another. An
+/// aside ends in the default style.
+///
+/// What no stretch covers is erased last, in the default style: a gap by
+/// as many cells as it has (`ECH`), since clearing to the end of the row
+/// would take along what is written right of it, and the rest of the row
+/// from the last column covered.
+fn write_row_with_asides(
+    row: &Row,
+    screen_row: u16,
+    width: u16,
+    out: &mut impl Write,
+) -> Result<()> {
+    let mut stretches = row.shown();
+    // An aside before the row's own cells it is not after, in the order
+    // the asides were put. Stable, so the stretches of one stay in order.
+    stretches.sort_by_key(|stretch| match stretch.aside {
+        Some(index) => (row.asides[index].after, 0, index),
+        None => (stretch.slot, 1, 0),
+    });
+
+    let mut styled = Styled::default();
+    // The column the terminal's cursor is on. None once a stretch ended on
+    // the margin, where the terminal still owes its wrap.
+    let mut cursor = Some(0);
+    for stretch in &stretches {
+        if cursor != Some(stretch.column) {
+            out.queue(MoveTo(stretch.column, screen_row))?;
+        }
+        styled.put(&stretch.cells);
+        out.queue(Print(match stretch.aside {
+            Some(_) => styled.take_plain(),
+            None => styled.take(),
+        }))?;
+        cursor = Some(stretch.end()).filter(|end| *end < width);
+    }
+    out.queue(Print(styled.take_plain()))?;
+
+    // What is covered, from the left, and the columns between.
+    let mut covered: Vec<(u16, u16)> = stretches
+        .iter()
+        .map(|stretch| (stretch.column, stretch.end()))
+        .filter(|(start, end)| start < end)
+        .collect();
+    covered.sort_unstable();
+    let mut reached = 0;
+    for (start, end) in covered {
+        if start > reached {
+            if cursor != Some(reached) {
+                out.queue(MoveTo(reached, screen_row))?;
+            }
+            out.queue(Print(format!("\x1b[{}X", start - reached)))?;
+            cursor = Some(reached);
+        }
+        reached = reached.max(end);
+    }
+    if reached < width {
+        if cursor != Some(reached) {
+            out.queue(MoveTo(reached, screen_row))?;
+        }
+        out.queue(Clear(ClearType::UntilNewLine))?;
+    }
     Ok(())
 }
 

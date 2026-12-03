@@ -18,7 +18,10 @@ fn row(text: &str, first: Option<usize>) -> Row {
             style: CellStyle::default(),
         })
         .collect();
-    Row { cells, aside: None }
+    Row {
+        cells,
+        asides: Vec::new(),
+    }
 }
 
 /// `> ` as prompt, then `text` as buffer graphemes 0, 1, 2...
@@ -142,7 +145,7 @@ fn a_row_that_draws_nothing_is_hit_nowhere() {
     assert_eq!(Row::default().hit(0), None);
     let escapes = Row {
         cells: vec![mark(Source::Escape)],
-        aside: None,
+        asides: Vec::new(),
     };
     assert_eq!(escapes.hit(0), None);
 }
