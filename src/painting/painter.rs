@@ -143,6 +143,9 @@ pub struct W {
     /// Whether the last byte written was a `\r`, so a `\n` opening the next
     /// write is known to be the second half of a `\r\n`.
     after_cr: bool,
+    /// The size a test says the terminal has, see [`W::size`].
+    #[cfg(test)]
+    size: Option<(u16, u16)>,
 }
 
 /// Where the bytes of a [`W`] end up.
@@ -180,11 +183,36 @@ impl From<Output> for W {
         Self {
             output,
             after_cr: false,
+            #[cfg(test)]
+            size: None,
         }
     }
 }
 
 impl W {
+    /// The size the terminal has now, as `(columns, rows)`, or `None`
+    /// where it cannot say. A size without columns or rows is no answer.
+    ///
+    /// A test writer has no terminal to ask, and the one the tests were
+    /// started from is not it, so it answers only what
+    /// [`W::terminal_is_now`] told it.
+    pub(crate) fn size(&self) -> Option<(u16, u16)> {
+        #[cfg(test)]
+        let size = self.size;
+        #[cfg(not(test))]
+        let size = match &self.output {
+            Output::Terminal(_) => terminal::size().ok(),
+        };
+        size.filter(|(columns, rows)| *columns > 0 && *rows > 0)
+    }
+
+    /// Have [`W::size`] answer `size` from here on: the window was
+    /// resized, whatever the painter has heard of it.
+    #[cfg(test)]
+    pub(crate) fn terminal_is_now(&mut self, size: (u16, u16)) {
+        self.size = Some(size);
+    }
+
     /// Writer targeting the real terminal (buffered stderr).
     #[cfg_attr(test, allow(dead_code))]
     pub(crate) fn terminal() -> Self {
@@ -2114,9 +2142,38 @@ impl Painter {
         Ok(cursor_row)
     }
 
-    /// Updates prompt origin and offset to handle a screen resize event
+    /// Take the terminal's size where it is no longer the width the painter
+    /// holds, as [`Painter::handle_resize`] takes it, and say whether it
+    /// was. For the start of a paint, which may come before the event of a
+    /// resize is read, or between two of them.
+    ///
+    /// Only the width is compared: it is what the rows are laid out for,
+    /// and the height the painter holds may be one it measured, above what
+    /// the terminal reports.
+    pub(crate) fn catch_up_with_terminal(&mut self) -> bool {
+        match self.stdout.size() {
+            Some((width, height)) if width != self.terminal_size.0 => {
+                self.handle_resize(width, height);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Updates prompt origin and offset to handle a screen resize event.
+    ///
+    /// `width` and `height` are what the event reports, which is the size
+    /// at its signal. While a window is dragged or animated the terminal is
+    /// past that by the time the event is read, and the cursor row measured
+    /// below is the row at the size it has now. A block laid out for the
+    /// one and anchored by the other is drawn rows off: the cursor of that
+    /// paint is then on the row of the stale layout, and the next resize
+    /// takes it for the row of its own, which leaves the top of the block
+    /// behind above the prompt. So the size is the terminal's own where it
+    /// gives one, and is read again once the cursor has answered, since the
+    /// two belong together only when no resize came between them.
     pub(crate) fn handle_resize(&mut self, width: u16, height: u16) {
-        self.terminal_size = (width, height);
+        self.terminal_size = self.stdout.size().unwrap_or((width, height));
         // The terminal may have reflowed or cleared the marked row.
         self.remark_prompt();
         let term = var_os("TERM");
@@ -2137,8 +2194,16 @@ impl Painter {
         // paint takes this row as verified and never asks again, which leaves
         // this read as the only proof of the height until the next reported
         // size.
-        if let Ok(Some((_, cursor_row))) = self.measure_cursor_position() {
+        const ATTEMPTS: usize = 3;
+        for _ in 0..ATTEMPTS {
+            let Ok(Some((_, cursor_row))) = self.measure_cursor_position() else {
+                break;
+            };
             self.prompt_start_row = PromptStartRow::Resized { cursor_row };
+            match self.stdout.size() {
+                Some(size) if size.0 != self.terminal_size.0 => self.terminal_size = size,
+                _ => break,
+            }
         }
     }
 

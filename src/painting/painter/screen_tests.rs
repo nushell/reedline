@@ -1117,6 +1117,52 @@ fn after_a_resize_a_frame_taller_than_the_screen_scrolls_nothing() {
     assert_eq!(frame.1, (1, 2));
 }
 
+/// A window that is dragged is ahead of its events: the terminal has 10
+/// columns here while the event read first still says 12. The block is
+/// laid out for the terminal's width, not the event's. Drawn for 12 it
+/// would leave the cursor on the second row, the event for 10 would take
+/// that for the third row of its own layout, and the block would be drawn
+/// a row up, over the output.
+#[test]
+fn a_resize_event_behind_the_terminal_does_not_move_the_block() {
+    let prompt = FixedPrompt::new("> ", "");
+    let text = "abcdefghijklmnopqrst";
+
+    let [streaming, frame] = both_painters(&["out"], (10, 6), &|s| {
+        // As the terminal reflowed it for 10 columns.
+        s.host_output(b"> abcdefghijklmnopqrst");
+        s.painter.stdout.terminal_is_now((10, 6));
+        s.painter.handle_resize(12, 6);
+        s.paint(&prompt, text, "");
+        s.painter.handle_resize(10, 6);
+        s.paint(&prompt, text, "");
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame.0, ["out", "> abcdefgh", "ijklmnopqr", "st"]);
+    assert_eq!(frame.1, (2, 3));
+}
+
+/// A paint may come before any event of a resize is read. The painter
+/// then takes the terminal's width itself, and anchors by the cursor as
+/// after an event. A terminal that gives no size changes nothing.
+#[test]
+fn a_paint_catches_up_with_a_terminal_whose_width_changed() {
+    let mut s = Session::after_output(12, 6, &["out"]);
+    assert!(!s.painter.catch_up_with_terminal());
+
+    s.painter.stdout.terminal_is_now((12, 6));
+    assert!(!s.painter.catch_up_with_terminal());
+
+    s.painter.stdout.terminal_is_now((10, 6));
+    assert!(s.painter.catch_up_with_terminal());
+    assert_eq!(s.painter.screen_width(), 10);
+    assert!(matches!(
+        s.painter.prompt_start_row,
+        PromptStartRow::Resized { cursor_row: 1 }
+    ));
+}
+
 /// `A` starts a fresh line, so it goes out once per prompt: through ConPTY it
 /// can reach the terminal before the move to column 0, and on the bottom row
 /// the fresh line scrolls. Repaints mark the prompt with `P`, which does not

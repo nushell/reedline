@@ -3188,6 +3188,12 @@ impl Reedline {
 
     /// Repaint of either the buffer or the parts for reverse history search
     fn repaint(&mut self, prompt: &dyn Prompt) -> io::Result<()> {
+        // A window that is being resized is ahead of the events that say
+        // so. Everything below is laid out for the width the painter holds,
+        // so that is brought up to the terminal's first.
+        if self.painter.catch_up_with_terminal() {
+            self.last_render_snapshot = None;
+        }
         // Repainting
         if self.input_mode == InputMode::HistorySearch {
             self.history_search_paint(prompt)
