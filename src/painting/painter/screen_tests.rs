@@ -3419,3 +3419,27 @@ fn the_rows_of_a_status_line_are_counted_as_the_frame_lays_it_out(
 
     assert_eq!(session.painter.frame_rows_of(status), rows);
 }
+
+/// Leaving the line with a menu still open: the exit path takes the menu
+/// and the status line away and puts back the lines of the buffer the menu
+/// was drawn over.
+#[test]
+fn the_exit_paint_takes_a_menu_away_and_puts_back_the_lines_it_covered() {
+    let prompt = FixedPrompt::new("> ", "");
+    let menu = fixed_menu("m1\nm2\nm3");
+    let paint = UnderMenu {
+        before: "a",
+        after: "b\nc\nd",
+        status: "status",
+        ..UnderMenu::default()
+    };
+
+    let [streaming, frame] = both_painters_through_the_frame(&["out"], (20, 8), &|s| {
+        s.paint_under_menu(&prompt, paint, &menu);
+        s.painter.move_cursor_to_end().expect("the exit failed");
+        s.screen.sync(s.painter.stdout.captured());
+    });
+
+    assert_eq!(frame, streaming);
+    assert_eq!(frame.0, ["out", "> ab", "c", "d"]);
+}
