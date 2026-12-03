@@ -8806,6 +8806,70 @@ mod tests {
         reedline
     }
 
+    // The shared "a " moves the cursor to the next argument. Opening the menu
+    // should still offer the original values until the line is edited.
+    #[rstest]
+    #[case::columnar(ColumnarMenu::default().with_name("choices"))]
+    #[case::ide(crate::IdeMenu::default().with_name("choices"))]
+    fn partial_completion_keeps_choices(
+        #[case] menu: impl crate::Menu + 'static,
+        #[values(false, true)] quick: bool,
+    ) {
+        use std::sync::{Arc, Mutex};
+
+        struct ContextCompleter(Arc<Mutex<Vec<String>>>);
+
+        impl Completer for ContextCompleter {
+            fn complete(&mut self, line: &str, pos: usize) -> CompletionResult {
+                self.0.lock().unwrap().push(line.to_owned());
+                let candidates: &[&str] = match line {
+                    "foo " => &["a b", "a c"],
+                    "foo a " => &["file.txt"],
+                    _ => &[],
+                };
+                CompletionResult::fresh(
+                    candidates
+                        .iter()
+                        .map(|value| Suggestion {
+                            value: (*value).to_owned(),
+                            span: Span::new(pos, pos),
+                            ..Default::default()
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            }
+        }
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut reedline = Reedline::create()
+            .with_completer(Box::new(ContextCompleter(Arc::clone(&calls))))
+            .with_menu(ReedlineMenu::EngineCompleter(Box::new(menu)))
+            .with_partial_completions(true)
+            .with_quick_completions(quick);
+        reedline.painter = Painter::new(W::screen(60, 10));
+        reedline.painter.handle_resize(60, 10);
+        reedline.painter.force_prompt_anchored_for_test(0);
+        let prompt = DefaultPrompt::default();
+        reedline.run_edit_commands(&[EditCommand::InsertString("foo ".into())]);
+
+        reedline
+            .handle_event(&prompt, ReedlineEvent::Menu("choices".into()))
+            .unwrap();
+        reedline.repaint(&prompt).unwrap();
+        assert_eq!(reedline.editor.get_buffer(), "foo a ");
+        assert_eq!(*calls.lock().unwrap(), ["foo "]);
+
+        reedline
+            .handle_event(&prompt, ReedlineEvent::MenuNext)
+            .unwrap();
+        reedline.repaint(&prompt).unwrap();
+        assert_eq!(*calls.lock().unwrap(), ["foo "]);
+        reedline
+            .handle_event(&prompt, ReedlineEvent::Enter)
+            .unwrap();
+        assert_eq!(reedline.editor.get_buffer(), "foo a c");
+    }
+
     /// The anchor cache exists to keep `cursor::position()` off the hot path (#1090),
     /// so an event may only spend that round-trip when it actually runs a host
     /// completer. Which events those are does not follow from whether the menu's

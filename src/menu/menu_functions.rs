@@ -1,6 +1,7 @@
 //! Collection of common functions that can be used to create menus
 use std::borrow::Cow;
 use std::ops::Range;
+use std::sync::Arc;
 
 use nu_ansi_term::{ansi::RESET, Style};
 use unicode_segmentation::UnicodeSegmentation;
@@ -399,6 +400,8 @@ pub struct CompletionDisplay {
     partial: Option<Partial>,
     /// Buffer/cursor for span validation
     computed_for: CompletionOrigin,
+    /// The current spans were extended over an automatically inserted prefix.
+    retained_prefix: bool,
 }
 
 impl CompletionDisplay {
@@ -463,6 +466,7 @@ impl CompletionDisplay {
             longest_suggestion,
             partial,
             computed_for,
+            retained_prefix: false,
         }
     }
 
@@ -486,16 +490,60 @@ impl CompletionDisplay {
 
     /// Apply partial completion (completer-supplied or derived). No-op and returns false when stale or unchanged.
     pub fn common_prefix(&self, editor: &mut Editor) -> bool {
+        self.partial_for(editor)
+            .is_some_and(|partial| apply_partial(&partial, editor))
+    }
+
+    fn partial_for(&self, editor: &Editor) -> Option<Cow<'_, Partial>> {
         if !self.is_current(editor) {
-            return false;
+            return None;
         }
         match &self.partial {
-            Some(partial) => apply_partial(partial, editor),
-            None => match derive_common_prefix(editor.get_buffer(), &self.values) {
-                Some(partial) => apply_partial(&partial, editor),
-                None => false,
-            },
+            Some(partial) => Some(Cow::Borrowed(partial)),
+            None => derive_common_prefix(editor.get_buffer(), &self.values).map(Cow::Owned),
         }
+    }
+
+    /// Keep the existing choices when all of them extend one replacement span.
+    /// Querying after inserting a prefix such as "a " would complete the next argument.
+    pub(super) fn apply_common_prefix(&mut self, editor: &mut Editor, fresh: bool) -> bool {
+        let Some(partial) = self.partial_for(editor) else {
+            return false;
+        };
+        let can_retain = fresh
+            && self.values.len() > 1
+            && partial.span.end == editor.insertion_point()
+            && editor
+                .get_buffer()
+                .get(partial.span.start..partial.span.end)
+                .is_some_and(|base| {
+                    base == self.shortest_base_string && partial.insert.len() > base.len()
+                })
+            && self.values.iter().all(|value| {
+                value.span == partial.span
+                    && value.value.len() > partial.insert.len()
+                    && value.value.starts_with(&partial.insert)
+            });
+        if !apply_partial(&partial, editor) {
+            return false;
+        }
+        if can_retain {
+            let span = Span::new(partial.span.start, editor.insertion_point());
+            self.shortest_base_string = partial.into_owned().insert;
+            for value in Arc::make_mut(&mut self.values) {
+                value.span = span;
+            }
+            self.computed_for =
+                CompletionOrigin::new(editor.get_buffer(), editor.insertion_point());
+            self.partial = None;
+            self.retained_prefix = true;
+        }
+        true
+    }
+
+    /// The editor is still at the prefix we inserted, so menu navigation keeps these choices.
+    pub(super) fn retains_prefix_for(&self, editor: &Editor) -> bool {
+        self.retained_prefix && self.is_current(editor)
     }
 }
 
