@@ -317,8 +317,8 @@ fn a_run_put_later_is_over_the_one_put_before_it() {
 
 /// What is under a run is not written: the text before it, the text after
 /// it from a move to its column, then the run from a move to its own, each
-/// in its style, and the rest of the row cleared from the last column
-/// covered.
+/// in its style. The screen was cleared first, so nothing is left to
+/// erase around what is written.
 #[test]
 fn the_writer_sends_the_text_around_a_run_and_then_the_run() {
     let (frame, _) = anchored(text("\x1b[31mabcdefghij"), "\x1b[7mXY\x1b[0m\nZ", 3, (3, 0));
@@ -327,17 +327,13 @@ fn the_writer_sends_the_text_around_a_run_and_then_the_run() {
         written(&frame),
         concat!(
             // Row 0: the text on both sides of the run, in its style.
+            "\x1b[1;1H\x1b[J",
             "\x1b[1;1H\x1b[31mabc",
             "\x1b[1;7Hghij",
-            // The run, then the row cleared past the text.
+            // The run.
             "\x1b[1;4H\x1b[0m\x1b[7mXY\x1b[0m ",
-            "\x1b[1;11H\x1b[K",
-            // Row 1: the run alone, the gap before it erased by its three
-            // cells, and the row cleared after the run.
-            "\x1b[2;1H\x1b[2;4HZ  ",
-            "\x1b[2;1H\x1b[3X",
-            "\x1b[2;7H\x1b[K",
-            "\x1b[3;1H\x1b[J",
+            // Row 1: the run alone.
+            "\x1b[2;4HZ  ",
             "\x1b[1;11H"
         )
     );
@@ -366,10 +362,9 @@ fn a_run_that_ends_on_the_margin_is_followed_by_a_move() {
     assert_eq!(
         sent,
         concat!(
+            "\x1b[1;1H\x1b[J",
             "\x1b[1;1Hab",
             "\x1b[1;9HMENU",
-            "\x1b[1;3H\x1b[6X",
-            "\x1b[2;1H\x1b[J",
             "\x1b[1;3H"
         )
     );

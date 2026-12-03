@@ -212,12 +212,12 @@ fn run(prefix: &str, text: &str) -> Span {
     }
 }
 
-/// A frame without a style is the moves, the text and the clears.
+/// A frame without a style is the clear, the moves and the text.
 #[test]
 fn a_plain_row_is_written_without_any_style() {
     assert_eq!(
         written(&frame("ab", "", 10), 10),
-        "\x1b[1;1H> ab\x1b[K\x1b[2;1H\x1b[J\x1b[1;5H"
+        "\x1b[1;1H\x1b[J\x1b[1;1H> ab\x1b[1;5H"
     );
 }
 
@@ -225,9 +225,9 @@ fn a_plain_row_is_written_without_any_style() {
 /// reset when a style ends, then the new one. A wide grapheme, the two
 /// cells of a caret form and the blank of a tab are cells like any other,
 /// and the cells that draw nothing, the end of the buffer here, send
-/// nothing. The row ends plain before it is cleared to its end.
+/// nothing.
 #[test]
-fn a_row_is_written_in_the_styles_of_its_cells_and_ends_plain_before_the_clear() {
+fn a_row_is_written_in_the_styles_of_its_cells() {
     let before = [
         run("\x1b[1m", "a"),
         run("\x1b[31m", "あ\x01"),
@@ -242,21 +242,19 @@ fn a_row_is_written_in_the_styles_of_its_cells_and_ends_plain_before_the_clear()
     assert_eq!(
         written(&frame, 20),
         concat!(
+            "\x1b[1;1H\x1b[J",
             "\x1b[1;1H",
             "\x1b[96m> ",
             "\x1b[0m\x1b[1ma",
             "\x1b[0m\x1b[31mあ^A",
             "\x1b[0m b",
-            "\x1b[K",
-            "\x1b[2;1H\x1b[J",
             "\x1b[1;10H"
         )
     );
 }
 
 /// A style still on at the end of a row is ended there, and turned on
-/// again for the row below. A row that fills the width is not cleared,
-/// and ends plain all the same. The row below is one the text wrapped
+/// again for the row below. The row below is one the text wrapped
 /// onto, so its first cell follows with no move, see "Rows the text
 /// wrapped onto" below, and the style holds across the move after it.
 #[test]
@@ -265,9 +263,9 @@ fn a_style_is_ended_on_every_row_and_started_again_on_the_next() {
     assert_eq!(
         written(&frame, 4),
         concat!(
+            "\x1b[1;1H\x1b[J",
             "\x1b[1;1H> \x1b[41mab\x1b[0m",
-            "\x1b[41mc\x1b[2;2Hd\x1b[0m\x1b[K",
-            "\x1b[3;1H\x1b[J",
+            "\x1b[41mc\x1b[2;2Hd\x1b[0m",
             "\x1b[2;3H"
         )
     );
@@ -302,9 +300,9 @@ fn a_row_the_text_wrapped_onto_is_written_from_a_move_after_its_first_cell() {
     assert_eq!(
         written(&lines("abcdefg", "", 4), 4),
         concat!(
+            "\x1b[1;1H\x1b[J",
             "\x1b[1;1Habcd",
-            "e\x1b[2;2Hfg\x1b[K",
-            "\x1b[3;1H\x1b[J",
+            "e\x1b[2;2Hfg",
             "\x1b[2;4H"
         )
     );
@@ -317,6 +315,44 @@ fn a_line_break_is_not_a_wrap_even_after_a_row_that_fills_the_width() {
     assert_eq!(wrapped(&frame, 4), [false, false]);
 }
 
+/// A wrap the screen holds from the paint before is gone where the row is
+/// the end of its line now: the rows the terminal takes for one line are
+/// those of the frame, whatever was drawn there before. Writing over the
+/// cells of a row does not end a wrap off it, so the screen is cleared
+/// first.
+#[rstest]
+#[case::a_break_where_the_line_wrapped(lines("abcdefg", "", 4), lines("abcd\nefg", "", 4))]
+#[case::a_line_that_fills_the_width_now(lines("abcde", "", 4), lines("abcd", "", 4))]
+#[case::a_right_prompt_on_a_row_that_wrapped(
+    frame("0123456789abcdefghijk", "", 20),
+    frame_with_right("ls", "")
+)]
+fn a_wrap_of_the_paint_before_does_not_outlast_it(#[case] before: Frame, #[case] after: Frame) {
+    let mut out = Vec::new();
+    write_frame(&before, 0..before.height(), 0, 20, 4, &mut out).unwrap();
+    let over = screen(&out, &after, 0, 0, 20, 4);
+    let alone = screen(b"", &after, 0, 0, 20, 4);
+    assert_eq!(over.wrapped_rows(), alone.wrapped_rows());
+    assert_eq!(over.rows(), alone.rows());
+}
+
+/// The clear comes before the first row, from the first column of the
+/// row the frame starts on. tmux keeps a wrap with the row it leaves and
+/// drops it only when that row is erased from its first column: a clear
+/// behind the text of a shorter row leaves the row joined to the one
+/// below, for a copy and when a resize reflows the screen. The screen
+/// these tests draw on forgets a wrap on any erase, so it is the bytes
+/// that are checked here.
+#[test]
+fn the_screen_is_cleared_from_the_first_column_before_any_row_is_written() {
+    let mut out = Vec::new();
+    write_frame(&lines("ab\ncd", "", 4), 0..2, 1, 4, 4, &mut out).unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "\x1b[2;1H\x1b[J\x1b[2;1Hab\x1b[3;1Hcd\x1b[3;3H"
+    );
+}
+
 /// A wide grapheme that does not fit on the last column leaves it free.
 /// A terminal wraps such a grapheme off the row, but not every one takes
 /// the two rows for one line then, so the row below starts from a move.
@@ -326,9 +362,9 @@ fn a_row_a_wide_grapheme_did_not_fit_on_is_a_line_of_its_own() {
     assert_eq!(
         written(&frame, 4),
         concat!(
-            "\x1b[1;1Habc\x1b[K",
-            "\x1b[2;1Hあd\x1b[K",
-            "\x1b[3;1H\x1b[J",
+            "\x1b[1;1H\x1b[J",
+            "\x1b[1;1Habc",
+            "\x1b[2;1Hあd",
             "\x1b[2;4H"
         )
     );
@@ -357,9 +393,9 @@ fn a_row_ending_in_an_escape_that_is_no_style_is_not_wrapped_off() {
     assert_eq!(
         written(&frame, 4),
         concat!(
+            "\x1b[1;1H\x1b[J",
             "\x1b[1;1Habcd\x1b[?25h",
-            "\x1b[2;1Hef\x1b[K",
-            "\x1b[3;1H\x1b[J",
+            "\x1b[2;1Hef",
             "\x1b[2;3H"
         )
     );
@@ -374,7 +410,7 @@ fn the_first_row_shown_starts_from_a_move() {
     write_frame(&frame, 1..3, 0, 4, 2, &mut out).unwrap();
     assert_eq!(
         String::from_utf8(out).unwrap(),
-        "\x1b[1;1Hefghi\x1b[2;2Hj\x1b[K\x1b[2;3H"
+        "\x1b[1;1H\x1b[J\x1b[1;1Hefghi\x1b[2;2Hj\x1b[2;3H"
     );
 }
 
@@ -392,7 +428,7 @@ fn a_row_with_the_right_prompt_starts_the_row_below_from_a_move() {
 
 /// The right prompt is written from a move to its column, in its own
 /// style, and ends plain. The rest of the row is back in the style of its
-/// own cells after the move back, and plain before the gap is erased.
+/// own cells after the move back, and plain at its end.
 #[test]
 fn an_aside_is_written_in_its_own_style_between_two_parts_of_a_styled_row() {
     let frame = layout(&LayoutInput {
@@ -404,11 +440,10 @@ fn an_aside_is_written_in_its_own_style_between_two_parts_of_a_styled_row() {
     assert_eq!(
         written(&frame, 10),
         concat!(
+            "\x1b[1;1H\x1b[J",
             "\x1b[1;1H\x1b[1m~ ",
             "\x1b[1;10H\x1b[0m\x1b[35mR\x1b[0m",
             "\x1b[1;3H\x1b[1mls\x1b[0m",
-            "\x1b[5X",
-            "\x1b[2;1H\x1b[J",
             "\x1b[1;5H"
         )
     );
@@ -419,14 +454,14 @@ fn an_aside_is_written_in_its_own_style_between_two_parts_of_a_styled_row() {
 #[test]
 fn cells_of_one_style_are_written_without_a_change_between_them() {
     let out = written(&frame("\x1b[32ma\x1b[0m\x1b[32mb", "", 10), 10);
-    assert!(out.contains("> \x1b[32mab\x1b[0m\x1b[K"), "{out:?}");
+    assert!(out.contains("> \x1b[32mab\x1b[0m\x1b[1;5H"), "{out:?}");
 }
 
 #[test]
 fn a_hyperlink_is_started_before_its_first_cell_and_ended_after_its_last() {
     let out = written(&frame("\x1b]8;;http://x\x07a\x1b]8;;\x07b", "", 10), 10);
     assert!(
-        out.contains("> \x1b]8;;http://x\x07a\x1b]8;;\x1b\\b\x1b[K"),
+        out.contains("> \x1b]8;;http://x\x07a\x1b]8;;\x1b\\b\x1b[1;5H"),
         "{out:?}"
     );
 }
@@ -437,7 +472,7 @@ fn a_hyperlink_is_started_before_its_first_cell_and_ended_after_its_last() {
 fn an_escape_that_is_no_style_is_sent_in_place_in_the_style_around_it() {
     let out = written(&frame("\x1b[31ma\x1b]1337;x\x07b\x1b[0m", "", 10), 10);
     assert!(
-        out.contains("> \x1b[31ma\x1b]1337;x\x07b\x1b[0m\x1b[K"),
+        out.contains("> \x1b[31ma\x1b]1337;x\x07b\x1b[0m\x1b[1;5H"),
         "{out:?}"
     );
 }
