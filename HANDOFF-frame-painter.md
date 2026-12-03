@@ -3,7 +3,8 @@
 Working notes for `feat/frame-painter-v2`. Drop this file before the PR
 merges.
 
-State as of 2026-12-03, with `upstream/main` (`6608dde`) merged in. The
+State as of 2026-12-03, with `upstream/main` (`6608dde`) merged in and
+menus drawn through the frame (P7). The
 branch takes `main` by merge from here on, never by rebase: a rebase needs
 a force push. The hint reaches the layout as a plain `&str` since #1340,
 the buffer as runs of the editor's text (see below), and the frame needs
@@ -17,11 +18,11 @@ This replaces the earlier "replace, not flag". The frame painter lands on
 else. Nushell has an experimental option that calls the builder.
 
 `Painter::paints_frames` is the one gate. It starts off, the builder sets
-it through `Painter::set_paints_frames`, and with it on
-`Painter::frame_can_paint` still sends every paint the frame cannot draw
-yet to the streaming painter. Each region the frame learns removes one
-condition from it. The switch and the streaming painter go together at the
-very end, and with them `print_small_buffer`, `print_large_buffer`,
+it through `Painter::set_paints_frames`, and with it on every paint is a
+frame paint: `Painter::frame_can_paint` refuses nothing else since the
+menus went in (P7). The function stays as the place a paint the frame
+cannot draw would be named. The switch and the streaming painter go
+together at the very end, and with them `print_small_buffer`, `print_large_buffer`,
 `compute_layout`, `skip_buffer_lines`, `render_snapshot` and
 `screen_to_buffer_offset`.
 
@@ -45,11 +46,11 @@ may assume one cell per index.
 
 `Cell::source` is a `Source`: `Prompt`, `Indicator`, `Continuation`,
 `Buffer(n)`, `BufferEnd`, `Hint`, `Status`, `Footer`, `RightPrompt`,
-`Escape`, `Mark`. What a click on a cell means comes from the tag alone.
-The row ranges on `Frame` (`status`, `footer`, and the block before them)
-are for the vertical budget only. `Menu(item)` gets its variant with the
-package that draws it (P7). Three matches name every variant with no
-wildcard: `click_offset`, `Source::letter` for the region map and, for
+`Escape`, `Mark`, `Menu`. What a click on a cell means comes from the tag
+alone. The row ranges on `Frame` (`status`, `footer`, the menu's area, and
+the block before them) are for the vertical budget only. `Menu` carries no
+item: a wrapped menu draws text, and only the menu knows which entry is
+where in it. Three matches name every variant with no wildcard: `click_offset`, `Source::letter` for the region map and, for
 `LayoutInput`, `layout`. A new source or part does not compile until it is
 handled there.
 
@@ -84,8 +85,10 @@ of lines per row:
 - Line 1: the row number, then the graphemes that take a column.
 - Line 2: one letter per screen column, a wide grapheme on both: `P`
   prompt, `I` indicator, `C` continuation, `B` buffer, `H` hint, `S`
-  status line, `F` footer, `R` right prompt, `.` a column no cell covers
-  (the gap before the right prompt). Nothing after the row's last cell.
+  status line, `F` footer, `R` right prompt, `N` menu, `.` a column no
+  cell covers (the gap before the right prompt or before a sub-frame at
+  a column). Nothing after the row's last cell. The map is the row as it
+  shows: where an aside is over text, it has the aside.
 - Line 3, only on a row that has such cells: each cell of no width under
   the column the next cell starts on. `^` an escape kept as a cell, `M`
   semantic mark, `B` the cell of a newline, `$` the end of the buffer. A
@@ -161,11 +164,13 @@ buffer)` in `frame/click.rs` turns that into a byte of the raw buffer:
 - on or after `Hint` or `BufferEnd`: the end of the buffer
 - after `Buffer(n)`: after grapheme n, but before it when it is the line
   break, which is the end of that line
-- anything else: nothing
+- anything else, a menu included: nothing
 
 `Painter::click_in_frame` is what the engine's `handle_mouse_click` asks
-first. Its outer `None` says the screen does not show a frame paint, and
-the `RenderSnapshot` path runs as on `main`.
+first. It answers a `FrameClick`: `Buffer(byte)`, `Menu { column, row,
+columns, rows }` or `Nothing`. `None` says the screen does not show a
+frame paint, and the `RenderSnapshot` path runs as on `main`. For a click
+on a menu see "Built: a menu is rows of the frame".
 
 ### The kept frame is never forgotten by hand
 
@@ -324,6 +329,11 @@ them, which is the streaming painter's `status_room` (its large-buffer
 path starts at a block that fills the screen). The shown rows are always
 next to each other, so `write_frame` takes the range.
 
+With a menu the first `MenuArea::min` rows of the menu stay too, and the
+layout has done steps 1 to 3 already, since it needs the screen's height
+to choose the menu's area. What is left for the viewport is step 4, and
+only for the menu's minimum. See "Built: a menu is rows of the frame".
+
 ### The guard against an undrawn part
 
 `repaint_frame` destructures `PromptLines` with no `..`, and `layout` does
@@ -333,9 +343,10 @@ it is drawn, kept for the exit path, or named as refused by
 
 ## Built: the right prompt is an aside of its row (P6)
 
-A `Row` holds the right prompt apart from its other cells, as
-`Row::aside: Option<Aside>` with `column`, `after` and `cells` tagged
-`RightPrompt`. Not in the one list of cells, for two reasons:
+A `Row` holds the right prompt apart from its other cells, as an `Aside`
+in `Row::asides` with `column`, `after` and `cells` tagged `RightPrompt`.
+(One `Option<Aside>` until P7 made it a list, see "The placement
+mechanism".) Not in the one list of cells, for two reasons:
 
 - The gap. In one list the columns between the text and the right prompt
   need cells, and a click on them has to stay what it is on any other row,
@@ -421,11 +432,166 @@ prompt without one.
 bytes as the markers in order with the text after each, which is what the
 marker tests compare between the painters.
 
-## What `frame_can_paint` still refuses
+## Built: a menu is rows of the frame (P7)
 
-A menu, and nothing else. A paint with a right prompt, colors and OSC 133
-is a frame paint: `a_paint_with_a_right_prompt_and_osc_133_is_a_frame_paint`
-in `engine/frame_tests.rs`.
+Decided: a menu is a function from its area to cells. The four menus are
+wrapped, not changed: `Menu::menu_string` is the one renderer, the size
+comes from `menu_required_lines` and `min_rows`, a click is answered by
+`selection_at`. No new trait method and no public type. A menu that
+draws its own cells comes after the public drawing surface is decided.
+
+### How a menu enters the frame
+
+`LayoutInput::menu` is an `Option<MenuSlot>`, and `LayoutInput::height`
+the rows of the screen. The frame module sees no `Menu`:
+
+```rust
+pub(crate) struct MenuSlot<'a> {
+    pub(crate) wanted: u16,                         // menu_required_lines
+    pub(crate) min: u16,                            // min_rows
+    pub(crate) draw: &'a dyn Fn(u16, u16) -> String, // (rows, columns)
+}
+```
+
+`repaint_frame` builds it around the real menu. `draw` is `menu_string`,
+through `plain_menu_text` while coloring is off, as `print_menu` does.
+With a menu, `layout`:
+
+1. Puts the prompt and the buffer, and keeps the rows down to the
+   cursor's (`Builder::keep_rows`). The rows of the buffer below it are
+   not in the frame, nor is the hint. The text after the cursor on its
+   own row stays.
+2. Puts the status line and the footer below the cursor's row, then
+   takes back what does not fit: both need a row to spare below the rows
+   the menu books (`MenuSlot::rows_above`, which is `fit_status_rows`
+   with `height - block - wanted - 1`). The footer goes first.
+3. Chooses the area (`put_menu`): from the row after those, as wide as
+   the screen. It asks for `height - first row`, the rows the screen has
+   left with the frame drawn from the top row, and for the menu's minimum
+   where that is less. The minimum is `min_rows`, cut to what the menu
+   books and to `height - 1`, so the cursor's row always stays.
+4. Lays the text that comes back out with a builder of its own
+   (`sub_frame`), cells tagged `Source::Menu`, cut to the rows asked
+   for. A trailing line break opens no row. A row wider than the screen
+   wraps and counts as the rows it takes.
+5. Records `Frame::menu`, a `MenuArea { rows, column, width, asked, min }`.
+   The area has the rows the menu booked while the screen has them, drawn
+   on or not, and every row it drew past them.
+
+`Frame::viewport` with a menu shows up to the end of the frame, and skips
+rows above the cursor's only to keep `min` rows of the menu on screen.
+The paint makes room for the rows shown, as for any frame.
+
+### The placement mechanism
+
+A rectangle is a run of cells per row. `Frame::place(rows, (width, fill),
+placement, screen_width)` puts a sub-frame in and returns its
+`Rectangle`:
+
+- `Placement::Block(row)`: rows of its own from `row` down, as wide as
+  the screen, in place of what the frame had from there. The cells are
+  the rows' own. Every wrapped menu is a block, since it places itself
+  inside rows as wide as the screen (the IDE menu by left padding).
+- `Placement::Anchored(position)`: an `Aside` on each row it reaches,
+  over what the row holds, each run filled to the sub-frame's width with
+  blanks tagged `fill`. Rows the frame lacks are opened. Past the right
+  margin it is moved left until it ends on it, as the IDE menu moves its
+  box. Wider than the screen, it starts on column 0 and is cut.
+
+`Row::aside` was generalized, not given a sibling: `Row::asides` is a
+list, and an aside may be over the row's own cells or over an earlier
+aside. The right prompt and a row of a sub-frame need the same things: a
+column, a gap no cell covers, a place in the write order, an erase that
+spares what is right of it.
+
+The cells under an aside stay in `Row::cells`. `Row::width`, `Row::hit`
+past the end of the row and the cursor are what they were. The overlap is
+resolved where the row is read, by `Row::shown`, which returns the row in
+`Stretch`es: the row's own cells where nothing is over them, each aside
+where no later one is. A wide grapheme with one column under an aside is
+a blank in its style on the other. A cell of no width goes with the cell
+before it, so an escape in covered text is not sent. `Row::source_at`
+asks the asides first, the last one put first.
+
+`write_frame` writes a row with asides stretch by stretch
+(`write_row_with_asides`): each from a move unless the cursor is there,
+the row's own in order with a style that holds across a move, an aside
+before the first own cell it is not `after` and ending plain. Then the
+gaps are erased by `ECH` and the rest of the row cleared. A row without
+an aside goes through the code it did, and a row with the right prompt
+sends the bytes it did (the writer tests did not change).
+
+Only block placement is used. `frame/tests/place.rs` holds the anchored
+half: on rows of its own, beside styled text, past the margin, a wide
+grapheme cut by either edge, two runs on a row, the bytes written.
+
+### Where a menu's numbers come from
+
+Before a paint the engine calls `set_cursor_pos` and
+`update_working_details(.., &painter)` on an active menu, and the menu
+asks the painter for rows. With the switch on, `buffer_paint` first calls
+`Painter::measure_block_under_menu`: one layout of the prompt and the
+buffer as the paint will draw them above a menu (a `MenuSlot` of no
+rows), only on a paint with an active menu. From that frame:
+
+| What the menu or the engine reads | Frame paint | Streaming paint |
+|---|---|---|
+| `set_cursor_pos` | the frame's cursor | `PromptLines::cursor_pos` |
+| `remaining_lines_after_scroll()` | `height - rows down to the cursor's` | `height - prompt_height` of the paint before |
+| `status_room(block_rows)` in the engine | block rows of the frame | `required_lines` less the menu's |
+| rows of the status line and footer set aside | `Painter::frame_rows_of` | `estimate_required_lines` |
+| `menu_room_below_status()`, `reserved_status_rows()` | from the two above | from the two above |
+| `prompt_height` (`remaining_lines_real()`) | this paint's | the paint before's |
+| `screen_width()`, `screen_height()` | the same | the same |
+
+Still not the frame's:
+
+- `remaining_lines()` counts from the anchor the paint before left, in
+  both painters. No layout knows the anchor. `available_lines` in
+  `menu_functions.rs` falls back to it when nothing is left below the
+  block, where the layout hands the menu its minimum.
+- The list menu sizes its pages from `screen_height() - 2`, whatever the
+  buffer takes. Its own arithmetic, not a question to the painter.
+- A menu that turns visible in its update (the first answer of a
+  completer) was measured with the prompt's own indicator. One paint
+  later the indicator is the menu's. The IDE menu moves its box by the
+  difference on that second paint, under both painters.
+- A paint without an active menu still gets its status room from
+  `required_lines`, see "Open".
+
+`a_menu_is_told_the_rows_and_the_cursor_of_the_frame_it_is_drawn_in` in
+`screen_tests.rs` pins the agreement, and says per case whether the
+estimate agrees: it does not for a buffer of several rows, a line that
+wraps or fills the width, an empty last line, a wide grapheme at the
+margin, a tab, and a prompt ending in a newline.
+
+### Clicks on a menu
+
+`Frame::hit` answers `Hit::On(Source::Menu)` anywhere inside the
+`MenuArea`, also on the blank end of a row and on a row the menu booked
+and left empty. `Painter::click_in_frame` turns that into
+`FrameClick::Menu { column, row, columns, rows }`: the screen column,
+the row counted from the area's first, the screen's width, and
+`MenuArea::asked`, which is what `menu_string` was called with. The
+engine passes them to `accept_menu_click`, which asks
+`Menu::selection_at` and sets the selection, as after a streaming paint.
+
+While a menu is in the frame a click anywhere else is
+`FrameClick::Nothing`: the buffer does not take the cursor, as under the
+streaming painter. `click_offset` returns nothing for `Menu`.
+
+A frame paint clears `last_layout`, so the engine keeps no snapshot, and
+a streaming paint drops the kept frame: neither is asked after the other
+painted. `a_click_on_a_menu_maps_through_the_paint_on_screen`.
+
+## What `frame_can_paint` refuses
+
+Nothing but a paint with the switch off. A paint with a menu, a right
+prompt, colors and OSC 133 is a frame paint:
+`a_paint_with_a_menu_open_is_a_frame_paint` and
+`a_paint_with_a_right_prompt_and_osc_133_is_a_frame_paint` in
+`engine/frame_tests.rs`. The tests that need a streaming paint turn the
+switch off for it (`paint_streaming`).
 
 ## What exists
 
@@ -434,13 +600,13 @@ in `engine/frame_tests.rs`.
 | File | What |
 |---|---|
 | `token.rs` | `tokens(text)`: escapes and graphemes |
-| `grid.rs` | `Frame`, `Row`, `Aside`, `Cell`, `Source`, `Hit`, `Position { row, col }`, `RightPrompt`. In a row: slot (place in `cells`), column (on screen), index (buffer grapheme). `Frame::hit`, `Frame::viewport`, `Frame::right_prompt`, `Frame::mark_above` |
-| `builder.rs` | the one grapheme walk. `position()` resolves a pending wrap, `rows_drawn()` leaves out the row a last newline opened, `tab()` draws a tab as blanks, `put_raw()` the editor's text, `put_grapheme()` one grapheme or a part of one, `newline_cell()`, `buffer_end()`, `semantic_mark()`, `put_rows()`, `cells_on()`, `wraps()` |
-| `layout.rs` | `LayoutInput` (left, indicator, continuation, before, after, hint, status, footer, right prompt and its row, marks, width), `BufferText`, `Span`, `Marks`, `Count` and `layout()` |
+| `grid.rs` | `Frame`, `Row`, `Aside`, `Stretch`, `Cell`, `Source`, `Hit`, `Position { row, col }`, `RightPrompt`, `MenuArea`, `Placement`, `Rectangle`. In a row: slot (place in `cells`), column (on screen), index (buffer grapheme). `Frame::hit`, `Frame::viewport`, `Frame::right_prompt`, `Frame::mark_above`, `Frame::menu_area`, `Frame::place`, `Row::shown` |
+| `builder.rs` | the one grapheme walk. `position()` resolves a pending wrap, `rows_drawn()` leaves out the row a last newline opened, `tab()` draws a tab as blanks, `put_raw()` the editor's text, `put_grapheme()` one grapheme or a part of one, `newline_cell()`, `buffer_end()`, `semantic_mark()`, `put_rows()`, `keep_rows()`, `cells_on()`, `wraps()` |
+| `layout.rs` | `LayoutInput` (left, indicator, continuation, before, after, hint, status, footer, right prompt and its row, marks, menu, width, height), `BufferText`, `Span`, `Marks`, `MenuSlot`, `Count`, `layout()`, `sub_frame()`, `put_menu()`, `rows_of()` |
 | `click.rs` | `click_offset(hit, buffer)` |
 | `style.rs` | `CellStyle { sgr, link }`, `CellStyle::write_change_to`, `StyleTracker::apply` |
 | `map.rs` | `Frame::region_map()` and, for tests, `Frame::style_map()` and `region_map_of(literal)` |
-| `write.rs` | `write_frame(frame, shown, anchor, width, height, out)`, full redraw from the anchor, each cell in its style, an aside written after the prompt's cells; `text_of(cells)`; `make_room(anchor, visible, height) -> Room { scroll, anchor }` |
+| `write.rs` | `write_frame(frame, shown, anchor, width, height, out)`, full redraw from the anchor, each cell in its style; `write_row_with_asides` for a row that has any; `text_of(cells)`; `make_room(anchor, visible, height) -> Room { scroll, anchor }` |
 
 Painter side:
 
@@ -451,8 +617,11 @@ Painter side:
   pass costs nothing with the switch off.
 - `src/painting/painter/frame.rs`: `frame_can_paint`, `repaint_frame`,
   `PromptParts`, `PaintMarks`, `paint_marks`, `PaintedFrame`,
-  `painted_frame`, `frame_hit`, `click_in_frame`, `record_frame_exit`,
-  `frame_map_for_test`.
+  `painted_frame`, `frame_hit`, `click_in_frame` and `FrameClick`,
+  `measure_block_under_menu` and `BlockUnderMenu`, `frame_rows_of`,
+  `record_frame_exit`, `frame_map_for_test`, `frame_menu_for_test`.
+- `Painter::block_under_menu`: what the measure left for
+  `remaining_lines_after_scroll`, taken by the next `repaint_buffer`.
 - `fit_status_rows` moved to `painting/utils.rs`, since the viewport uses
   it too.
 - `Painter::begin_paint(prompt_rows, rows_before_cursor)` in `painter.rs`:
@@ -460,10 +629,11 @@ Painter side:
   `resolve_resize`, `reconcile_stale_anchor` and the assert on an anchor
   never set. Each path passes its own row counts.
 
-`repaint_frame` order, which has to hold: prompt parts, the marks, layout
-and the viewport, which write nothing, then `begin_paint` with
-`cursor.row - shown.start + 1` rows before the cursor, the marks again and
-a second layout if they changed, height and the viewport again, then
+`repaint_frame` order, which has to hold: prompt parts, the menu's slot,
+the marks, layout and the viewport, which write nothing, then
+`begin_paint` with `cursor.row - shown.start + 1` rows before the cursor,
+the marks again and a second layout if they changed, or if the height grew
+under a menu, whose area depends on it, the viewport again, then
 `make_room`, scroll, `mark_verified`, the input start a tall frame
 skipped, `write_frame`, `prompt_marked`, exit state, the kept frame,
 cursor shape and show, `end_frame`, flush. The reset and the hide are the
@@ -575,6 +745,60 @@ Found with the styles, each pinned per painter:
   no color**, for the same reason.
   `only_the_frame_colors_the_first_continuation_of_a_buffer_taller_than_the_screen`.
 
+Found with the menus (P7), each pinned per painter. In all of them the
+frame's behaviour stands:
+
+- **The streaming painter scrolls for the lines a menu covers.** It makes
+  room for the whole buffer and the menu, though the menu is drawn over
+  the lines below the cursor, and leaves that many rows empty under it.
+  When they do not fit it takes the paint for one that fills the screen
+  and starts it on the top row, over what the host printed. The frame
+  makes room for the rows it draws.
+  `only_the_frame_scrolls_for_no_more_than_a_menu_and_the_rows_above_it`,
+  `only_the_streaming_painter_moves_to_the_top_for_lines_a_menu_covers`.
+- **Above a buffer that fills the screen the menu is drawn over the
+  cursor's line**, and the cursor is left on a row of the menu. The frame
+  keeps the cursor's row and the rows the menu needs below it.
+  `only_the_frame_keeps_the_cursors_row_of_a_tall_buffer_above_a_menu`,
+  `only_the_frame_keeps_the_cursors_line_of_a_tall_buffer_above_a_menu`
+  for the four menus.
+- **A menu row wider than the screen is wrapped by the terminal behind
+  the painter's back.** The banner of the list menu on 30 columns: the
+  cursor ends a row below the buffer and the next paint leaves a copy of
+  the prompt row. The frame wraps the row itself.
+  `only_the_frame_counts_the_rows_a_menu_wraps_onto`.
+- **A menu that draws more rows than it was asked for scrolls the
+  terminal.** The frame cuts it to its area.
+  `only_the_frame_cuts_a_menu_that_draws_past_the_rows_it_was_asked_for`.
+- **A right prompt is hidden for a hint that is not drawn** under a menu,
+  since the width estimate counts the hint.
+  `only_the_frame_keeps_a_right_prompt_that_a_hint_not_drawn_would_reach`.
+- **A style the buffer leaves on colors the menu.** The frame lays the
+  menu out apart.
+  `only_the_streaming_painter_takes_a_style_the_buffer_leaves_open_into_a_menu`.
+- **A menu is told rows and a cursor that are estimates**, see "Where a
+  menu's numbers come from": below a buffer of several rows a menu lets
+  the selection leave the rows drawn, and after a tab the IDE menu hangs
+  its box left of the cursor.
+  `only_the_frame_tells_a_menu_the_rows_left_below_a_buffer_of_several_lines`,
+  `only_the_frame_tells_a_menu_the_rows_left_below_a_line_that_wraps`,
+  `only_the_frame_tells_the_ide_menu_the_column_of_a_cursor_after_a_tab`.
+- **The room for a status line counts the lines a menu covers**, so a
+  status line that has room under the cursor's row is not drawn.
+  `only_the_frame_measures_the_room_for_a_status_line_without_the_lines_a_menu_covers`.
+
+One more where the frame differs and it is not settled which is right:
+
+- **The IDE menu says it needs every row it has** (`min_rows` is
+  `get_rows`), and the rows a menu needs stay whatever the block takes.
+  So an IDE menu with more entries than the screen has rows takes the
+  whole screen below the cursor's row, and the rows above it, a prompt
+  of two rows or the start of a wrapped line, are not shown while it is
+  open. The streaming painter gives a menu its minimum only with the
+  cursor on the last row of the screen. Either the rule gets a bound, or
+  the IDE menu a real minimum.
+  `only_the_frame_gives_the_ide_menu_every_row_it_says_it_needs`.
+
 Found with the right prompt, each pinned per painter in
 `screen_tests.rs` under "Where the painters differ on the right prompt".
 The streaming painter measures whole lines of the text where the frame
@@ -642,10 +866,12 @@ One place where the frame is the one that differs, and arguably the worse:
   cursor's row onto the last screen row. It used to show the bottom of the
   frame up to the cursor's row, which dropped the first prompt row of a
   frame one row too tall. `a_large_buffer_keeps_the_prompts_trailing_newline`
-  caught it. Revisit when menus become frame rows: the viewport then has to
-  keep some menu rows on screen too, as `large_buffer_offset` does today.
-  That is one more step in the order `Frame::viewport` lists, and one more
-  row range on `Frame`.
+  caught it. With a menu the viewport also keeps the rows the menu needs,
+  see "Built: a menu is rows of the frame".
+- A menu that draws more rows than it books, as the IDE menu does for a
+  long description, has all of them in the frame, and the paint makes
+  room for them. The streaming painter scrolls for the rows booked and
+  lets the menu have what happens to be left below.
 
 ## What turning the switch on took
 
@@ -685,30 +911,22 @@ twice if the engine stops handing over the bare buffer.
    without it unless the terminal's cursor sits lower than the frame expects.
 2. Done: the frame is behind `Reedline::with_frame_painter`, off by default.
 3. Done (P3): source tags, exact buffer indices, clicks through the frame.
-4. Regions, one `frame_can_paint` condition each, each first as a
-   `both_painters_through_the_frame` case. Done: status line and footer
-   (P5), right prompt (P6), semantic markers (P8), and the style per cell
-   that menus need. Left: menus and menu clicks (P7). Menus keep returning
-   their painted strings through the `Menu` trait. The frame lays one out
-   as a sub-frame, by a builder of its own as the right prompt is, so its
-   styles are its own, and composites it as runs of cells per row: a
-   block of rows below the buffer, or anchored at a column. `Row::aside`
-   is the first such run and the shape to generalize: a column, cells,
-   and a place in the write order. With the style in the cell a run can
-   sit over or beside styled text, and the writer already ends each run
-   in the default style. A click on a menu still goes through the
-   `RenderSnapshot`, since a paint with a menu is a streaming paint. For
-   P7:
-   - The viewport has to keep menu rows on screen, see "Settled along the
-     way".
-   - A menu is the only way left to make a paint fall back, and the tests
-     that need a fallback open one: `open_menu` in `engine/frame_tests.rs`
-     and the `a_paint_by_the_streaming_painter` case in `screen_tests.rs`.
-     They go, or change meaning, with P7.
-   - With a menu open the streaming painter draws no hint and the status
-     line above the menu, and the status rows shrink for it
-     (`fit_status_rows`, `menu_room`).
-5. Delete the streaming painter and the switch, `with_frame_painter`
+4. Done: the regions, one `frame_can_paint` condition each. Status line
+   and footer (P5), right prompt (P6), semantic markers (P8), the style
+   per cell, and menus with their clicks (P7).
+5. Decide the two open points of P7: the IDE menu's minimum (see "Where
+   the streaming painter is wrong"), and whether the frame should scroll
+   for the buffer lines a menu covers, as the streaming painter does.
+6. The public drawing surface for menus that draw their own cells: the
+   maintainer's decision. The shape discussed is `measure` and `render`
+   as default methods on `Menu`, the defaults wrapping
+   `menu_required_lines`, `min_rows` and `menu_string` as `MenuSlot`
+   does now. A native menu then gets a rectangle, block or anchored, and
+   its cells can carry the entry they show, which `Source::Menu` does
+   not. The anchored half of `Frame::place` is waiting for it.
+7. Real terminal testing with the switch on: the four menus in nushell,
+   a tall buffer, a narrow window, clicks on entries, tmux.
+8. Delete the streaming painter and the switch, `with_frame_painter`
    included, in one go.
 
 The row diff comes after this PR: the streaming painter redraws in full
@@ -744,9 +962,18 @@ depends on what was written before it.
   clears there, and both put the prompt on the bottom row for want of a
   cursor query. The probe was not kept as tests yet.
 - The engine sizes `status_room` from `PromptLines::required_lines`, the
-  streaming painter's estimate, also for a frame paint. Where the estimate
-  is a row short (an empty last line) the frame may give up a footer the
-  engine thought had room.
+  streaming painter's estimate, for a frame paint without an active menu.
+  Where the estimate is a row short (an empty last line) the frame may
+  give up a footer the engine thought had room. With an active menu the
+  room is the frame's, see "Where a menu's numbers come from". The same
+  measure would do for every frame paint with a status line or a footer,
+  at the price of one more layout on each.
+- `measure_block_under_menu` and `repaint_frame` each fill in a
+  `LayoutInput`. The measure names only the parts above a menu, so a part
+  added to the block has to be added in both.
+- `FrameClick::Menu` passes the screen column on. Right for a block,
+  which starts on column 0. A menu anchored at a column will want it
+  counted from its area.
 - Styles a host put into its strings are sent with coloring off and on
   `TERM=dumb`, as before. Whether to strip them is undecided.
 - An SGR sequence that resets in the middle (`ESC[1;0;31m`) is appended
@@ -821,7 +1048,11 @@ merge of `upstream/main` (`9c4fb60`) and what came after it, the switch
 map (`513364c`), the two fixes after it (the two commits up to `9123fe9`), P6
 (`553db3b`, `4ea3bcb`), P8 (`a76fa07`, `52f7c17`), the styles (`1daaa0c`,
 `1017b1f`, `58c3d67`, `7015e1f`) and the updates of the handoff. They sit on top of what the fork has, so a plain
-`git push origin feat/frame-painter-v2` does it, no force.
+`git push origin feat/frame-painter-v2` does it, no force. P7 is not
+pushed either: `0be79b5` (the menu in the layout), `407fc6b` (painted
+through the frame), `302f854` (clicks), `5f0dcd5` (the numbers),
+`7a8cb6c` (asides as a list and anchored placement) and the commits
+after them.
 
 `c2e1e42` is this branch's own copy of the OSC 133 fix. #1352 carries the
 same fix to `main`. The two are not reconciled yet: when #1352 merges, the
