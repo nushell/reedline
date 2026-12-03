@@ -8,7 +8,9 @@ menus drawn through the frame (P7). The
 branch takes `main` by merge from here on, never by rebase: a rebase needs
 a force push. The hint reaches the layout as a plain `&str` since #1340,
 the buffer as runs of the editor's text (see below), and the frame needs
-no `\r` of its own: it moves the cursor to each row.
+no `\r` of its own: it moves the cursor to each row, but for a row the
+text wrapped onto (see "Built: a wrapped line is one line to the
+terminal").
 
 ## Decision: switch first, then remove
 
@@ -657,6 +659,51 @@ through.
 which is where the buffer is highlighted, selected and rendered. The click
 tests live there, since a `Session` hands the painter a finished string.
 
+## Built: a wrapped line is one line to the terminal
+
+Found on 2026-12-03 by running nushell in tmux, not by a test: the screen
+is the same either way. `write_frame` started every row with a move, so a
+line that wrapped reached the terminal as rows that have nothing to do
+with each other. A terminal takes two rows for one line only when it
+wrapped between them itself. After a frame paint a long command was not
+joined again when the window got wider, and copying it out of the
+scrollback gave a line break at every margin. tmux's `capture-pane -J`
+shows it, and the resize tests assumed a reflow the frame never got.
+
+`Row::wrapped` says the row goes on from the one above, set by
+`Builder::glyph` where a grapheme does not fit. `wraps_onto` in `write.rs`
+decides per pair of rows, and the writer then starts the lower one with no
+move: its first cell lands there by the wrap the row above left pending.
+
+- **One cell goes through the wrap.** After it the writer moves to the
+  column the frame has, and writes the rest from there. A terminal that
+  measures a grapheme of the row above differently gets that cell wrong
+  and not the row. This bounds the open point about the cursor, it does
+  not close it.
+- **Only after a row that fills the width.** A row a wide grapheme did not
+  fit on is a column short and stays a line of its own. `vt100` and tmux
+  do not take such rows for one line either, and the terminals differ.
+- **Not after an escape kept as a cell** that follows the last grapheme of
+  the row above: it is sent while the wrap is pending and may end it. A
+  style and a semantic mark do not.
+- **Not on a row with an aside**, above or below. A wrapped row hides the
+  right prompt, so today that is no case. An anchored sub-frame over a
+  wrapped line will make its rows lines of their own while it is open.
+- **The first row shown** always starts from a move.
+- A menu row wider than the screen wraps the same way, as it does when the
+  streaming painter leaves it to the terminal.
+
+`TestScreen::wrapped_rows()` reads the terminal's own flag per row.
+`the_terminal_takes_a_wrapped_line_for_one_after_either_painter` in
+`screen_tests.rs` holds both painters to it, over two paints, and "Rows
+the text wrapped onto" in `frame/tests/write.rs` has the bytes and the
+cases above.
+
+For the row diff: a rewrite of the lower row alone starts from a move and
+must not cost the upper row its flag. Most terminals keep it, none
+promises to, so a wrapped pair is best rewritten from the upper row's
+last cell on.
+
 ## Tabs
 
 A tab reaches the layout as it is: `escape_control` lets it through in the
@@ -1043,18 +1090,10 @@ with `semantic_marks`. `TestScreen` was not taught OSC 133.
 
 ## Pushed and not pushed
 
-The fork holds the branch up to `17570b7`, on `5004447`. Not pushed: the
-merge of `upstream/main` (`9c4fb60`) and what came after it, the switch
-(`f12dfc9`), `begin_paint` (`12bd324`), the tabs (`a4ef1bc`), P3
-(`9524789`, `c893b56`, `9187fa7`), P5 (`67a8727`, `532c2c4`), the region
-map (`513364c`), the two fixes after it (the two commits up to `9123fe9`), P6
-(`553db3b`, `4ea3bcb`), P8 (`a76fa07`, `52f7c17`), the styles (`1daaa0c`,
-`1017b1f`, `58c3d67`, `7015e1f`) and the updates of the handoff. They sit on top of what the fork has, so a plain
-`git push origin feat/frame-painter-v2` does it, no force. P7 is not
-pushed either: `0be79b5` (the menu in the layout), `407fc6b` (painted
-through the frame), `302f854` (clicks), `5f0dcd5` (the numbers),
-`7a8cb6c` (asides as a list and anchored placement) and the commits
-after them.
+The fork holds the branch up to `ab7ce97`, checked on 2026-12-03: P7, the
+demo and the menu's half-screen cap are all there. Not pushed: the soft
+wrap and this note's update, which sit on top, so a plain
+`git push origin feat/frame-painter-v2` does it, no force.
 
 `c2e1e42` is this branch's own copy of the OSC 133 fix. #1352 carries the
 same fix to `main`. The two are not reconciled yet: when #1352 merges, the
