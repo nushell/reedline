@@ -4,10 +4,21 @@
 
 use crate::painting::frame::grid::Frame;
 use crate::painting::frame::layout::{layout, BufferText, LayoutInput, Marks, Span};
-use crate::painting::frame::write::{make_room, write_frame, OnScreen, Room};
+use crate::painting::frame::write::{make_room, write_frame, OnScreen, Place, Room};
 use crate::painting::test_screen::TestScreen;
 use pretty_assertions::assert_eq;
 use rstest::rstest;
+
+/// Written from the top row of the screen, by screen rows.
+const ON_TOP: Place = on_row(0);
+
+/// Written from screen row `anchor`, by screen rows.
+const fn on_row(anchor: u16) -> Place {
+    Place {
+        anchor,
+        cursor: None,
+    }
+}
 
 /// A frame of `> ` and the buffer, the cursor between `before` and
 /// `after`, no continuation.
@@ -58,7 +69,7 @@ fn screen(
     write_frame(
         frame,
         top..frame.height(),
-        anchor,
+        on_row(anchor),
         None,
         width,
         height,
@@ -176,7 +187,7 @@ fn a_row_that_lost_its_right_prompt_is_cleared_to_its_end() {
     let mut out = Vec::new();
     for before in ["ls", "0123456789abcd"] {
         let frame = frame_with_right(before, "");
-        write_frame(&frame, 0..frame.height(), 0, None, 20, 3, &mut out).unwrap();
+        write_frame(&frame, 0..frame.height(), ON_TOP, None, 20, 3, &mut out).unwrap();
     }
     let mut screen = TestScreen::new(20, 3);
     screen.feed(&out);
@@ -191,7 +202,7 @@ fn a_row_that_lost_its_right_prompt_is_cleared_to_its_end() {
 fn the_right_prompt_is_written_between_the_prompt_and_the_buffer() {
     let frame = frame_with_right("ls", "");
     let mut out = Vec::new();
-    write_frame(&frame, 0..frame.height(), 0, None, 20, 3, &mut out).unwrap();
+    write_frame(&frame, 0..frame.height(), ON_TOP, None, 20, 3, &mut out).unwrap();
     let out = String::from_utf8(out).unwrap();
 
     let place = |text: &str| out.find(text).unwrap_or_else(|| panic!("no {text:?}"));
@@ -207,7 +218,7 @@ fn the_right_prompt_is_written_between_the_prompt_and_the_buffer() {
 /// `width` columns wide and 3 rows tall.
 fn written(frame: &Frame, width: u16) -> String {
     let mut out = Vec::new();
-    write_frame(frame, 0..frame.height(), 0, None, width, 3, &mut out).unwrap();
+    write_frame(frame, 0..frame.height(), ON_TOP, None, width, 3, &mut out).unwrap();
     String::from_utf8(out).unwrap()
 }
 
@@ -332,7 +343,7 @@ fn a_line_break_is_not_a_wrap_even_after_a_row_that_fills_the_width() {
 )]
 fn a_wrap_of_the_paint_before_does_not_outlast_it(#[case] before: Frame, #[case] after: Frame) {
     let mut out = Vec::new();
-    write_frame(&before, 0..before.height(), 0, None, 20, 4, &mut out).unwrap();
+    write_frame(&before, 0..before.height(), ON_TOP, None, 20, 4, &mut out).unwrap();
     let over = screen(&out, &after, 0, 0, 20, 4);
     let alone = screen(b"", &after, 0, 0, 20, 4);
     assert_eq!(over.wrapped_rows(), alone.wrapped_rows());
@@ -349,7 +360,16 @@ fn a_wrap_of_the_paint_before_does_not_outlast_it(#[case] before: Frame, #[case]
 #[test]
 fn the_screen_is_cleared_from_the_first_column_before_any_row_is_written() {
     let mut out = Vec::new();
-    write_frame(&lines("ab\ncd", "", 4), 0..2, 1, None, 4, 4, &mut out).unwrap();
+    write_frame(
+        &lines("ab\ncd", "", 4),
+        0..2,
+        on_row(1),
+        None,
+        4,
+        4,
+        &mut out,
+    )
+    .unwrap();
     assert_eq!(
         String::from_utf8(out).unwrap(),
         "\x1b[2;1H\x1b[Jab\x1b[3;1Hcd\x1b[3;3H"
@@ -405,7 +425,7 @@ fn a_row_ending_in_an_escape_that_is_no_style_is_not_wrapped_off() {
 fn the_first_row_shown_starts_from_a_move() {
     let frame = lines("abcdefghij", "", 4);
     let mut out = Vec::new();
-    write_frame(&frame, 1..3, 0, None, 4, 2, &mut out).unwrap();
+    write_frame(&frame, 1..3, ON_TOP, None, 4, 2, &mut out).unwrap();
     assert_eq!(
         String::from_utf8(out).unwrap(),
         "\x1b[1;1H\x1b[Jefghi\x1b[2;2Hj\x1b[2;3H"
@@ -525,7 +545,15 @@ fn on_screen<'a>(frame: &'a Frame, resume: &'a [&'a str], pen: Option<&'a str>) 
         rows: frame.height(),
         resume,
         pen,
-        cursor: frame.cursor,
+    }
+}
+
+/// Written from the top row of the screen, with the terminal's cursor
+/// where a paint of all of `frame` left it.
+fn from_cursor_of(frame: &Frame) -> Place {
+    Place {
+        anchor: 0,
+        cursor: Some(frame.cursor),
     }
 }
 
@@ -535,7 +563,7 @@ fn written_over(before: &Frame, after: &Frame, width: u16) -> String {
     write_frame(
         after,
         0..after.height(),
-        0,
+        from_cursor_of(before),
         Some(&on_screen(before, &[], None)),
         width,
         6,
@@ -875,7 +903,7 @@ fn written_with_marks(
     let pen = write_frame(
         after,
         0..after.height(),
-        0,
+        from_cursor_of(before),
         Some(&on_screen(before, resume, pen)),
         20,
         6,

@@ -17,4 +17,4 @@ pub(crate) use layout::{
 };
 #[cfg(test)]
 pub(crate) use map::region_map_of;
-pub(crate) use write::{make_room, rows_drawn, write_frame, OnScreen};
+pub(crate) use write::{make_room, rows_drawn, write_frame, OnScreen, Place};

@@ -3697,3 +3697,156 @@ fn a_prompt_the_terminal_moved_still_gets_the_rows_it_grows_by() {
     assert_eq!(s.screen.rows(), ["o1", "> ab", "cd", "ef"]);
     assert_eq!(s.screen.cursor(), (2, 3));
 }
+
+// A frame prompt is drawn from the cursor: its screen row is not asked for
+// when it starts, and only by what needs it after.
+
+/// A session whose prompt was started the way `read_line` starts one, with
+/// the frame painter: `output` above it, each a line, and then `unended`,
+/// which does not end its line.
+fn from_the_cursor(width: u16, height: u16, output: &[&str], unended: &str) -> Session {
+    let mut s = Session::after_output(width, height, output);
+    s.host_output(unended.as_bytes());
+    s.painter.set_paints_frames(true);
+    s.painter
+        .initialize_prompt_position_with_size((width, height), None)
+        .expect("the prompt did not start");
+    s
+}
+
+/// The prompt starts on the row the cursor is on, or on the next one where
+/// output is left on that row, and the terminal is not asked where the
+/// cursor is: not for the start, and not for the lines typed after.
+#[rstest::rstest]
+#[case::on_an_empty_row(6, &["out"], "", &["out", "> x", "y"])]
+#[case::below_output_that_did_not_end_its_line(6, &["out"], "abc", &["out", "abc", "> x", "y"])]
+#[case::on_the_last_row(3, &["o1", "o2"], "", &["o2", "> x", "y"])]
+#[case::below_output_left_on_the_last_row(3, &["o1", "o2"], "abc", &["abc", "> x", "y"])]
+fn a_frame_prompt_starts_at_the_cursor_and_asks_for_no_row(
+    #[case] height: u16,
+    #[case] output: &[&str],
+    #[case] unended: &str,
+    #[case] rows: &[&str],
+) {
+    let prompt = FixedPrompt::new("> ", "");
+    let mut s = from_the_cursor(20, height, output, unended);
+
+    s.paint(&prompt, "x", "");
+    s.paint(&prompt, "x\ny", "");
+
+    assert_eq!(s.screen.rows()[..rows.len()], *rows);
+    assert_eq!(s.painter.cursor_queries_for_test(), 0);
+}
+
+/// A message printed above a prompt drawn from the cursor takes the
+/// prompt's rows, and the prompt is drawn below it, with no row asked for.
+#[test]
+fn a_message_above_a_prompt_drawn_from_the_cursor_asks_for_no_row() {
+    let prompt = FixedPrompt::new("> ", "");
+    let mut s = from_the_cursor(20, 6, &["out"], "");
+    s.paint(&prompt, "ab\ncd", "");
+
+    s.commit(&["one", "two"]);
+    s.paint(&prompt, "ab\ncd", "");
+
+    assert_eq!(s.screen.rows()[..5], ["out", "one", "two", "> ab", "cd"]);
+    assert_eq!(s.screen.cursor(), (2, 4));
+    assert_eq!(s.painter.cursor_queries_for_test(), 0);
+}
+
+/// A click comes with a screen row, so the first one asks where the cursor
+/// is, once. The frame on screen is still the one written over after.
+#[test]
+fn a_click_on_a_prompt_drawn_from_the_cursor_asks_for_its_row_once() {
+    let prompt = FixedPrompt::new("> ", "");
+    let mut s = from_the_cursor(20, 6, &["out"], "");
+    s.paint(&prompt, "ab\ncd", "");
+    assert_eq!(s.painter.frame_hit(1, 2), None);
+
+    s.painter.settle_floating_anchor();
+    s.painter.settle_floating_anchor();
+
+    assert_eq!(s.painter.cursor_queries_for_test(), 1);
+    assert_eq!(s.painter.prompt_start_row, PromptStartRow::Verified(1));
+    assert!(s.painter.frame_hit(1, 2).is_some());
+    assert_eq!(s.painter.frame_hit(1, 3), None);
+
+    let sent = sent_by(&mut s, |s| s.paint(&prompt, "ab\ncde", ""));
+    assert!(!sent.contains("ab"), "{sent:?}");
+    assert_eq!(s.screen.rows()[..3], ["out", "> ab", "cde"]);
+}
+
+/// Where something else may have moved the cursor, as an idle callback
+/// may have, the next paint asks where it is and draws all rows from
+/// there.
+#[test]
+fn a_prompt_drawn_from_the_cursor_asks_once_its_cursor_is_in_doubt() {
+    let prompt = FixedPrompt::new("> ", "");
+    let mut s = from_the_cursor(20, 6, &["out"], "");
+    s.paint(&prompt, "ab\ncd", "");
+
+    s.painter.invalidate_prompt_start_row();
+    let sent = sent_by(&mut s, |s| s.paint(&prompt, "ab\ncd", ""));
+
+    assert_eq!(s.painter.cursor_queries_for_test(), 1);
+    assert_eq!(s.painter.prompt_start_row, PromptStartRow::Verified(1));
+    assert!(sent.contains("> ab"), "{sent:?}");
+    assert_eq!(s.screen.rows()[..3], ["out", "> ab", "cd"]);
+    assert_eq!(s.screen.cursor(), (2, 2));
+}
+
+/// The rows a suspended prompt is on are counted from the cursor the
+/// suspension reads.
+#[test]
+fn a_prompt_drawn_from_the_cursor_is_suspended_with_its_screen_rows() {
+    let prompt = FixedPrompt::new("> ", "");
+    let mut s = from_the_cursor(20, 6, &["out"], "");
+    s.paint(&prompt, "ab\ncd", "");
+
+    let state = s.painter.state_before_suspension();
+
+    assert_eq!(*state.previous_prompt_rows_range.start(), 1);
+}
+
+/// On the way out the right prompt is drawn again and the text after the
+/// cursor put back: the screen is the one a prompt with a known row
+/// leaves.
+#[rstest::rstest]
+#[case::the_right_prompt_on_the_first_line(false)]
+#[case::the_right_prompt_on_the_last_line(true)]
+fn a_prompt_drawn_from_the_cursor_exits_as_one_with_a_known_row(#[case] on_last_line: bool) {
+    let prompt = FixedPrompt::new("> ", "").with_right("RIGHT", on_last_line);
+    let exit = |mut s: Session| {
+        s.paint(&prompt, "ab\ncd", "\nef");
+        s.painter.move_cursor_to_end().expect("the exit failed");
+        s.screen.sync(s.painter.stdout.captured());
+        (s.screen.rows(), s.screen.cursor())
+    };
+
+    let known = {
+        let mut s = Session::after_output(20, 8, &["out"]);
+        s.painter.set_paints_frames(true);
+        exit(s)
+    };
+    let from_the_cursor = exit(from_the_cursor(20, 8, &["out"], ""));
+
+    assert_eq!(from_the_cursor, known);
+    assert!(known.0[1].ends_with("RIGHT") || known.0[3].ends_with("RIGHT"));
+}
+
+/// A resize asks for the cursor as it always did, and the prompt has a
+/// screen row from then on.
+#[test]
+fn a_resize_gives_a_prompt_drawn_from_the_cursor_its_row() {
+    let prompt = FixedPrompt::new("> ", "");
+    let mut s = from_the_cursor(20, 6, &["out"], "");
+    s.paint(&prompt, "ab\ncd", "");
+
+    s.painter.handle_resize(20, 6);
+    s.paint(&prompt, "ab\ncd", "");
+
+    assert_eq!(s.painter.cursor_queries_for_test(), 1);
+    assert_eq!(s.painter.prompt_start_row, PromptStartRow::Verified(1));
+    assert_eq!(s.screen.rows()[..3], ["out", "> ab", "cd"]);
+    assert_eq!(s.screen.cursor(), (2, 2));
+}

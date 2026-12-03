@@ -9,13 +9,19 @@
 use crate::painting::frame::grid::{Aside, Frame, Hit, Placement, Position, Rectangle, Source};
 use crate::painting::frame::layout::{layout, sub_frame, BufferText, LayoutInput};
 use crate::painting::frame::region_map_of;
-use crate::painting::frame::write::write_frame;
+use crate::painting::frame::write::{write_frame, Place};
 use crate::painting::test_screen::TestScreen;
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
 /// Columns of the screen in these tests.
 const WIDTH: u16 = 12;
+
+/// Written from the top row of the screen, by screen rows.
+const ON_TOP: Place = Place {
+    anchor: 0,
+    cursor: None,
+};
 
 /// A frame of `before` as the buffer, drawn as it is, with no prompt, on
 /// [`WIDTH`] columns.
@@ -56,7 +62,8 @@ fn anchored(
 /// screen of [`WIDTH`] columns and four rows.
 fn written(frame: &Frame) -> String {
     let mut out = Vec::new();
-    write_frame(frame, 0..frame.height(), 0, None, WIDTH, 4, &mut out).expect("writing to a Vec");
+    write_frame(frame, 0..frame.height(), ON_TOP, None, WIDTH, 4, &mut out)
+        .expect("writing to a Vec");
     String::from_utf8(out).expect("the writer sends text")
 }
 

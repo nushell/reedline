@@ -43,6 +43,21 @@ pub(crate) fn rows_drawn(frame: &Frame, shown: &Range<u16>, anchor: u16, height:
         .min(height.saturating_sub(anchor))
 }
 
+/// Where a frame is written: the screen row its first drawn row goes on,
+/// and where the terminal's cursor is, if the caller knows.
+///
+/// With `cursor` the writer reaches every row from the row the cursor is
+/// on, see [`Moves`], and `anchor` only says how many rows the screen has
+/// room for. Without it every move is to a screen row counted from
+/// `anchor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Place {
+    /// The screen row of the first row drawn, as far as the caller knows.
+    pub(crate) anchor: u16,
+    /// The terminal's cursor, its row counted from the first row drawn.
+    pub(crate) cursor: Option<Position>,
+}
+
 /// What the screen shows from the row a paint starts on: the rows the
 /// paint before it drew there, and nothing below them.
 ///
@@ -67,10 +82,6 @@ pub(crate) struct OnScreen<'a> {
     /// it: what the terminal takes the next cells for. `None` when it is
     /// not known.
     pub(crate) pen: Option<&'a str>,
-    /// Where the terminal's cursor is, its row counted from the one the
-    /// paint starts on: where that paint left it, or the caller moved it
-    /// since.
-    pub(crate) cursor: Position,
 }
 
 impl OnScreen<'_> {
@@ -97,7 +108,7 @@ impl OnScreen<'_> {
 }
 
 /// Draw the rows `shown` of `frame` on the screen, the first of them on
-/// screen row `anchor`, and leave the cursor where the frame puts it.
+/// the row `at` says, and leave the cursor where the frame puts it.
 ///
 /// `shown` is what [`Frame::viewport`] answers: the frame's other rows are
 /// not drawn. Of those rows only what fits between `anchor` and the bottom
@@ -150,22 +161,25 @@ impl OnScreen<'_> {
 /// see [`Pen`], so cells written after some that were skipped may need it
 /// told first what they are.
 ///
-/// With `on_screen` the writer also knows the row its cursor is on, and
-/// reaches every other row by moving up or down from there, see [`Moves`]:
-/// `anchor` then only says how many rows the screen has room for. Without
-/// it every move is to a screen row, counted from `anchor`.
+/// Where `at` has the cursor the writer reaches every row by moving up or
+/// down from the row it is on, see [`Place`]. A paint of all rows then
+/// clears the first row from its first column and the rest from the
+/// second: a clear to the end of the screen from the home cell makes tmux
+/// keep a copy of the whole screen in its history (`scroll-on-clear`), and
+/// the writer does not know whether its first row is the screen's.
 ///
 /// Answers the mark sent last, for the [`OnScreen::pen`] of the next
 /// paint, `None` when none was sent and none known before.
 pub(crate) fn write_frame(
     frame: &Frame,
     shown: Range<u16>,
-    anchor: u16,
+    at: Place,
     on_screen: Option<&OnScreen<'_>>,
     width: u16,
     height: u16,
     out: &mut impl Write,
 ) -> Result<Option<String>> {
+    let Place { anchor, cursor } = at;
     let top = shown.start;
     let visible = rows_drawn(frame, &shown, anchor, height);
     let row_at = |i: u16| &frame.rows[usize::from(top + i)];
@@ -197,11 +211,17 @@ pub(crate) fn write_frame(
     }
     let mut moves = Moves {
         anchor,
-        relative: on_screen.is_some(),
-        row: on_screen.map(|screen| screen.cursor.row),
-        column: on_screen.map(|screen| screen.cursor.col),
+        relative: cursor.is_some(),
+        row: cursor.map(|cursor| cursor.row),
+        column: cursor.map(|cursor| cursor.col),
     };
     match on_screen {
+        None if anchor < height && cursor.is_some() => {
+            moves.to(0, 0, out)?;
+            out.queue(Clear(ClearType::UntilNewLine))?;
+            moves.to(1, 0, out)?;
+            out.queue(Clear(ClearType::FromCursorDown))?;
+        }
         None if anchor < height => {
             moves.to(0, 0, out)?;
             out.queue(Clear(ClearType::FromCursorDown))?;
