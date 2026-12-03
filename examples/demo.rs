@@ -145,7 +145,7 @@ const KEYS: &[(&str, &str)] = &[
     ("Ctrl-X", "history menu, again for its next page"),
     ("Ctrl-R", "reverse history search"),
     ("Alt-Enter", "newline in the buffer"),
-    ("Ctrl-O", "edit the buffer in `vi`"),
+    ("Ctrl-O", "edit the buffer in `$VISUAL`, `$EDITOR` or `vi`"),
     ("F5 / F6 / F7", "switch to emacs / vi normal / helix normal"),
     (
         "mouse click",
@@ -631,11 +631,20 @@ fn add_edit_modes(line_editor: Reedline, start: StartMode) -> Reedline {
     )
 }
 
-/// Adding vi as text editor
+/// Adds the editor Ctrl-O opens the buffer in: `$VISUAL`, else `$EDITOR`,
+/// else `vi`, which not every system has. The variable may carry
+/// arguments, as in `code --wait`.
 fn add_buffer_editor(line_editor: Reedline) -> Reedline {
     let unique = RandomState::new().hash_one(std::process::id());
     let temp_file = temp_dir().join(format!("reedline-demo-{unique:x}.nu"));
-    let mut command = Command::new("vi");
+    let editor = ["VISUAL", "EDITOR"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find(|editor| !editor.trim().is_empty())
+        .unwrap_or_else(|| "vi".into());
+    let mut words = editor.split_whitespace();
+    let mut command = Command::new(words.next().unwrap_or("vi"));
+    command.args(words);
     command.arg(&temp_file);
     line_editor.with_buffer_editor(command, temp_file)
 }
