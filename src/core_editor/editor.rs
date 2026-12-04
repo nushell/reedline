@@ -2121,9 +2121,17 @@ impl Editor {
 
 /// Replaces the selection, if any, then inserts the clipboard content before
 /// the caret. Linewise content lands above the current line (vi `P`).
+///
+/// An empty clipboard pastes nothing and must not turn the command into a
+/// delete of the selection. That is also how a system clipboard reads when it
+/// cannot be reached or holds no text.
 fn insert_clipboard_content_before(line_buffer: &mut LineBuffer, clipboard: &mut dyn Clipboard) {
+    let content = clipboard.get();
+    if content.0.is_empty() {
+        return;
+    }
     line_buffer.delete_selection();
-    match clipboard.get() {
+    match content {
         (content, Granularity::CharWise) => {
             line_buffer.insert_str(&content);
         }
@@ -2139,13 +2147,19 @@ fn insert_clipboard_content_before(line_buffer: &mut LineBuffer, clipboard: &mut
 
 /// Replaces the selection, if any, then inserts the clipboard content after
 /// the caret. Linewise content lands below the current line (vi `p`).
+///
+/// An empty clipboard is a no-op, as in [`insert_clipboard_content_before`].
 fn insert_clipboard_content_after(line_buffer: &mut LineBuffer, clipboard: &mut dyn Clipboard) {
+    let content = clipboard.get();
+    if content.0.is_empty() {
+        return;
+    }
     // After replacing a selection the cursor already sits at the deletion
     // point, so it must NOT skip a grapheme; only the plain no-selection `p`
     // steps past the grapheme under the cursor before inserting.
     let had_selection = line_buffer.selection_anchor().is_some();
     line_buffer.delete_selection();
-    match clipboard.get() {
+    match content {
         (content, Granularity::CharWise) => {
             if !had_selection {
                 line_buffer.move_right();
@@ -2777,6 +2791,33 @@ mod test {
         editor.run_edit_command(&EditCommand::PasteCutBufferBefore);
         assert_eq!(editor.get_buffer(), "xyzlo");
         assert_eq!(editor.get_selection(), None);
+    }
+
+    /// Vim refuses to paste an empty register (E353) instead of deleting the
+    /// selection the paste would have replaced.
+    #[rstest]
+    #[case::after(EditCommand::PasteCutBufferAfter)]
+    #[case::before(EditCommand::PasteCutBufferBefore)]
+    #[case::emacs_yank(EditCommand::Paste)]
+    fn paste_of_an_empty_cut_buffer_keeps_the_selected_text(#[case] paste: EditCommand) {
+        let mut editor = vi_editor("foo bar", PromptViMode::Normal);
+        editor.line_buffer.set_cursor(Cursor::new(4, 7));
+
+        editor.run_edit_command(&paste);
+
+        assert_eq!(editor.get_buffer(), "foo bar");
+    }
+
+    #[test]
+    fn paste_after_of_an_empty_cut_buffer_leaves_the_cursor_alone() {
+        let mut editor = vi_editor("abc", PromptViMode::Normal);
+        editor.move_to_position(0, false);
+        editor.commit_cursor();
+
+        editor.run_edit_command(&EditCommand::PasteCutBufferAfter);
+
+        assert_eq!(editor.get_buffer(), "abc");
+        assert_eq!(editor.insertion_point(), 0);
     }
 
     #[test]
