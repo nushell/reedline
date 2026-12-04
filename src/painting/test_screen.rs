@@ -47,6 +47,15 @@ impl TestScreen {
         }
     }
 
+    /// Give the screen another size, as a window that is resized. Nothing
+    /// is laid out again as a terminal would: a test feeds what a reflow
+    /// leaves.
+    pub(crate) fn resize(&mut self, width: u16, height: u16) {
+        let width = std::num::NonZero::new(width).unwrap();
+        let height = std::num::NonZero::new(height).unwrap();
+        self.parser.screen_mut().set_size(height, width);
+    }
+
     /// Feed bytes that did not come from the painter, such as output a host
     /// printed before the prompt.
     pub(crate) fn feed(&mut self, bytes: &[u8]) {

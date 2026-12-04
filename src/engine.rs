@@ -2630,6 +2630,9 @@ impl Reedline {
         // After a frame paint the frame says what is under the pointer, and
         // there is no snapshot to ask: that paint dropped it.
         if self.mouse_click_mode.is_enabled() {
+            // A click comes with its screen row, and a prompt drawn from
+            // the cursor has not asked for its own until now.
+            self.painter.settle_floating_anchor();
             let buffer = self.editor.get_buffer();
             if let Some(click) = self.painter.click_in_frame(column, row, buffer) {
                 match click {
