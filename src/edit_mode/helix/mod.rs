@@ -52,6 +52,9 @@ enum Pending {
     MatchStepTwo(MatchAction),
     /// `mr` is waiting for the second text object
     MatchReplace(TextObjectType),
+    /// `Space` is waiting for the system clipboard command (`y`/`Y`/`p`/`P`/`R`).
+    #[cfg(feature = "system_clipboard")]
+    Space,
 }
 
 /// Every parse_event will result in one of three outcomes:
@@ -77,6 +80,9 @@ enum Verb {
     Undo,
     Redo,
     Paste(Direction),
+    /// `Space p`/`Space P`. [`Verb::Paste`] from the system clipboard.
+    #[cfg(feature = "system_clipboard")]
+    PasteSystem(Direction),
     /// Open a blank line below (`Forward`, `o`) or above (`Backward`, `O`).
     OpenLine(Direction),
     /// `%`. Whole-buffer, so both edges move and no [`MotionTarget`] applies.
@@ -130,6 +136,12 @@ enum Op {
     Lowercase,
     /// `R`. Replace the selection with the yanked text.
     ReplaceWithYanked,
+    /// `Space y`/`Space Y`. `Yank` into the system clipboard.
+    #[cfg(feature = "system_clipboard")]
+    YankSystem,
+    /// `Space R`. `ReplaceWithYanked` from the system clipboard.
+    #[cfg(feature = "system_clipboard")]
+    ReplaceWithSystem,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,7 +193,7 @@ pub struct Helix {
     mode: HelixMode,
     /// Count prefix being accumulated (`3w`).
     count: Option<usize>,
-    /// Prefix key waiting for its argument (`f`/`r`/`g`/`m`).
+    /// Prefix key waiting for its argument (`f`/`r`/`g`/`m`/`Space`).
     pending: Option<Pending>,
 }
 
@@ -446,6 +458,20 @@ fn complete_pending(pending: Pending, count: usize, key: KeyEvent) -> Outcome {
                 None,
             )
         }
+        // Each mirrors its plain twin, `next_mode` included. One selection
+        // makes upstream's "all selections" `y` and "main selection" `Y` the
+        // same command.
+        #[cfg(feature = "system_clipboard")]
+        Pending::Space => {
+            let verb = match ch {
+                'y' | 'Y' => Verb::OnSelection(Op::YankSystem),
+                'p' => Verb::PasteSystem(Direction::Forward),
+                'P' => Verb::PasteSystem(Direction::Backward),
+                'R' => Verb::OnSelection(Op::ReplaceWithSystem),
+                _ => return Outcome::Reject,
+            };
+            exec(count, verb, Some(HelixMode::Normal))
+        }
     }
 }
 
@@ -487,6 +513,10 @@ fn interpret(mode: HelixMode, count: Option<usize>, key: KeyEvent) -> Outcome {
             }),
             'r' => Outcome::Absorb(Pending::Replace),
             'm' => Outcome::Absorb(Pending::MatchStepOne),
+            // Without the feature there is no clipboard to reach, so `Space`
+            // falls through to the reject arm.
+            #[cfg(feature = "system_clipboard")]
+            ' ' => Outcome::Absorb(Pending::Space),
             'w' => exec(
                 count,
                 Verb::SelectingMotion(word(WordKind::Word, WordEdge::Start, Direction::Forward)),
@@ -611,6 +641,12 @@ fn interpret(mode: HelixMode, count: Option<usize>, key: KeyEvent) -> Outcome {
     }
 }
 
+/// The edit event running `command` against the system clipboard.
+#[cfg(feature = "system_clipboard")]
+fn on_system_clipboard(command: EditCommand) -> ReedlineEvent {
+    ReedlineEvent::Edit(vec![EditCommand::OnSystemClipboard(Box::new(command))])
+}
+
 /// Lowers an `Action` onto `ReedlineEvent`
 fn lower(action: Action, mode: HelixMode) -> ReedlineEvent {
     let event = match action.verb {
@@ -641,6 +677,14 @@ fn lower(action: Action, mode: HelixMode) -> ReedlineEvent {
             Op::ReplaceWithYanked => ReedlineEvent::Edit(vec![EditCommand::ReplaceSelection {
                 count: action.count,
             }]),
+            // Not `OnSystemClipboard(CopySelection)`: that would fill the cut
+            // buffer too, and helix writes the `+` register alone.
+            #[cfg(feature = "system_clipboard")]
+            Op::YankSystem => ReedlineEvent::Edit(vec![EditCommand::CopySelectionSystem]),
+            #[cfg(feature = "system_clipboard")]
+            Op::ReplaceWithSystem => on_system_clipboard(EditCommand::ReplaceSelection {
+                count: action.count,
+            }),
         },
         Verb::Collapse(dir) => ReedlineEvent::Edit(vec![EditCommand::CollapseSelection(dir)]),
         // Only the first open seeks; the rest go *above* the blank line it just
@@ -666,6 +710,12 @@ fn lower(action: Action, mode: HelixMode) -> ReedlineEvent {
             count: action.count,
             select_pasted: mode == HelixMode::Normal,
         }]),
+        #[cfg(feature = "system_clipboard")]
+        Verb::PasteSystem(direction) => on_system_clipboard(EditCommand::PasteAtSelectionEdge {
+            direction,
+            count: action.count,
+            select_pasted: mode == HelixMode::Normal,
+        }),
         // Each press grows the selection one line, thus a count is just the
         // command repeated: it re-reads the selection every time.
         Verb::SelectAll => ReedlineEvent::Edit(vec![EditCommand::SelectAll]),
@@ -1687,6 +1737,128 @@ mod test {
             ])
         );
         assert_eq!(helix.mode, HelixMode::Normal);
+    }
+
+    // ---- system clipboard (`Space` prefix) ----
+
+    #[cfg(feature = "system_clipboard")]
+    mod system_clipboard {
+        use super::*;
+        use pretty_assertions::assert_eq;
+
+        fn yank() -> ReedlineEvent {
+            ReedlineEvent::Edit(vec![EditCommand::CopySelectionSystem])
+        }
+
+        fn paste(direction: Direction, count: usize) -> ReedlineEvent {
+            on_system_clipboard(EditCommand::PasteAtSelectionEdge {
+                direction,
+                count,
+                select_pasted: true,
+            })
+        }
+
+        fn replace(count: usize) -> ReedlineEvent {
+            on_system_clipboard(EditCommand::ReplaceSelection { count })
+        }
+
+        #[rstest]
+        #[case::yank('y', yank())]
+        #[case::yank_main('Y', yank())]
+        #[case::paste_after('p', paste(Direction::Forward, 1))]
+        #[case::paste_before('P', paste(Direction::Backward, 1))]
+        #[case::replace('R', replace(1))]
+        fn space_reaches_the_system_clipboard(#[case] c: char, #[case] expected: ReedlineEvent) {
+            let mut helix = normal();
+            assert_eq!(helix.parse_event(chr(' ')), ReedlineEvent::None);
+            assert_eq!(helix.pending, Some(Pending::Space));
+            assert_eq!(
+                helix.parse_event(chr(c)),
+                ReedlineEvent::Multiple(vec![expected, ReedlineEvent::Repaint])
+            );
+            assert_eq!(helix.pending, None);
+        }
+
+        #[rstest]
+        #[case::paste('p', paste(Direction::Forward, 3))]
+        #[case::replace('R', replace(3))]
+        fn count_before_space_rides_in_the_command(
+            #[case] c: char,
+            #[case] expected: ReedlineEvent,
+        ) {
+            // As with `3p`: one command carrying 3, so every copy ends up
+            // selected.
+            let mut helix = normal();
+            let _ = helix.parse_event(chr('3'));
+            let _ = helix.parse_event(chr(' '));
+            assert_eq!(
+                helix.parse_event(chr(c)),
+                ReedlineEvent::Multiple(vec![expected, ReedlineEvent::Repaint])
+            );
+            assert_eq!(helix.count, None);
+        }
+
+        #[rstest]
+        #[case('y')]
+        #[case('p')]
+        #[case('R')]
+        fn space_commands_leave_select_mode(#[case] c: char) {
+            let mut helix = normal();
+            let _ = helix.parse_event(chr('v'));
+            let _ = helix.parse_event(chr(' '));
+            let _ = helix.parse_event(chr(c));
+            assert_eq!(helix.mode, HelixMode::Normal);
+        }
+
+        #[test]
+        fn an_unknown_key_after_space_is_dropped() {
+            // `w` must not run as a motion once `Space` has claimed it.
+            let mut helix = normal();
+            let _ = helix.parse_event(chr(' '));
+            assert_eq!(helix.parse_event(chr('w')), ReedlineEvent::None);
+            assert_eq!(helix.pending, None);
+        }
+
+        #[rstest]
+        #[case::bare(&[' '])]
+        #[case::with_a_count(&['3', ' '])]
+        fn esc_drops_a_half_typed_space(#[case] prefix: &[char]) {
+            let mut helix = normal();
+            for &c in prefix {
+                let _ = helix.parse_event(chr(c));
+            }
+            assert_eq!(helix.pending, Some(Pending::Space));
+
+            let _ = helix.parse_event(key(KeyCode::Esc, KeyModifiers::NONE));
+
+            assert_eq!(helix.pending, None);
+            assert_eq!(helix.count, None);
+            // The next key is an ordinary one again: a plain yank into the
+            // cut buffer, once.
+            assert_eq!(
+                helix.parse_event(chr('y')),
+                ReedlineEvent::Multiple(vec![
+                    ReedlineEvent::Edit(vec![EditCommand::CopySelection]),
+                    ReedlineEvent::Repaint,
+                ])
+            );
+        }
+    }
+
+    #[cfg(not(feature = "system_clipboard"))]
+    #[test]
+    fn space_is_inert_without_the_system_clipboard() {
+        let mut helix = normal();
+        assert_eq!(helix.parse_event(chr(' ')), ReedlineEvent::None);
+        assert_eq!(helix.pending, None);
+        // The next key is an ordinary one again, not a `Space` argument.
+        assert_eq!(
+            helix.parse_event(chr('y')),
+            ReedlineEvent::Multiple(vec![
+                ReedlineEvent::Edit(vec![EditCommand::CopySelection]),
+                ReedlineEvent::Repaint,
+            ])
+        );
     }
 
     // ---- open line ----

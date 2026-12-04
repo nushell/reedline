@@ -112,6 +112,16 @@ impl Editor {
     }
 
     pub(crate) fn run_edit_command(&mut self, command: &EditCommand) -> EditCommandStatus {
+        // The wrapped command comes back through here and does the selection
+        // and undo bookkeeping below itself.
+        #[cfg(feature = "system_clipboard")]
+        if let EditCommand::OnSystemClipboard(command) = command {
+            return self.run_on_system_clipboard(command);
+        }
+        if let EditCommand::Repeat { count, command } = command {
+            return self.repeat(*count, command);
+        }
+
         let initial_cursor = self.line_buffer.cursor();
         let mut status = EditCommandStatus::Applied;
 
@@ -419,24 +429,36 @@ impl Editor {
             }
             #[cfg(feature = "system_clipboard")]
             EditCommand::PasteSystem => self.paste_from_system(),
+            // Handled before the match, see the top of this function.
+            #[cfg(feature = "system_clipboard")]
+            EditCommand::OnSystemClipboard(_) => (),
+            EditCommand::Repeat { .. } => (),
             EditCommand::CutTextObject { text_object } => self.cut_text_object(*text_object),
             EditCommand::CopyTextObject { text_object } => self.copy_text_object(*text_object),
             EditCommand::AddTextObject { text_object } => self.add_text_object(*text_object),
             EditCommand::RemoveTextObject { text_object } => self.remove_text_object(*text_object),
             EditCommand::ReplaceTextObject { old, new } => self.replace_text_object(*old, *new),
         }
+        // The system clipboard twin of `CopySelection` below. It sits apart
+        // because a `cfg` cannot gate one alternative of a pattern.
+        #[cfg(feature = "system_clipboard")]
+        let system_copy = matches!(command, EditCommand::CopySelectionSystem);
+        #[cfg(not(feature = "system_clipboard"))]
+        let system_copy = false;
         let leaves_selection = matches!(command.edit_type(), EditType::MoveCursor { select: true })
             || matches!(
                 command,
                 EditCommand::PasteAtSelectionEdge { .. } | EditCommand::ReplaceSelection { .. }
             )
-            || (matches!(
-                command,
-                EditCommand::CopySelection
-                    | EditCommand::LowercaseSelection
-                    | EditCommand::UppercaseSelection
-                    | EditCommand::SwitchcaseSelection
-            ) && self.edit_mode.retains_selection_after_edit())
+            || ((system_copy
+                || matches!(
+                    command,
+                    EditCommand::CopySelection
+                        | EditCommand::LowercaseSelection
+                        | EditCommand::UppercaseSelection
+                        | EditCommand::SwitchcaseSelection
+                ))
+                && self.edit_mode.retains_selection_after_edit())
             || matches!(
                 command,
                 EditCommand::ReplaceTextObject { .. }
@@ -1229,6 +1251,100 @@ impl Editor {
             .set_cursor(Cursor::new(start, start + replacement.len()));
     }
 
+    /// Run `command` for [`EditCommand::OnSystemClipboard`], whose docs carry
+    /// the rules.
+    ///
+    /// A paste reads a scratch buffer that holds the clipboard text with its
+    /// line endings normalised: another program may have put `\r\n` there,
+    /// which the cut buffer never needs since it only holds text cut from the
+    /// line. Any other command runs on an empty scratch buffer, and what it
+    /// leaves there goes to both. A command that cuts nothing leaves the
+    /// scratch buffer empty, thus both untouched.
+    #[cfg(feature = "system_clipboard")]
+    fn run_on_system_clipboard(&mut self, command: &EditCommand) -> EditCommandStatus {
+        // A doubled wrapper has nothing to add to a single one.
+        if let EditCommand::OnSystemClipboard(command) = command {
+            return self.run_on_system_clipboard(command);
+        }
+        if command.reads_cut_buffer() {
+            let (content, granularity) = self.system_clipboard.get();
+            let content = line::normalize_line_endings(&content);
+            // Text another program put there has no type. Vim reads one off
+            // it: text that ends in a line ending is lines.
+            let granularity = if content.ends_with('\n') {
+                Granularity::LineWise
+            } else {
+                granularity
+            };
+            let mut scratch = get_local_clipboard();
+            scratch.set(&content, granularity);
+            let cut_buffer = std::mem::replace(&mut self.cut_buffer, scratch);
+            let status = self.run_edit_command(command);
+            self.cut_buffer = cut_buffer;
+            return status;
+        }
+
+        let cut_buffer = std::mem::replace(&mut self.cut_buffer, get_local_clipboard());
+        let status = self.run_edit_command(command);
+        let (content, granularity) = self.cut_buffer.get();
+        self.cut_buffer = cut_buffer;
+        if !content.is_empty() {
+            self.cut_buffer.set(&content, granularity);
+            self.system_clipboard.set(&content, granularity);
+        }
+        status
+    }
+
+    /// Run `command` `count` times for [`EditCommand::Repeat`], whose docs
+    /// carry the rules.
+    ///
+    /// Every run starts on an empty scratch buffer, so the piece it cut can
+    /// be told from what an earlier run left. A run that fills the scratch
+    /// buffer without shortening the line copied: its repeats would copy the
+    /// same text again, thus the last one stands alone. A linewise piece gets
+    /// the terminator it stands for, since the last line of the buffer is cut
+    /// without one.
+    fn repeat(&mut self, count: usize, command: &EditCommand) -> EditCommandStatus {
+        let mut status = EditCommandStatus::Inapplicable;
+        let mut run = |editor: &mut Self| {
+            if editor.run_edit_command(command) == EditCommandStatus::Applied {
+                status = EditCommandStatus::Applied;
+            }
+        };
+        if command.reads_cut_buffer() {
+            (0..count).for_each(|_| run(self));
+            return status;
+        }
+
+        let cut_buffer = std::mem::replace(&mut self.cut_buffer, get_local_clipboard());
+        let mut gathered = (String::new(), Granularity::CharWise);
+        for _ in 0..count {
+            self.cut_buffer.set("", Granularity::CharWise);
+            let len = self.line_buffer.len();
+            run(self);
+            let (mut piece, granularity) = self.cut_buffer.get();
+            if piece.is_empty() {
+                continue;
+            }
+            if self.line_buffer.len() == len {
+                gathered.0.clear();
+            } else if granularity == Granularity::LineWise && !piece.ends_with('\n') {
+                piece.push('\n');
+            }
+            if command.cuts_backward() {
+                gathered.0.insert_str(0, &piece);
+            } else {
+                gathered.0.push_str(&piece);
+            }
+            gathered.1 = granularity;
+        }
+        self.cut_buffer = cut_buffer;
+        if !gathered.0.is_empty() {
+            self.cut_buffer.set(&gathered.0, gathered.1);
+        }
+        status
+    }
+
     fn move_right_until_char(
         &mut self,
         c: char,
@@ -1670,9 +1786,25 @@ impl Editor {
         self.line_buffer.insert_newline();
     }
 
+    /// Paste the system clipboard at the caret, replacing a selection.
+    ///
+    /// Always as characters: this is the paste of the insert modes, where
+    /// text lands where the caret is. A line yanked with vi's `"+yy` leaves
+    /// the clipboard marked linewise, which is for `"+p` to read. Line
+    /// endings are normalised as on every paste from the clipboard, since
+    /// another program may have put `\r\n` there.
+    ///
+    /// An empty clipboard pastes nothing and keeps the selection, see
+    /// [`insert_clipboard_content_before`].
     #[cfg(feature = "system_clipboard")]
     fn paste_from_system(&mut self) {
-        insert_clipboard_content_before(&mut self.line_buffer, self.system_clipboard.deref_mut());
+        let (content, _) = self.system_clipboard.get();
+        if content.is_empty() {
+            return;
+        }
+        self.line_buffer.delete_selection();
+        self.line_buffer
+            .insert_str(&line::normalize_line_endings(&content));
     }
 
     fn paste_cut_buffer_before(&mut self) {
@@ -2216,6 +2348,22 @@ mod test {
         let mut editor = editor_with(buffer);
         editor.set_edit_mode(PromptEditMode::Vi(vi_mode));
         editor
+    }
+
+    /// Put a local clipboard holding `content` where the OS one sits, so a
+    /// test neither needs a display server nor clobbers the clipboard of
+    /// whoever runs it.
+    #[cfg(feature = "system_clipboard")]
+    fn with_local_system_clipboard(mut editor: Editor, content: &str) -> Editor {
+        editor.system_clipboard = get_local_clipboard();
+        editor.system_clipboard.set(content, Granularity::CharWise);
+        editor
+    }
+
+    /// Run `command` the way vi's `"+` and helix's `Space` lower it.
+    #[cfg(feature = "system_clipboard")]
+    fn run_on_system(editor: &mut Editor, command: EditCommand) {
+        editor.run_edit_command(&EditCommand::OnSystemClipboard(Box::new(command)));
     }
 
     // The Vi-normal cursor invariant ("cursor never rests past the last
@@ -3822,6 +3970,601 @@ mod test {
             editor.run_edit_command(&EditCommand::CopySelectionSystem);
             editor.run_edit_command(&EditCommand::PasteSystem);
             pretty_assertions::assert_eq!(editor.line_buffer.len(), s.len() * 2);
+        }
+    }
+
+    /// [`EditCommand::OnSystemClipboard`] as vi's `"+` lowers it, checked
+    /// against vim's register rules.
+    #[cfg(feature = "system_clipboard")]
+    mod system_register {
+        use super::*;
+        use pretty_assertions::assert_eq;
+
+        /// Vi normal mode at the buffer start, with an empty clipboard.
+        fn vi_editor(buffer: &str) -> Editor {
+            let editor = super::vi_editor(buffer, PromptViMode::Normal);
+            let mut editor = with_local_system_clipboard(editor, "");
+            editor.move_to_position(0, false);
+            editor.commit_cursor();
+            editor
+        }
+
+        fn yank_line() -> EditCommand {
+            EditCommand::Copy {
+                target: MotionTarget::LineEdge(Direction::Forward),
+                granularity: Granularity::LineWise,
+            }
+        }
+
+        /// `"+yy`: vim's unnamed register follows the register that was
+        /// written, so a plain `p` afterwards pastes the same line.
+        #[test]
+        fn a_yank_fills_the_clipboard_and_the_cut_buffer_alike() {
+            let mut editor = vi_editor("foo\nbar");
+            editor.cut_buffer.set("reg", Granularity::CharWise);
+
+            run_on_system(&mut editor, yank_line());
+
+            let yanked = editor.system_clipboard.get();
+            assert!(yanked.0.starts_with("foo"));
+            assert_eq!(yanked.1, Granularity::LineWise);
+            assert_eq!(editor.cut_buffer.get(), yanked);
+        }
+
+        /// `"+p` reads the clipboard and leaves the unnamed register alone.
+        #[test]
+        fn a_paste_reads_the_clipboard_and_keeps_the_cut_buffer() {
+            let mut editor = vi_editor("ab");
+            editor.system_clipboard.set("XY", Granularity::CharWise);
+            editor.cut_buffer.set("reg", Granularity::CharWise);
+
+            run_on_system(&mut editor, EditCommand::PasteCutBufferAfter);
+
+            assert_eq!(editor.get_buffer(), "aXYb");
+            assert_eq!(editor.cut_buffer.get().0, "reg");
+            assert_eq!(editor.system_clipboard.get().0, "XY");
+        }
+
+        /// `"+yy` then `"+p`: the linewise type survives the round trip, as it
+        /// does in vim while it still owns the selection.
+        #[test]
+        fn a_yanked_line_pastes_back_as_a_line() {
+            let mut editor = vi_editor("foo\nbar");
+
+            run_on_system(&mut editor, yank_line());
+            run_on_system(&mut editor, EditCommand::PasteCutBufferAfter);
+
+            assert_eq!(editor.get_buffer(), "foo\nfoo\nbar");
+        }
+
+        /// A command that cuts nothing must not wipe either register.
+        #[rstest]
+        #[case::a_motion(EditCommand::MoveRight { select: false })]
+        #[case::a_cut_with_nothing_to_cut(EditCommand::CutFromLineStart)]
+        fn a_command_that_cuts_nothing_leaves_both_alone(#[case] command: EditCommand) {
+            let mut editor = vi_editor("ab");
+            editor.system_clipboard.set("keep", Granularity::CharWise);
+            editor.cut_buffer.set("reg", Granularity::CharWise);
+
+            run_on_system(&mut editor, command);
+
+            assert_eq!(editor.system_clipboard.get().0, "keep");
+            assert_eq!(editor.cut_buffer.get().0, "reg");
+        }
+
+        /// Visual `"+y`: the wrapper must leave the selection for the yank.
+        #[test]
+        fn the_wrapped_command_still_sees_the_selection() {
+            let mut editor = vi_editor("foo bar");
+            editor.line_buffer.set_cursor(Cursor::new(4, 7));
+
+            run_on_system(&mut editor, EditCommand::CopySelection);
+
+            assert_eq!(editor.system_clipboard.get().0, "bar");
+        }
+
+        /// A doubled wrapper still reads the clipboard: swapping the two
+        /// buffers twice would hand the paste the cut buffer back.
+        #[test]
+        fn a_doubled_wrapper_reads_the_clipboard_once() {
+            let mut editor = vi_editor("ab");
+            editor.system_clipboard.set("XY", Granularity::CharWise);
+            editor.cut_buffer.set("reg", Granularity::CharWise);
+
+            run_on_system(
+                &mut editor,
+                EditCommand::OnSystemClipboard(Box::new(EditCommand::PasteCutBufferAfter)),
+            );
+
+            assert_eq!(editor.get_buffer(), "aXYb");
+        }
+
+        /// Visual `"+p` and `"+P` with nothing on the clipboard, which is
+        /// also how an unreadable clipboard reads: vim refuses the paste
+        /// (E353) instead of deleting the selection it would have replaced.
+        #[rstest]
+        #[case::after(EditCommand::PasteCutBufferAfter)]
+        #[case::before(EditCommand::PasteCutBufferBefore)]
+        fn a_paste_of_an_empty_clipboard_keeps_the_selected_text(#[case] paste: EditCommand) {
+            let mut editor = vi_editor("foo bar");
+            editor.line_buffer.set_cursor(Cursor::new(4, 7));
+            editor.cut_buffer.set("reg", Granularity::CharWise);
+
+            run_on_system(&mut editor, paste);
+
+            assert_eq!(editor.get_buffer(), "foo bar");
+            assert_eq!(editor.cut_buffer.get().0, "reg");
+        }
+
+        /// Another program may have put `\r\n` or a lone `\r` on the
+        /// clipboard. `"+p` and `"+P` take them as `\n`, like helix `Space p`
+        /// and a bracketed paste.
+        #[rstest]
+        #[case::after(EditCommand::PasteCutBufferAfter, "aX\nY\nZb")]
+        #[case::before(EditCommand::PasteCutBufferBefore, "X\nY\nZab")]
+        fn a_paste_normalises_the_line_endings_of_the_clipboard(
+            #[case] paste: EditCommand,
+            #[case] expected: &str,
+        ) {
+            let mut editor = vi_editor("ab");
+            editor
+                .system_clipboard
+                .set("X\r\nY\rZ", Granularity::CharWise);
+
+            run_on_system(&mut editor, paste);
+
+            assert_eq!(editor.get_buffer(), expected);
+            // The clipboard itself is not rewritten.
+            assert_eq!(editor.system_clipboard.get().0, "X\r\nY\rZ");
+        }
+
+        /// A line copied in another program arrives without a type. Vim
+        /// takes text that ends in a line ending as lines, so `"+p` puts it
+        /// below the current line and `"+P` above it.
+        #[rstest]
+        #[case::after(EditCommand::PasteCutBufferAfter, "ab\nX\ncd")]
+        #[case::before(EditCommand::PasteCutBufferBefore, "X\nab\ncd")]
+        #[case::crlf(EditCommand::PasteCutBufferAfter, "ab\nX\ncd")]
+        fn a_paste_of_foreign_text_ending_in_a_line_ending_is_linewise(
+            #[case] paste: EditCommand,
+            #[case] expected: &str,
+        ) {
+            let mut editor = vi_editor("ab\ncd");
+            editor.system_clipboard.set("X\r\n", Granularity::CharWise);
+
+            run_on_system(&mut editor, paste);
+
+            assert_eq!(editor.get_buffer(), expected);
+        }
+
+        /// Visual `"+p`: the paste that replaces a selection.
+        #[test]
+        fn a_paste_over_a_selection_normalises_line_endings() {
+            let mut editor = vi_editor("foo bar");
+            editor.line_buffer.set_cursor(Cursor::new(4, 7));
+            editor.system_clipboard.set("X\r\nY", Granularity::CharWise);
+
+            run_on_system(&mut editor, EditCommand::PasteCutBufferAfter);
+
+            assert_eq!(editor.get_buffer(), "foo X\nY");
+        }
+
+        /// The plain cut buffer only ever holds text cut from the buffer, and
+        /// a round trip must hand it back unchanged.
+        #[test]
+        fn a_plain_paste_keeps_the_line_endings_of_the_cut_buffer() {
+            let mut editor = vi_editor("ab");
+            editor.cut_buffer.set("X\r\nY", Granularity::CharWise);
+
+            editor.run_edit_command(&EditCommand::PasteCutBufferAfter);
+
+            assert_eq!(editor.get_buffer(), "aX\r\nYb");
+        }
+
+        /// `Ctrl-Shift-v` refuses an empty clipboard the way `"+P` does.
+        #[test]
+        fn paste_system_of_an_empty_clipboard_keeps_the_selected_text() {
+            let mut editor = vi_editor("foo bar");
+            editor.line_buffer.set_cursor(Cursor::new(4, 7));
+
+            editor.run_edit_command(&EditCommand::PasteSystem);
+
+            assert_eq!(editor.get_buffer(), "foo bar");
+        }
+
+        /// `"+yy` marks the clipboard linewise for `"+p`. `Ctrl-Shift-v` is
+        /// the paste of the insert modes and puts text where the caret is,
+        /// not on a line above it.
+        #[test]
+        fn paste_system_after_a_yanked_line_pastes_at_the_caret() {
+            let mut editor = vi_editor("foo\nbar");
+            run_on_system(&mut editor, yank_line());
+            let yanked = editor.system_clipboard.get().0;
+            editor.line_buffer.set_cursor(Cursor::point(5));
+
+            editor.run_edit_command(&EditCommand::PasteSystem);
+
+            assert_eq!(editor.get_buffer(), format!("foo\nb{yanked}ar"));
+        }
+
+        #[test]
+        fn paste_system_normalises_the_line_endings_of_the_clipboard() {
+            let mut editor = vi_editor("ab");
+            editor
+                .system_clipboard
+                .set("X\r\nY\rZ", Granularity::CharWise);
+            editor.line_buffer.set_cursor(Cursor::point(1));
+
+            editor.run_edit_command(&EditCommand::PasteSystem);
+
+            assert_eq!(editor.get_buffer(), "aX\nY\nZb");
+        }
+    }
+
+    /// The `"+` register typed as key events: [`Vi`] lowers each key and the
+    /// editor runs what comes out, the way the engine does between two paints.
+    #[cfg(feature = "system_clipboard")]
+    mod typed_system_register {
+        use super::*;
+        use crate::{EditMode, ReedlineEvent, ReedlineRawEvent, Vi};
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        use pretty_assertions::assert_eq;
+
+        struct Typed {
+            vi: Vi,
+            editor: Editor,
+        }
+
+        impl Typed {
+            /// Vi normal mode at the start of `buffer`, with `clipboard` on a
+            /// stand-in for the system clipboard.
+            fn new(buffer: &str, clipboard: &str) -> Self {
+                let editor = with_local_system_clipboard(editor_with(buffer), clipboard);
+                let mut typed = Self {
+                    vi: Vi::default(),
+                    editor,
+                };
+                typed.esc();
+                typed.editor.move_to_position(0, false);
+                typed.editor.commit_cursor();
+                typed
+            }
+
+            fn press(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+                let raw =
+                    ReedlineRawEvent::try_from(Event::Key(KeyEvent::new(code, modifiers))).unwrap();
+                let event = self.vi.parse_event(raw);
+                self.editor.sync_edit_mode(self.vi.edit_mode());
+                self.run(event);
+                self.editor.set_edit_mode(self.vi.edit_mode());
+            }
+
+            /// Type `keys` one character at a time, an uppercase letter with
+            /// `Shift` held as a terminal reports it.
+            fn keys(&mut self, keys: &str) {
+                for c in keys.chars() {
+                    let modifiers = if c.is_ascii_uppercase() {
+                        KeyModifiers::SHIFT
+                    } else {
+                        KeyModifiers::NONE
+                    };
+                    self.press(KeyCode::Char(c), modifiers);
+                }
+            }
+
+            fn esc(&mut self) {
+                self.press(KeyCode::Esc, KeyModifiers::NONE);
+            }
+
+            /// The part of the engine's event handling these tests need.
+            fn run(&mut self, event: ReedlineEvent) {
+                match event {
+                    ReedlineEvent::Edit(commands) => {
+                        for command in &commands {
+                            self.editor.run_edit_command(command);
+                        }
+                    }
+                    ReedlineEvent::Multiple(events) => {
+                        for event in events {
+                            self.run(event);
+                        }
+                    }
+                    ReedlineEvent::Esc => self.editor.clear_selection(),
+                    _ => {}
+                }
+            }
+
+            fn mode(&self) -> PromptEditMode {
+                self.vi.edit_mode()
+            }
+
+            fn clipboard(&mut self) -> String {
+                self.editor.system_clipboard.get().0
+            }
+
+            fn cut_buffer(&mut self) -> String {
+                self.editor.cut_buffer.get().0
+            }
+        }
+
+        const NORMAL: PromptEditMode = PromptEditMode::Vi(PromptViMode::Normal);
+        const VISUAL: PromptEditMode = PromptEditMode::Vi(PromptViMode::Visual);
+
+        /// `foo bar` with `bar` selected in visual mode.
+        fn bar_selected(clipboard: &str) -> Typed {
+            let mut typed = Typed::new("foo bar", clipboard);
+            typed.keys("wve");
+            assert_eq!(typed.mode(), VISUAL);
+            assert_eq!(typed.editor.get_selection(), Some((4, 7)));
+            typed
+        }
+
+        #[rstest]
+        #[case::plus("\"+y")]
+        #[case::star("\"*y")]
+        fn a_visual_yank_copies_the_selection_to_the_clipboard(#[case] keys: &str) {
+            let mut typed = bar_selected("old");
+
+            typed.keys(keys);
+
+            assert_eq!(typed.clipboard(), "bar");
+            assert_eq!(typed.cut_buffer(), "bar");
+            assert_eq!(typed.editor.get_buffer(), "foo bar");
+            assert_eq!(typed.mode(), NORMAL);
+        }
+
+        #[rstest]
+        #[case::d("\"+d")]
+        #[case::x("\"+x")]
+        fn a_visual_delete_cuts_the_selection_to_the_clipboard(#[case] keys: &str) {
+            let mut typed = bar_selected("old");
+
+            typed.keys(keys);
+
+            assert_eq!(typed.clipboard(), "bar");
+            assert_eq!(typed.cut_buffer(), "bar");
+            assert_eq!(typed.editor.get_buffer(), "foo ");
+            assert_eq!(typed.mode(), NORMAL);
+        }
+
+        #[rstest]
+        #[case::after("\"+p")]
+        #[case::before("\"+P")]
+        #[case::star("\"*p")]
+        fn a_visual_paste_replaces_the_selection_by_the_clipboard(#[case] keys: &str) {
+            let mut typed = bar_selected("X\r\nY");
+            typed.editor.cut_buffer.set("reg", Granularity::CharWise);
+
+            typed.keys(keys);
+
+            assert_eq!(typed.editor.get_buffer(), "foo X\nY");
+            assert_eq!(typed.clipboard(), "X\r\nY");
+            assert_eq!(typed.cut_buffer(), "reg");
+        }
+
+        #[rstest]
+        #[case::after("\"+p")]
+        #[case::before("\"+P")]
+        fn a_visual_paste_of_an_empty_clipboard_keeps_the_selected_text(#[case] keys: &str) {
+            let mut typed = bar_selected("");
+
+            typed.keys(keys);
+
+            assert_eq!(typed.editor.get_buffer(), "foo bar");
+        }
+
+        /// `Esc` after `"` or `"+` drops the prefix: the next key is a plain
+        /// command on the cut buffer, not a register name or a clipboard cut.
+        #[rstest]
+        #[case::after_the_quote("\"")]
+        #[case::after_the_register("\"+")]
+        #[case::after_a_count_and_the_register("2\"+")]
+        fn esc_drops_a_half_typed_register(#[case] prefix: &str) {
+            let mut typed = Typed::new("+abc", "keep");
+
+            typed.keys(prefix);
+            typed.esc();
+            typed.keys("x");
+
+            assert_eq!(typed.editor.get_buffer(), "abc");
+            assert_eq!(typed.cut_buffer(), "+");
+            assert_eq!(typed.clipboard(), "keep");
+            assert_eq!(typed.mode(), NORMAL);
+        }
+
+        /// A count makes one cut of the whole counted text, as in vim, rather
+        /// than a run of cuts that each replace the clipboard.
+        #[rstest]
+        #[case::count_after_the_prefix("abcdef", "\"+3x", "abc", "def")]
+        #[case::count_before_the_prefix("abcdef", "3\"+x", "abc", "def")]
+        #[case::count_on_both_sides("abcdef", "2\"+2x", "abcd", "ef")]
+        #[case::words("one two three four", "\"+3dw", "one two three ", "four")]
+        #[case::words_counted_first("one two three four", "3\"+dw", "one two three ", "four")]
+        #[case::words_counted_on_the_motion(
+            "one two three four",
+            "\"+d3w",
+            "one two three ",
+            "four"
+        )]
+        #[case::chars_to_the_left("abcdef", "$\"+3X", "cde", "abf")]
+        #[case::words_to_the_left("ab cd ef", "$\"+2db", "cd e", "ab f")]
+        #[case::lines("a\nb\nc", "\"+2dd", "a\nb\n", "c")]
+        #[case::a_change("one two three four", "\"+2cw", "one two", " three four")]
+        fn a_counted_cut_puts_all_of_it_on_the_clipboard(
+            #[case] buffer: &str,
+            #[case] keys: &str,
+            #[case] clipboard: &str,
+            #[case] rest: &str,
+        ) {
+            let mut typed = Typed::new(buffer, "old");
+
+            typed.keys(keys);
+
+            assert_eq!(typed.clipboard(), clipboard);
+            assert_eq!(typed.cut_buffer(), clipboard);
+            assert_eq!(typed.editor.get_buffer(), rest);
+        }
+
+        /// The last line of the buffer is cut without a terminator, which
+        /// must not glue it to the line gathered before it.
+        #[test]
+        fn counted_lines_are_gathered_as_lines_up_to_the_last_one() {
+            let mut typed = Typed::new("a\nb\nc", "old");
+            typed.editor.move_to_position(2, false);
+            typed.editor.commit_cursor();
+
+            typed.keys("\"+2dd");
+
+            assert_eq!(
+                typed.editor.system_clipboard.get(),
+                ("b\nc\n".to_string(), Granularity::LineWise)
+            );
+            assert_eq!(typed.editor.get_buffer(), "a");
+
+            typed.keys("\"+p");
+            assert_eq!(typed.editor.get_buffer(), "a\nb\nc");
+        }
+
+        #[rstest]
+        #[case::to_a_found_char("a b c d", 0, "\"+2dfb", "a b", " c d")]
+        #[case::back_to_a_found_char("a b c d", 6, "\"+2dFb", "b c ", "a d")]
+        fn a_counted_find_is_gathered_in_line_order(
+            #[case] buffer: &str,
+            #[case] at: usize,
+            #[case] keys: &str,
+            #[case] clipboard: &str,
+            #[case] rest: &str,
+        ) {
+            let mut typed = Typed::new(buffer, "old");
+            typed.editor.move_to_position(at, false);
+            typed.editor.commit_cursor();
+
+            typed.keys(keys);
+
+            assert_eq!(typed.clipboard(), clipboard);
+            assert_eq!(typed.editor.get_buffer(), rest);
+        }
+
+        /// The count is one cut, two sequences are two: the second replaces
+        /// what the first put on the clipboard.
+        #[test]
+        fn a_second_sequence_replaces_the_clipboard() {
+            let mut typed = Typed::new("abcdef", "old");
+
+            typed.keys("\"+x\"+x");
+
+            assert_eq!(typed.clipboard(), "b");
+            assert_eq!(typed.editor.get_buffer(), "cdef");
+        }
+
+        #[test]
+        fn dot_repeats_a_counted_cut_as_one_cut() {
+            let mut typed = Typed::new("abcdef", "old");
+
+            typed.keys("\"+3x.");
+
+            assert_eq!(typed.clipboard(), "def");
+            assert_eq!(typed.editor.get_buffer(), "");
+        }
+
+        #[test]
+        fn a_counted_paste_reads_the_clipboard_every_time() {
+            let mut typed = Typed::new("ab", "XY");
+            typed.editor.cut_buffer.set("reg", Granularity::CharWise);
+
+            typed.keys("\"+3p");
+
+            assert_eq!(typed.editor.get_buffer(), "aXYbXYXY");
+            assert_eq!(typed.clipboard(), "XY");
+            assert_eq!(typed.cut_buffer(), "reg");
+        }
+
+        /// A count does not widen a yank yet, with or without a register:
+        /// every repeat copies the same line. The clipboard must hold it
+        /// once, not once per repeat.
+        #[test]
+        fn a_counted_yank_keeps_one_copy() {
+            let mut typed = Typed::new("a\nb\nc", "old");
+
+            typed.keys("\"+3yy");
+
+            assert_eq!(typed.clipboard(), "a\n");
+            assert_eq!(typed.editor.get_buffer(), "a\nb\nc");
+        }
+    }
+
+    /// [`EditCommand::Repeat`] on the plain cut buffer.
+    mod repeat {
+        use super::*;
+        use pretty_assertions::assert_eq;
+
+        fn repeat(count: usize, command: EditCommand) -> EditCommand {
+            EditCommand::Repeat {
+                count,
+                command: Box::new(command),
+            }
+        }
+
+        /// Vi normal mode on `abcdef` with the cursor on byte `at`.
+        fn editor_at(at: usize) -> Editor {
+            let mut editor = vi_editor("abcdef", PromptViMode::Normal);
+            editor.move_to_position(at, false);
+            editor.commit_cursor();
+            editor.cut_buffer.set("reg", Granularity::CharWise);
+            editor
+        }
+
+        #[rstest]
+        #[case::forward(0, EditCommand::CutChar, "abc", "def")]
+        #[case::backward(5, EditCommand::CutCharLeft, "cde", "abf")]
+        fn the_pieces_are_gathered_in_line_order(
+            #[case] at: usize,
+            #[case] command: EditCommand,
+            #[case] cut: &str,
+            #[case] rest: &str,
+        ) {
+            let mut editor = editor_at(at);
+
+            let status = editor.run_edit_command(&repeat(3, command));
+
+            assert_eq!(status, EditCommandStatus::Applied);
+            assert_eq!(editor.cut_buffer.get().0, cut);
+            assert_eq!(editor.get_buffer(), rest);
+        }
+
+        #[rstest]
+        #[case::nothing_to_cut(0, repeat(3, EditCommand::CutCharLeft))]
+        #[case::a_motion(0, repeat(3, EditCommand::MoveRight { select: false }))]
+        #[case::no_runs(0, repeat(0, EditCommand::CutChar))]
+        fn a_run_that_cuts_nothing_keeps_the_cut_buffer(
+            #[case] at: usize,
+            #[case] command: EditCommand,
+        ) {
+            let mut editor = editor_at(at);
+
+            editor.run_edit_command(&command);
+
+            assert_eq!(editor.cut_buffer.get().0, "reg");
+            assert_eq!(editor.get_buffer(), "abcdef");
+        }
+
+        #[test]
+        fn a_copy_is_kept_once() {
+            let mut editor = editor_at(0);
+
+            editor.run_edit_command(&repeat(3, EditCommand::CopyRight));
+
+            assert_eq!(editor.cut_buffer.get().0, "a");
+        }
+
+        #[test]
+        fn a_paste_reads_the_cut_buffer_on_every_run() {
+            let mut editor = editor_at(0);
+
+            editor.run_edit_command(&repeat(2, EditCommand::PasteCutBufferBefore));
+
+            assert_eq!(editor.get_buffer(), "regregabcdef");
+            assert_eq!(editor.cut_buffer.get().0, "reg");
         }
     }
 
@@ -5936,6 +6679,85 @@ mod test {
             });
 
             assert_eq!(editor.get_buffer(), "foo\nbar\nbaz");
+        }
+
+        /// The `Space` commands of helix mode.
+        #[cfg(feature = "system_clipboard")]
+        mod system_clipboard {
+            use super::*;
+            use pretty_assertions::assert_eq;
+
+            /// `foo bar` with `bar` selected and `content` on the system
+            /// clipboard.
+            fn editor_with_clipboard(content: &str) -> Editor {
+                let mut editor = with_local_system_clipboard(helix_editor("foo bar"), content);
+                editor.line_buffer.set_cursor(Cursor::new(4, 7));
+                editor
+            }
+
+            /// `Space y` fills the system clipboard, leaves the register alone
+            /// and keeps the selection, as `y` does.
+            #[test]
+            fn yank_fills_the_system_clipboard_only() {
+                let mut editor = editor_with_clipboard("");
+                editor.cut_buffer.set("reg", Granularity::CharWise);
+
+                editor.run_edit_command(&EditCommand::CopySelectionSystem);
+
+                assert_eq!(editor.system_clipboard.get().0, "bar");
+                assert_eq!(editor.cut_buffer.get().0, "reg");
+                assert_eq!(editor.get_selection(), Some((4, 7)));
+            }
+
+            /// `Space p`/`Space P` read the system clipboard, not the register.
+            #[rstest]
+            #[case::after(Direction::Forward, "foo barXY", (7, 9))]
+            #[case::before(Direction::Backward, "foo XYbar", (4, 6))]
+            fn paste_reads_the_system_clipboard(
+                #[case] direction: Direction,
+                #[case] buffer: &str,
+                #[case] selection: (usize, usize),
+            ) {
+                let mut editor = editor_with_clipboard("XY");
+                editor.cut_buffer.set("reg", Granularity::CharWise);
+
+                run_on_system(
+                    &mut editor,
+                    EditCommand::PasteAtSelectionEdge {
+                        direction,
+                        count: 1,
+                        select_pasted: true,
+                    },
+                );
+
+                assert_eq!(editor.get_buffer(), buffer);
+                assert_eq!(editor.get_selection(), Some(selection));
+                assert_eq!(editor.cut_buffer.get().0, "reg");
+            }
+
+            /// `Space R` reads the system clipboard, not the register.
+            #[test]
+            fn replace_reads_the_system_clipboard() {
+                let mut editor = editor_with_clipboard("XY");
+                editor.cut_buffer.set("reg", Granularity::CharWise);
+
+                run_on_system(&mut editor, EditCommand::ReplaceSelection { count: 1 });
+
+                assert_eq!(editor.get_buffer(), "foo XY");
+                assert_eq!(editor.get_selection(), Some((4, 6)));
+                assert_eq!(editor.cut_buffer.get().0, "reg");
+            }
+
+            /// An empty clipboard must not turn `Space R` into a delete.
+            #[test]
+            fn replace_from_an_empty_clipboard_keeps_the_selection() {
+                let mut editor = editor_with_clipboard("");
+
+                run_on_system(&mut editor, EditCommand::ReplaceSelection { count: 1 });
+
+                assert_eq!(editor.get_buffer(), "foo bar");
+                assert_eq!(editor.get_selection(), Some((4, 7)));
+            }
         }
 
         /// Helix `R`: the selection becomes the yanked text, which stays
