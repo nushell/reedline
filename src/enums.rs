@@ -335,6 +335,12 @@ impl MotionTarget {
     }
 }
 
+/// What [`EditCommand::PasteAtSelectionEdge`] did before it could be told not
+/// to select the pasted text.
+fn select_pasted_default() -> bool {
+    true
+}
+
 /// Editing actions which can be mapped to key bindings.
 ///
 /// Executed by `Reedline::run_edit_commands()`
@@ -662,7 +668,9 @@ pub enum EditCommand {
         count: usize,
         /// Whether the pasted text becomes the selection, as in helix normal
         /// mode. Otherwise the selection stays on the text it covered, as in
-        /// helix select mode.
+        /// helix select mode. A command serialised before the field existed
+        /// reads as `true`, which is what the paste did then.
+        #[serde(default = "select_pasted_default")]
         select_pasted: bool,
     },
 
@@ -1424,5 +1432,29 @@ impl TryFrom<Event> for ReedlineRawEvent {
 impl From<ReedlineRawEvent> for Event {
     fn from(event: ReedlineRawEvent) -> Self {
         event.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Direction;
+
+    /// A host may keep bindings serialised. One written before
+    /// `select_pasted` existed must still read, and mean what it did.
+    #[test]
+    fn a_paste_serialised_without_select_pasted_still_selects_the_text() {
+        let command: EditCommand =
+            serde_json::from_str(r#"{"PasteAtSelectionEdge":{"direction":"Forward","count":2}}"#)
+                .unwrap();
+
+        assert_eq!(
+            command,
+            EditCommand::PasteAtSelectionEdge {
+                direction: Direction::Forward,
+                count: 2,
+                select_pasted: true,
+            }
+        );
     }
 }
