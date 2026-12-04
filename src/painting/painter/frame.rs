@@ -9,8 +9,8 @@ use nu_ansi_term::Style;
 use std::{borrow::Cow, ops::Range};
 
 use crate::painting::frame::{
-    click_offset, layout, make_room, rows_drawn, rows_in, rows_of, write_frame, Frame, Hit,
-    LayoutInput, Marks, MenuSlot, OnScreen, Place, Position, Source,
+    click_offset, layout, make_room, rows_above_cursor_after_reflow, rows_drawn, rows_in, rows_of,
+    write_frame, Frame, Hit, LayoutInput, Marks, MenuSlot, OnScreen, Place, Position, Source,
 };
 
 use super::*;
@@ -55,6 +55,10 @@ pub(super) struct PaintedFrame {
     room: u16,
     /// What `W::writes` said when the paint was flushed.
     writes: u64,
+    /// Whether the terminal was resized since and has laid the rows out
+    /// again on its own. The cells are then no longer where the paint put
+    /// them, even on a screen that is back to the size it was drawn on.
+    reflowed: bool,
     /// The semantic mark the paint sent last, which is what the terminal
     /// takes the cells of the next one for until it is sent another.
     pen: Option<String>,
@@ -589,6 +593,7 @@ impl Painter {
                 size: (width, height),
                 // Set once the paint is flushed, below.
                 writes: 0,
+                reflowed: false,
                 pen,
             };
             if floating.is_some() {
@@ -674,8 +679,51 @@ impl Painter {
                 PromptStartRow::Floating(_) => true,
                 _ => false,
             };
-            anchored && self.terminal_size == painted.size && self.stdout.writes() == painted.writes
+            anchored
+                && !painted.reflowed
+                && self.terminal_size == painted.size
+                && self.stdout.writes() == painted.writes
         })
+    }
+
+    /// Keep a prompt drawn from the cursor so through a resize, and say
+    /// whether it was kept: the terminal is not asked where the cursor is.
+    ///
+    /// A terminal lays its lines out again for the new width and takes the
+    /// cursor along. What the next paint needs is how many rows above the
+    /// cursor the prompt starts now, and the frame on screen says that, see
+    /// [`rows_above_cursor_after_reflow`]. The paint then draws all rows
+    /// from where the reflow left the first one, so the prompt moves once,
+    /// with the terminal, and not a second time.
+    ///
+    /// Not kept without a frame the screen still shows as it was painted:
+    /// then nothing says where the cursor is, and it is asked for. Counted
+    /// from the frame as painted, so a second resize before the next paint
+    /// is counted from the same rows.
+    pub(super) fn follow_reflow(&mut self) -> bool {
+        if !matches!(self.prompt_start_row, PromptStartRow::Floating(_)) {
+            return false;
+        }
+        let (width, _) = self.terminal_size;
+        let writes = self.stdout.writes();
+        let Some(painted) = self
+            .painted_frame
+            .as_mut()
+            .filter(|painted| painted.writes == writes)
+        else {
+            return false;
+        };
+        let below = rows_above_cursor_after_reflow(
+            &painted.frame,
+            &painted.shown,
+            painted.rows,
+            painted.cursor(),
+            painted.size.0,
+            width,
+        );
+        painted.reflowed = true;
+        self.prompt_start_row = PromptStartRow::Floating(below);
+        true
     }
 
     /// The frame of the last paint, while the screen still shows it: the

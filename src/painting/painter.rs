@@ -2265,6 +2265,11 @@ impl Painter {
         let term = var_os("TERM");
         self.term_is_dumb = term_is_dumb(term.as_deref());
 
+        // A prompt drawn from the cursor needs no screen row. Where the
+        // reflow left its first row, the frame on screen tells.
+        if self.follow_reflow() {
+            return;
+        }
         self.invalidate_prompt_start_row();
 
         // `cursor::position()` is blocking and can time out, but a

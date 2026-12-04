@@ -505,6 +505,90 @@ fn wraps_onto(above: &Row, row: &Row, width: u16) -> bool {
         && row.asides.is_empty()
 }
 
+/// The column after the last cell of `row` that shows: where a terminal
+/// takes the line to end when it lays it out again. Blanks in no style at
+/// the end are left out, as an erased cell is. Terminals differ on blanks
+/// that were written, and a row taken for shorter than it is leaves a row
+/// behind above the prompt, where one taken for longer has the prompt
+/// drawn over the output above it.
+fn extent_of(row: &Row) -> u16 {
+    let end_of = |from: u16, cells: &[Cell]| {
+        let shows = |cell: &Cell| {
+            cell.width > 0
+                && (cell.style != CellStyle::default()
+                    || !cell.grapheme.trim_matches(' ').is_empty())
+        };
+        let kept = cells.iter().rposition(shows).map_or(0, |last| last + 1);
+        match kept {
+            0 => 0,
+            kept => from.saturating_add(width_of(&cells[..kept])),
+        }
+    };
+    row.asides
+        .iter()
+        .map(|aside| end_of(aside.column, &aside.cells))
+        .fold(end_of(0, &row.cells), u16::max)
+}
+
+/// How many rows below the first row drawn the cursor is once a terminal
+/// has laid a frame out again for `new_width` columns, as terminals do on
+/// their own when the window is resized: the reflow.
+///
+/// The frame is the one on screen, drawn `width` columns wide: `rows` of
+/// its rows from `shown.start`, the cursor left at `cursor`, its row
+/// counted from the first one drawn. A terminal lays out lines, not rows.
+/// Rows it wrapped itself are one line, see [`wraps_onto`], which it cuts
+/// again at the new width, and every other row is a line of its own, which
+/// takes more rows where it is wider than the screen now. The cursor stays
+/// on the cell it was on.
+///
+/// A terminal that does not reflow leaves the cursor where it was, which
+/// this cannot tell. Where the two differ the count is the lower one, see
+/// [`extent_of`].
+pub(crate) fn rows_above_cursor_after_reflow(
+    frame: &Frame,
+    shown: &Range<u16>,
+    rows: u16,
+    cursor: Position,
+    width: u16,
+    new_width: u16,
+) -> u16 {
+    if new_width == 0 {
+        return cursor.row;
+    }
+    let drawn: Vec<&Row> = frame
+        .rows
+        .iter()
+        .skip(usize::from(shown.start))
+        .take(usize::from(rows))
+        .collect();
+    let (width, new_width) = (u32::from(width), u32::from(new_width));
+    let cursor_row = usize::from(cursor.row);
+    let mut above = 0u32;
+    let mut first = 0;
+    while first < drawn.len() {
+        // The rows of one line: this row and those the terminal wrapped
+        // onto from it.
+        let mut end = first + 1;
+        while end < drawn.len() && wraps_onto(drawn[end - 1], drawn[end], width as u16) {
+            end += 1;
+        }
+        let full_rows = (end - first - 1) as u32;
+        let extent = full_rows * width + u32::from(extent_of(drawn[end - 1]));
+        let line_rows = extent.div_ceil(new_width).max(1);
+        if (first..end).contains(&cursor_row) {
+            let before = (cursor_row - first) as u32 * width + u32::from(cursor.col);
+            // At the end of a line that fills its last row the cursor is on
+            // that row, not on one after it.
+            above += (before / new_width).min(line_rows - 1);
+            break;
+        }
+        above += line_rows;
+        first = end;
+    }
+    u16::try_from(above).unwrap_or(u16::MAX)
+}
+
 /// Draw `row`, which has asides, on a screen `width` columns wide. `at` is
 /// the writer's cursor and the row to draw on, counted as [`Moves::row`].
 ///

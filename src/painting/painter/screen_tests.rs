@@ -3834,13 +3834,85 @@ fn a_prompt_drawn_from_the_cursor_exits_as_one_with_a_known_row(#[case] on_last_
     assert!(known.0[1].ends_with("RIGHT") || known.0[3].ends_with("RIGHT"));
 }
 
-/// A resize asks for the cursor as it always did, and the prompt has a
-/// screen row from then on.
+/// A resize asks for no cursor either. The terminal lays the rows out
+/// again and takes the cursor along, and the prompt is drawn from where
+/// that left its first row: `reflowed` is the block as a terminal leaves it
+/// at 10 columns, written from the row below the output.
+#[rstest::rstest]
+#[case::no_row_wider_than_the_screen("ab\ncd", "> ab\r\ncd", &["> ab", "cd"], 1)]
+#[case::a_row_above_the_cursor_that_takes_two_now(
+    "abcdefghijkl\ncd",
+    "> abcdefgh\r\nijkl\r\ncd",
+    &["> abcdefgh", "ijkl", "cd"],
+    2
+)]
+#[case::the_cursor_on_the_second_row_of_its_line(
+    "ab\nabcdefghijkl",
+    "> ab\r\nabcdefghij\r\nkl",
+    &["> ab", "abcdefghij", "kl"],
+    2
+)]
+fn a_resize_leaves_a_prompt_drawn_from_the_cursor_without_a_row(
+    #[case] buffer: &str,
+    #[case] reflowed: &str,
+    #[case] block: &[&str],
+    #[case] below: u16,
+) {
+    let prompt = FixedPrompt::new("> ", "");
+    let mut s = from_the_cursor(20, 8, &["out"], "");
+    s.paint(&prompt, buffer, "");
+
+    s.screen.resize(10, 8);
+    s.painter.stdout.terminal_screen().resize(10, 8);
+    s.host_output(format!("\x1b[2;1H\x1b[J{reflowed}").as_bytes());
+    s.painter.stdout.terminal_is_now((10, 8));
+    s.painter.handle_resize(10, 8);
+    s.paint(&prompt, buffer, "");
+
+    assert_eq!(s.painter.cursor_queries_for_test(), 0);
+    assert_eq!(s.painter.prompt_start_row, PromptStartRow::Floating(below));
+    assert_eq!(
+        s.screen.rows()[..block.len() + 1],
+        [&["out"], block].concat()
+    );
+    assert_eq!(
+        s.screen
+            .rows()
+            .get(block.len() + 1)
+            .map_or("", |row| row.as_str()),
+        ""
+    );
+}
+
+/// Wider again, the lines the terminal had wrapped are one row each, and
+/// the prompt is still drawn from its first row.
 #[test]
-fn a_resize_gives_a_prompt_drawn_from_the_cursor_its_row() {
+fn a_resize_back_to_the_first_width_draws_all_rows_again() {
+    let prompt = FixedPrompt::new("> ", "");
+    let buffer = "abcdefghijkl\ncd";
+    let mut s = from_the_cursor(20, 8, &["out"], "");
+    s.paint(&prompt, buffer, "");
+
+    s.painter.stdout.terminal_is_now((10, 8));
+    s.painter.handle_resize(10, 8);
+    s.painter.stdout.terminal_is_now((20, 8));
+    s.painter.handle_resize(20, 8);
+    let sent = sent_by(&mut s, |s| s.paint(&prompt, buffer, ""));
+
+    assert!(sent.contains("abcdefghijkl"), "{sent:?}");
+    assert_eq!(s.painter.cursor_queries_for_test(), 0);
+    assert_eq!(s.screen.rows()[..3], ["out", "> abcdefghijkl", "cd"]);
+    assert_eq!(s.screen.cursor(), (2, 2));
+}
+
+/// Where something was written since the frame was painted, nothing says
+/// where the cursor is, and the resize asks for it as it always did.
+#[test]
+fn a_resize_after_other_output_asks_for_the_cursor() {
     let prompt = FixedPrompt::new("> ", "");
     let mut s = from_the_cursor(20, 6, &["out"], "");
     s.paint(&prompt, "ab\ncd", "");
+    s.painter.invalidate_prompt_start_row();
 
     s.painter.handle_resize(20, 6);
     s.paint(&prompt, "ab\ncd", "");
