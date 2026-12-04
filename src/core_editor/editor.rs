@@ -1261,8 +1261,16 @@ impl Editor {
         }
         if command.reads_cut_buffer() {
             let (content, granularity) = self.system_clipboard.get();
+            let content = line::normalize_line_endings(&content);
+            // Text another program put there has no type. Vim reads one off
+            // it: text that ends in a line ending is lines.
+            let granularity = if content.ends_with('\n') {
+                Granularity::LineWise
+            } else {
+                granularity
+            };
             let mut scratch = get_local_clipboard();
-            scratch.set(&line::normalize_line_endings(&content), granularity);
+            scratch.set(&content, granularity);
             let cut_buffer = std::mem::replace(&mut self.cut_buffer, scratch);
             let status = self.run_edit_command(command);
             self.cut_buffer = cut_buffer;
@@ -1771,9 +1779,25 @@ impl Editor {
         self.line_buffer.insert_newline();
     }
 
+    /// Paste the system clipboard at the caret, replacing a selection.
+    ///
+    /// Always as characters: this is the paste of the insert modes, where
+    /// text lands where the caret is. A line yanked with vi's `"+yy` leaves
+    /// the clipboard marked linewise, which is for `"+p` to read. Line
+    /// endings are normalised as on every paste from the clipboard, since
+    /// another program may have put `\r\n` there.
+    ///
+    /// An empty clipboard pastes nothing and keeps the selection, see
+    /// [`insert_clipboard_content_before`].
     #[cfg(feature = "system_clipboard")]
     fn paste_from_system(&mut self) {
-        insert_clipboard_content_before(&mut self.line_buffer, self.system_clipboard.deref_mut());
+        let (content, _) = self.system_clipboard.get();
+        if content.is_empty() {
+            return;
+        }
+        self.line_buffer.delete_selection();
+        self.line_buffer
+            .insert_str(&line::normalize_line_endings(&content));
     }
 
     fn paste_cut_buffer_before(&mut self) {
@@ -4087,6 +4111,25 @@ mod test {
             assert_eq!(editor.system_clipboard.get().0, "X\r\nY\rZ");
         }
 
+        /// A line copied in another program arrives without a type. Vim
+        /// takes text that ends in a line ending as lines, so `"+p` puts it
+        /// below the current line and `"+P` above it.
+        #[rstest]
+        #[case::after(EditCommand::PasteCutBufferAfter, "ab\nX\ncd")]
+        #[case::before(EditCommand::PasteCutBufferBefore, "X\nab\ncd")]
+        #[case::crlf(EditCommand::PasteCutBufferAfter, "ab\nX\ncd")]
+        fn a_paste_of_foreign_text_ending_in_a_line_ending_is_linewise(
+            #[case] paste: EditCommand,
+            #[case] expected: &str,
+        ) {
+            let mut editor = vi_editor("ab\ncd");
+            editor.system_clipboard.set("X\r\n", Granularity::CharWise);
+
+            run_on_system(&mut editor, paste);
+
+            assert_eq!(editor.get_buffer(), expected);
+        }
+
         /// Visual `"+p`: the paste that replaces a selection.
         #[test]
         fn a_paste_over_a_selection_normalises_line_endings() {
@@ -4111,7 +4154,7 @@ mod test {
             assert_eq!(editor.get_buffer(), "aX\r\nYb");
         }
 
-        /// `Ctrl-Shift-v` shares the paste path of `"+P`.
+        /// `Ctrl-Shift-v` refuses an empty clipboard the way `"+P` does.
         #[test]
         fn paste_system_of_an_empty_clipboard_keeps_the_selected_text() {
             let mut editor = vi_editor("foo bar");
@@ -4120,6 +4163,34 @@ mod test {
             editor.run_edit_command(&EditCommand::PasteSystem);
 
             assert_eq!(editor.get_buffer(), "foo bar");
+        }
+
+        /// `"+yy` marks the clipboard linewise for `"+p`. `Ctrl-Shift-v` is
+        /// the paste of the insert modes and puts text where the caret is,
+        /// not on a line above it.
+        #[test]
+        fn paste_system_after_a_yanked_line_pastes_at_the_caret() {
+            let mut editor = vi_editor("foo\nbar");
+            run_on_system(&mut editor, yank_line());
+            let yanked = editor.system_clipboard.get().0;
+            editor.line_buffer.set_cursor(Cursor::point(5));
+
+            editor.run_edit_command(&EditCommand::PasteSystem);
+
+            assert_eq!(editor.get_buffer(), format!("foo\nb{yanked}ar"));
+        }
+
+        #[test]
+        fn paste_system_normalises_the_line_endings_of_the_clipboard() {
+            let mut editor = vi_editor("ab");
+            editor
+                .system_clipboard
+                .set("X\r\nY\rZ", Granularity::CharWise);
+            editor.line_buffer.set_cursor(Cursor::point(1));
+
+            editor.run_edit_command(&EditCommand::PasteSystem);
+
+            assert_eq!(editor.get_buffer(), "aX\nY\nZb");
         }
     }
 

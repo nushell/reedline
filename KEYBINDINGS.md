@@ -94,7 +94,7 @@ With the `system_clipboard` feature enabled, this set also carries:
 | --- | --- |
 | `Ctrl-Shift-x` | Cut the selection to the system clipboard |
 | `Ctrl-Shift-c` | Copy the selection to the system clipboard |
-| `Ctrl-Shift-v` | Paste from the system clipboard |
+| `Ctrl-Shift-v` | Paste from the system clipboard at the cursor, with `\r\n` and a lone `\r` turned into `\n`. An empty or unreadable clipboard pastes nothing and leaves a selection as it is |
 
 ### Selection
 
@@ -132,7 +132,7 @@ Reedline's default when no edit mode is configured. All four
 | `Alt-d` | Cut the word to the right |
 | `Ctrl-k` | Cut to the end of the line, or join the next line when already at the end |
 | `Ctrl-u` | Cut from the start of the line to the cursor |
-| `Ctrl-y` | Paste the cut buffer before the cursor |
+| `Ctrl-y` | Paste the cut buffer before the cursor. An empty cut buffer pastes nothing and leaves a selection as it is |
 | `Ctrl-t` | Swap the two graphemes around the cursor |
 | `Ctrl-z` | Undo |
 | `Ctrl-g` | Redo |
@@ -295,7 +295,8 @@ so a plain `p` afterwards pastes the same text, while `"+p` leaves the cut
 buffer alone. That holds in visual mode too, where vim would store the text
 the paste replaces: reedline's visual `p` drops it, with or without a
 register. A line yanked with `"+yy` pastes back as a line until something
-else changes the clipboard. A count goes on either side of the prefix, and
+else changes the clipboard, and so does text from another program that ends in
+a line ending. A count goes on either side of the prefix, and
 `2"+3x` multiplies the two. A counted cut reaches the clipboard as one piece:
 `"+3x` leaves three characters there, where a plain `3x` leaves the cut buffer
 with the last one. `.` repeats into the same register.
