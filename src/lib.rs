@@ -350,11 +350,13 @@ pub use terminal_extensions::semantic_prompt::{
 mod utils;
 
 mod external_printer;
+mod wake;
 pub use utils::{
     get_reedline_default_keybindings, get_reedline_keybinding_modifiers, get_reedline_keycodes,
 };
+pub use wake::Wake;
 
 // Reexport the key types to be independent from an explicit crossterm dependency.
 pub use crossterm::event::{KeyCode, KeyModifiers};
-pub use external_printer::{ExternalOutput, ExternalPrinter};
+pub use external_printer::{ExternalOutput, ExternalPrinter, PrinterSender};
 pub use nu_ansi_term::Color;
