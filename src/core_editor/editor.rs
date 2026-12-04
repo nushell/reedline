@@ -6664,7 +6664,7 @@ mod test {
 
         /// A `LineWise` cut buffer, which vi's `yy` leaves without its
         /// terminator, pastes as the line it stands for. Reachable by
-        /// switching edit mode, and by `Space p` after vi's `"+yy`.
+        /// switching edit mode.
         #[test]
         fn helix_paste_of_a_linewise_cut_buffer_pastes_a_line() {
             let mut editor = helix_editor("foo\nbaz");
@@ -6810,6 +6810,18 @@ mod test {
             editor.run_edit_command(&EditCommand::Undo);
 
             assert_eq!(editor.get_buffer(), "foo bar");
+        }
+
+        /// An empty cut buffer must not turn `R` into a delete.
+        #[test]
+        fn helix_replace_from_an_empty_cut_buffer_keeps_the_selection() {
+            let mut editor = helix_editor("foo bar");
+            editor.line_buffer.set_cursor(Cursor::new(4, 7));
+
+            editor.run_edit_command(&EditCommand::ReplaceSelection { count: 1 });
+
+            assert_eq!(editor.get_buffer(), "foo bar");
+            assert_eq!(editor.get_selection(), Some((4, 7)));
         }
     }
 
