@@ -16,6 +16,13 @@ use crate::{Direction, Granularity, MotionTarget, WordEdge, WordKind};
 use std::cmp::{max, min};
 use std::ops::{DerefMut, Range};
 
+/// The most copies one counted paste places.
+///
+/// The edit modes cap a typed count at the same value. A host can build the
+/// command with any count though, and `str::repeat` panics once the length
+/// overflows.
+const MAX_PASTE_COUNT: usize = u16::MAX as usize;
+
 /// Stateful editor executing changes to the underlying [`LineBuffer`]
 ///
 /// In comparison to the state-less [`LineBuffer`] the [`Editor`] keeps track of
@@ -310,9 +317,11 @@ impl Editor {
             EditCommand::CutBigWordRightToNext => self.cut_big_word_right_to_next(),
             EditCommand::PasteCutBufferBefore => self.paste_cut_buffer_before(),
             EditCommand::PasteCutBufferAfter => self.paste_cut_buffer_after(),
-            EditCommand::PasteAtSelectionEdge { direction, count } => {
-                self.paste_at_selection_edge(*direction, *count)
-            }
+            EditCommand::PasteAtSelectionEdge {
+                direction,
+                count,
+                select_pasted,
+            } => self.paste_at_selection_edge(*direction, *count, *select_pasted),
             EditCommand::UppercaseWord => self.line_buffer.uppercase_word(),
             EditCommand::LowercaseWord => self.line_buffer.lowercase_word(),
             EditCommand::CapitalizeWord => self.line_buffer.capitalize_word(),
@@ -1141,23 +1150,60 @@ impl Editor {
         }
     }
 
-    fn paste_at_selection_edge(&mut self, direction: Direction, count: usize) {
-        let at = match direction {
-            Direction::Forward => self.line_buffer.cursor().end(),
-            Direction::Backward => self.line_buffer.cursor().start(),
+    /// Helix `p`/`P`: insert `count` copies of the cut buffer at the selection
+    /// edge in `direction` and select them.
+    ///
+    /// Helix has no linewise register and reads it off the text instead:
+    /// content that ends in a line ending is pasted as whole lines, above the
+    /// selection's first line or below its last. On an unterminated last line
+    /// "below" is the buffer end, with no newline put in between, as upstream
+    /// does. A `LineWise` cut buffer, which only vi fills, gets the terminator
+    /// it stands for and takes the same path.
+    ///
+    /// Without `select_pasted` the selection stays on the text it covered, the
+    /// way upstream's `Range::map` carries one through an insertion: text put
+    /// in at or before its start pushes it along, text at or after its end
+    /// leaves it alone. Every edge this pastes at is one or the other.
+    fn paste_at_selection_edge(&mut self, direction: Direction, count: usize, select_pasted: bool) {
+        let (content, granularity) = self.cut_buffer.get();
+        if content.is_empty() {
+            return;
+        }
+        let mut content = line::normalize_line_endings(&content);
+        if granularity == Granularity::LineWise && !content.ends_with('\n') {
+            content.push('\n');
+        }
+
+        let buf = self.line_buffer.get_buffer();
+        let cursor = self.line_buffer.cursor();
+        let (start, end) = (cursor.start(), cursor.end().min(buf.len()));
+        let at = match (direction, content.ends_with('\n')) {
+            (Direction::Forward, false) => end,
+            (Direction::Backward, false) => start,
+            (Direction::Backward, true) => line::start_of_line(buf, start),
+            (Direction::Forward, true) => {
+                // The last byte covered, since `end` is exclusive and may
+                // already be the next line's first byte.
+                let last = if end > start {
+                    prev_grapheme_boundary(buf, end)
+                } else {
+                    start
+                };
+                line::start_of_next_line(buf, last).unwrap_or(buf.len())
+            }
         };
 
-        match self.cut_buffer.get() {
-            (content, Granularity::CharWise) if !content.is_empty() => {
-                let to_paste = content.repeat(count);
-                self.line_buffer.set_cursor(Cursor::point(at));
-                self.line_buffer.insert_str(&to_paste);
-                self.line_buffer
-                    .set_cursor(Cursor::new(at, at + to_paste.len()));
-            }
-            // no consumer for linewise paste yet
-            _ => (),
-        }
+        let to_paste = content.repeat(count.min(MAX_PASTE_COUNT));
+        self.line_buffer.set_cursor(Cursor::point(at));
+        self.line_buffer.insert_str(&to_paste);
+        let pasted = to_paste.len();
+        self.line_buffer.set_cursor(if select_pasted {
+            Cursor::new(at, at + pasted)
+        } else if at <= start {
+            Cursor::new(cursor.anchor() + pasted, cursor.head() + pasted)
+        } else {
+            cursor
+        });
     }
 
     fn move_right_until_char(
@@ -5648,6 +5694,7 @@ mod test {
             editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
                 direction: Direction::Forward,
                 count: 1,
+                select_pasted: true,
             });
 
             assert_eq!(editor.get_buffer(), "foobar");
@@ -5666,6 +5713,7 @@ mod test {
             editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
                 direction: Direction::Backward,
                 count: 1,
+                select_pasted: true,
             });
 
             assert_eq!(editor.get_buffer(), "fobaro");
@@ -5684,6 +5732,7 @@ mod test {
             editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
                 direction: Direction::Forward,
                 count: 3,
+                select_pasted: true,
             });
 
             assert_eq!(editor.get_buffer(), "fooababab");
@@ -5704,6 +5753,7 @@ mod test {
             editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
                 direction: Direction::Forward,
                 count: 1,
+                select_pasted: true,
             });
 
             assert_eq!(editor.get_buffer(), "foobar");
@@ -5727,11 +5777,159 @@ mod test {
             editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
                 direction: Direction::Forward,
                 count: 1,
+                select_pasted: true,
             });
 
             assert_eq!(editor.get_buffer(), "cafééx");
             // 3 bytes of payload from the far edge of the first `é`
             assert_eq!(editor.get_selection(), Some((5, 8)));
+        }
+
+        /// Text ending in a line ending goes in as whole lines, wherever in the
+        /// line the caret rests. `foo\nbaz` with the caret on the first `o`.
+        #[rstest]
+        #[case::below(Direction::Forward, "foo\nbar\nbaz", (4, 8))]
+        #[case::above(Direction::Backward, "bar\nfoo\nbaz", (0, 4))]
+        fn helix_paste_of_a_terminated_line_lands_on_a_line_boundary(
+            #[case] direction: Direction,
+            #[case] buffer: &str,
+            #[case] selection: (usize, usize),
+        ) {
+            let mut editor = helix_editor("foo\nbaz");
+            editor.move_to_position(1, false);
+            editor.commit_cursor();
+            editor.cut_buffer.set("bar\n", Granularity::CharWise);
+
+            editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
+                direction,
+                count: 1,
+                select_pasted: true,
+            });
+
+            assert_eq!(editor.get_buffer(), buffer);
+            assert_eq!(editor.get_selection(), Some(selection));
+        }
+
+        /// `x` `y` `p` duplicates the line below itself: the selection's `end`
+        /// is already the next line's first byte, and reading the last line off
+        /// it would skip a line.
+        #[test]
+        fn helix_paste_after_a_line_selection_lands_right_below_it() {
+            let mut editor = helix_editor("foo\nbaz\nqux");
+            editor.line_buffer.set_cursor(Cursor::new(0, 4));
+            editor.cut_buffer.set("foo\n", Granularity::CharWise);
+
+            editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
+                direction: Direction::Forward,
+                count: 1,
+                select_pasted: true,
+            });
+
+            assert_eq!(editor.get_buffer(), "foo\nfoo\nbaz\nqux");
+            assert_eq!(editor.get_selection(), Some((4, 8)));
+        }
+
+        /// Below an unterminated last line is the buffer end. Upstream inserts
+        /// no newline of its own there either.
+        #[test]
+        fn helix_paste_below_an_unterminated_last_line_appends() {
+            let mut editor = helix_editor("foo");
+            editor.move_to_position(1, false);
+            editor.commit_cursor();
+            editor.cut_buffer.set("bar\n", Granularity::CharWise);
+
+            editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
+                direction: Direction::Forward,
+                count: 1,
+                select_pasted: true,
+            });
+
+            assert_eq!(editor.get_buffer(), "foobar\n");
+        }
+
+        /// Pasting from select mode leaves the selection on the text it
+        /// covered: untouched by a paste after it, pushed along by one before.
+        /// Built head-first, so the shift has to keep the direction too.
+        #[rstest]
+        #[case::after(Direction::Forward, "foo barXY", (4, 7))]
+        #[case::before(Direction::Backward, "foo XYbar", (6, 9))]
+        fn helix_paste_without_select_pasted_keeps_the_selection(
+            #[case] direction: Direction,
+            #[case] buffer: &str,
+            #[case] selection: (usize, usize),
+        ) {
+            let mut editor = helix_editor("foo bar");
+            editor.line_buffer.set_cursor(Cursor::new(7, 4));
+            editor.cut_buffer.set("XY", Granularity::CharWise);
+
+            editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
+                direction,
+                count: 1,
+                select_pasted: false,
+            });
+
+            assert_eq!(editor.get_buffer(), buffer);
+            assert_eq!(editor.get_selection(), Some(selection));
+            let cursor = editor.line_buffer.cursor();
+            assert!(cursor.head() < cursor.anchor(), "direction is kept");
+        }
+
+        /// Pasted text arrives with `\n` line endings whatever its source
+        /// used, as upstream rewrites them to the document's.
+        #[rstest]
+        #[case::paste(
+            EditCommand::PasteAtSelectionEdge {
+                direction: Direction::Forward,
+                count: 1,
+                select_pasted: true,
+            },
+            "fooa\nb\n"
+        )]
+        fn helix_paste_normalizes_line_endings(#[case] command: EditCommand, #[case] buffer: &str) {
+            let mut editor = helix_editor("foo");
+            editor.line_buffer.set_cursor(Cursor::new(1, 3));
+            editor.cut_buffer.set("a\r\nb\r", Granularity::CharWise);
+
+            editor.run_edit_command(&command);
+
+            assert_eq!(editor.get_buffer(), buffer);
+        }
+
+        /// A `LineWise` cut buffer, which vi's `yy` leaves without its
+        /// terminator, pastes as the line it stands for. Reachable by
+        /// switching edit mode.
+        #[test]
+        fn helix_paste_of_a_linewise_cut_buffer_pastes_a_line() {
+            let mut editor = helix_editor("foo\nbaz");
+            editor.move_to_position(1, false);
+            editor.commit_cursor();
+            editor.cut_buffer.set("bar", Granularity::LineWise);
+
+            editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
+                direction: Direction::Forward,
+                count: 1,
+                select_pasted: true,
+            });
+
+            assert_eq!(editor.get_buffer(), "foo\nbar\nbaz");
+        }
+
+        /// A host can build the command with any count. `str::repeat` panics
+        /// when the length overflows, so the count is capped.
+        #[rstest]
+        #[case::paste(EditCommand::PasteAtSelectionEdge {
+            direction: Direction::Forward,
+            count: usize::MAX,
+            select_pasted: true,
+        })]
+        fn a_counted_helix_paste_caps_an_absurd_count(#[case] command: EditCommand) {
+            let mut editor = helix_editor("foo bar");
+            editor.line_buffer.set_cursor(Cursor::new(4, 7));
+            editor.cut_buffer.set("XY", Granularity::CharWise);
+
+            editor.run_edit_command(&command);
+
+            assert_eq!(editor.get_selection().map(|(s, e)| e - s), Some(2 * 65535));
         }
     }
 
