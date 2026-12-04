@@ -1004,7 +1004,7 @@ impl Painter {
     ///
     /// For a frame paint the rows below the block above the menu once the
     /// prompt is scrolled to the top, as
-    /// [`Painter::remaining_lines_after_scroll`] has them: the paint makes
+    /// `Painter::remaining_lines_after_scroll` has them: the paint makes
     /// that room, so a menu sized by this is the same wherever on the
     /// screen the prompt is, and does not go by the prompt's row.
     pub fn remaining_lines(&self) -> u16 {
