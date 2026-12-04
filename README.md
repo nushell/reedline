@@ -73,7 +73,7 @@ loop {
 All off by default.
 
 - `system_clipboard`: cut, copy and paste to the system clipboard, beside reedline's own cut buffer.
-- `bashisms`: history expansion such as `!!` and `!$`.
+- `bashisms`: history expansion such as `!!`, `!$`, `!n` by item ID, and `!-n` relative to the latest entry.
 - `sqlite`: `SqliteBackedHistory`, with SQLite linked statically.
 - `sqlite-dynlib`: the same, linked dynamically. Requires `sqlite >= 3.45.3`.
 - `libc`: crossterm uses `libc` instead of `rustix`.
