@@ -504,9 +504,9 @@ impl CompletionDisplay {
 /// (see [`escape_control_keep_sgr`]).
 ///
 /// `value` is never touched: it is what accepting inserts, and the buffer
-/// renders it escaped. Escaping shifts the characters `match_indices` points
-/// at, so a rewritten entry drops them and its highlighting falls back to
-/// finding the typed text. A clean list keeps its `Arc`.
+/// renders it escaped. Escaping shows a control character as two, so the
+/// graphemes `match_indices` points at move with it (see [`escaped_indices`]).
+/// A clean list keeps its `Arc`.
 pub(crate) fn escape_suggestions(values: Suggestions) -> Suggestions {
     let mut escaped: Option<Vec<Suggestion>> = None;
     for (i, suggestion) in values.iter().enumerate() {
@@ -531,16 +531,19 @@ fn escape_suggestion(suggestion: &Suggestion) -> Option<Suggestion> {
 
     // Only a `display_override` is styled by the completer. Shown bare, `value`
     // is data, so its SGR is escaped too.
-    let shown = match &suggestion.display_override {
-        Some(display) => escaped(display),
-        None => changed(escape_control(&suggestion.value)),
+    let (shown, keep_sgr) = match &suggestion.display_override {
+        Some(display) => (escaped(display), true),
+        None => (changed(escape_control(&suggestion.value)), false),
     };
 
     let mut out: Option<Suggestion> = None;
     if let Some(shown) = shown {
         let out = out.get_or_insert_with(|| suggestion.clone());
         out.display_override = Some(shown);
-        out.match_indices = None;
+        out.match_indices = suggestion
+            .match_indices
+            .as_deref()
+            .map(|indices| escaped_indices(suggestion.display_value(), indices, keep_sgr));
     }
     if let Some(description) = suggestion.description.as_deref().and_then(escaped) {
         out.get_or_insert_with(|| suggestion.clone()).description = Some(description);
@@ -553,6 +556,34 @@ fn escape_suggestion(suggestion: &Suggestion) -> Option<Suggestion> {
         }
     }
     out
+}
+
+/// `indices`, graphemes of `text` as a completer matched them, moved onto the
+/// graphemes `text` shows as once escaped: a control character escaped as
+/// `^G` takes two, and a grapheme that matched stands for all of its own.
+/// With `keep_sgr`, SGR is kept by the escape and, as when a menu styles the
+/// text, takes no grapheme on either side.
+fn escaped_indices(text: &str, indices: &[usize], keep_sgr: bool) -> Vec<usize> {
+    let mut moved = Vec::with_capacity(indices.len());
+    let (mut from, mut to) = (0, 0);
+    let mut rest = text;
+    while !rest.is_empty() {
+        if let Some(len) = sgr_len(rest).filter(|_| keep_sgr) {
+            rest = &rest[len..];
+            continue;
+        }
+        let Some(grapheme) = rest.graphemes(true).next() else {
+            break;
+        };
+        let shown = escape_control(grapheme).graphemes(true).count();
+        if indices.contains(&from) {
+            moved.extend(to..to + shown);
+        }
+        from += 1;
+        to += shown;
+        rest = &rest[grapheme.len()..];
+    }
+    moved
 }
 
 /// Longest common prefix of what the suggestions would leave on the line.
@@ -1090,7 +1121,8 @@ mod tests {
         assert_eq!(escaped[0].display_value(), "foo^[[2Kbar");
         assert_eq!(escaped[0].description.as_deref(), Some("^[]52;c;aGk=^G"));
         assert_eq!(escaped[0].extra, Some(vec!["^[[Gx".to_string()]));
-        assert_eq!(escaped[0].match_indices, None);
+        // `foo` matched, and comes before what was escaped.
+        assert_eq!(escaped[0].match_indices, Some(vec![0, 1, 2]));
         assert_eq!(escaped[1], styled);
         assert_eq!(escaped[2].value, concealed.value);
         assert_eq!(escaped[2].display_value(), "^[[8mevil^[[0mfoo");
@@ -1797,5 +1829,50 @@ mod tests {
         #[case] expected: &str,
     ) {
         assert_eq!(expected, truncate_with_ansi(value, max_width));
+    }
+
+    /// A completer's match indices count the graphemes of what it gave. They
+    /// used to be dropped once escaping changed the text, so a fuzzy match lost
+    /// its highlighting to a search for the typed text. They move with the
+    /// escape instead.
+    #[rstest]
+    #[case::after_a_control(None, "a\x07bc", vec![2, 3], vec![3, 4])]
+    #[case::the_control_itself(None, "a\x07b", vec![1], vec![1, 2])]
+    #[case::sgr_escaped_in_a_value(None, "\x1b[1mx", vec![4], vec![5])]
+    #[case::sgr_kept_in_a_display(Some("\x1b[1mx\x1b[0m\x01y"), "xy", vec![2], vec![3])]
+    fn match_indices_move_with_the_escape(
+        #[case] display: Option<&str>,
+        #[case] value: &str,
+        #[case] indices: Vec<usize>,
+        #[case] moved: Vec<usize>,
+    ) {
+        let suggestion = Suggestion {
+            value: value.to_string(),
+            display_override: display.map(str::to_string),
+            match_indices: Some(indices),
+            ..Default::default()
+        };
+        let escaped = escape_suggestions(vec![suggestion].into());
+        assert_eq!(escaped[0].match_indices, Some(moved));
+    }
+
+    #[test]
+    fn moved_indices_highlight_what_matched() {
+        let suggestion = Suggestion {
+            value: "a\x07bc".to_string(),
+            match_indices: Some(vec![2, 3]),
+            ..Default::default()
+        };
+        let escaped = escape_suggestions(vec![suggestion].into());
+        let shown = escaped[0].display_value();
+        let indices = get_match_indices(shown, &escaped[0].match_indices, "zz");
+        let rendered = style_suggestion(
+            shown,
+            &indices,
+            &Style::new(),
+            &Style::new().underline(),
+            None,
+        );
+        assert!(rendered.ends_with("\x1b[4mbc\x1b[0m"), "{rendered:?}");
     }
 }
