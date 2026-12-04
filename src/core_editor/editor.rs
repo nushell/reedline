@@ -322,6 +322,7 @@ impl Editor {
                 count,
                 select_pasted,
             } => self.paste_at_selection_edge(*direction, *count, *select_pasted),
+            EditCommand::ReplaceSelection { count } => self.replace_selection(*count),
             EditCommand::UppercaseWord => self.line_buffer.uppercase_word(),
             EditCommand::LowercaseWord => self.line_buffer.lowercase_word(),
             EditCommand::CapitalizeWord => self.line_buffer.capitalize_word(),
@@ -425,7 +426,10 @@ impl Editor {
             EditCommand::ReplaceTextObject { old, new } => self.replace_text_object(*old, *new),
         }
         let leaves_selection = matches!(command.edit_type(), EditType::MoveCursor { select: true })
-            || matches!(command, EditCommand::PasteAtSelectionEdge { .. })
+            || matches!(
+                command,
+                EditCommand::PasteAtSelectionEdge { .. } | EditCommand::ReplaceSelection { .. }
+            )
             || (matches!(
                 command,
                 EditCommand::CopySelection
@@ -1204,6 +1208,25 @@ impl Editor {
         } else {
             cursor
         });
+    }
+
+    /// Helix `R`: swap the selection for `count` copies of the cut buffer and
+    /// select them.
+    ///
+    /// Both guards run before the buffer is touched. Helix skips an empty
+    /// range, and an empty cut buffer must not turn the command into a delete.
+    fn replace_selection(&mut self, count: usize) {
+        let Some((start, end)) = self.get_selection() else {
+            return;
+        };
+        let (content, _) = self.cut_buffer.get();
+        if content.is_empty() {
+            return;
+        }
+        let replacement = line::normalize_line_endings(&content).repeat(count.min(MAX_PASTE_COUNT));
+        self.line_buffer.replace_range(start..end, &replacement);
+        self.line_buffer
+            .set_cursor(Cursor::new(start, start + replacement.len()));
     }
 
     fn move_right_until_char(
@@ -5885,6 +5908,7 @@ mod test {
             },
             "fooa\nb\n"
         )]
+        #[case::replace(EditCommand::ReplaceSelection { count: 1 }, "fa\nb\n")]
         fn helix_paste_normalizes_line_endings(#[case] command: EditCommand, #[case] buffer: &str) {
             let mut editor = helix_editor("foo");
             editor.line_buffer.set_cursor(Cursor::new(1, 3));
@@ -5914,9 +5938,30 @@ mod test {
             assert_eq!(editor.get_buffer(), "foo\nbar\nbaz");
         }
 
+        /// Helix `R`: the selection becomes the yanked text, which stays
+        /// selected.
+        #[rstest]
+        #[case::once(1, "foo XY", (4, 6))]
+        #[case::counted(2, "foo XYXY", (4, 8))]
+        fn helix_replace_swaps_the_selection_and_selects_the_result(
+            #[case] count: usize,
+            #[case] buffer: &str,
+            #[case] selection: (usize, usize),
+        ) {
+            let mut editor = helix_editor("foo bar");
+            editor.line_buffer.set_cursor(Cursor::new(4, 7));
+            editor.cut_buffer.set("XY", Granularity::CharWise);
+
+            editor.run_edit_command(&EditCommand::ReplaceSelection { count });
+
+            assert_eq!(editor.get_buffer(), buffer);
+            assert_eq!(editor.get_selection(), Some(selection));
+        }
+
         /// A host can build the command with any count. `str::repeat` panics
         /// when the length overflows, so the count is capped.
         #[rstest]
+        #[case::replace(EditCommand::ReplaceSelection { count: usize::MAX })]
         #[case::paste(EditCommand::PasteAtSelectionEdge {
             direction: Direction::Forward,
             count: usize::MAX,
@@ -5930,6 +5975,31 @@ mod test {
             editor.run_edit_command(&command);
 
             assert_eq!(editor.get_selection().map(|(s, e)| e - s), Some(2 * 65535));
+        }
+
+        /// The replacement is one undo step back to the original text.
+        #[test]
+        fn helix_replace_is_a_single_undo_step() {
+            let mut editor = helix_editor("foo bar");
+            editor.line_buffer.set_cursor(Cursor::new(4, 7));
+            editor.cut_buffer.set("XY", Granularity::CharWise);
+
+            editor.run_edit_command(&EditCommand::ReplaceSelection { count: 1 });
+            editor.run_edit_command(&EditCommand::Undo);
+
+            assert_eq!(editor.get_buffer(), "foo bar");
+        }
+
+        /// An empty cut buffer must not turn `R` into a delete.
+        #[test]
+        fn helix_replace_from_an_empty_cut_buffer_keeps_the_selection() {
+            let mut editor = helix_editor("foo bar");
+            editor.line_buffer.set_cursor(Cursor::new(4, 7));
+
+            editor.run_edit_command(&EditCommand::ReplaceSelection { count: 1 });
+
+            assert_eq!(editor.get_buffer(), "foo bar");
+            assert_eq!(editor.get_selection(), Some((4, 7)));
         }
     }
 
