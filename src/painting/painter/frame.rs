@@ -46,6 +46,10 @@ pub(super) struct PaintedFrame {
     anchor: u16,
     /// Columns and rows of the screen it was drawn on.
     size: (u16, u16),
+    /// The size the terminal gave when it was drawn, `None` where it gave
+    /// none. Not always `size`, whose height may be a measured one, and
+    /// what tells of a window resized before the event of it is read.
+    reported: Option<(u16, u16)>,
     /// How many of the rows shown were drawn, which is all the screen had
     /// rows for.
     rows: u16,
@@ -454,9 +458,13 @@ impl Painter {
             self.prompt_start_row.mark_verified(room.anchor);
 
             // The frame before this one is still what the screen shows
-            // where the prompt starts on its row, moved up by what was
-            // scrolled just now: the scroll takes its rows along and leaves
-            // blank ones below them. The marks a row written on its own may
+            // where the prompt starts on its row and nothing was scrolled
+            // just now. A scroll would take its rows along, but only on a
+            // screen that has no more rows than the painter holds it to
+            // have: on a taller one the line feeds move the cursor and
+            // nothing else, and the rows are not where the anchor says.
+            // So after a scroll all rows are written. The marks a row
+            // written on its own may
             // be told again are the one of the input and, once the terminal
             // has the prompt's start, the one of a prompt drawn again.
             let resume: Vec<&str> = marks
@@ -468,7 +476,7 @@ impl Painter {
                 .collect();
             let on_screen = previous
                 .as_ref()
-                .filter(|painted| room.anchor.checked_add(room.scroll) == Some(painted.anchor))
+                .filter(|painted| room.scroll == 0 && room.anchor == painted.anchor)
                 .map(|painted| OnScreen {
                     frame: &painted.frame,
                     top: painted.shown.start,
@@ -513,6 +521,7 @@ impl Painter {
                 shown,
                 anchor: room.anchor,
                 size: (width, height),
+                reported: self.stdout.size(),
                 // Set once the paint is flushed, below.
                 writes: 0,
                 pen,
@@ -555,6 +564,7 @@ impl Painter {
         self.painted_frame.as_ref().is_some_and(|painted| {
             self.prompt_start_row == PromptStartRow::Verified(painted.anchor)
                 && self.terminal_size == painted.size
+                && self.stdout.size() == painted.reported
                 && self.stdout.writes() == painted.writes
         })
     }

@@ -3627,6 +3627,11 @@ fn a_keystroke_sends_the_grapheme_typed_and_nothing_around_it() {
 #[case::a_message_above_the_prompt(|s: &mut Session| s.commit(&["msg"]))]
 #[case::a_resize(|s: &mut Session| s.painter.handle_resize(20, 4))]
 #[case::a_host_that_took_the_terminal(|s: &mut Session| s.painter.invalidate_prompt_start_row())]
+#[case::a_completer_that_says_it_took_the_terminal(|s: &mut Session| {
+    s.painter.terminal_taken_signal().took_terminal();
+})]
+// The window has another height and the event of it is not read yet.
+#[case::a_resize_not_heard_of_yet(|s: &mut Session| s.painter.stdout.terminal_is_now((20, 5)))]
 // As `Painter::clear_screen` does it, which then asks the terminal for its
 // size, and a test has none to ask.
 #[case::a_cleared_screen(|s: &mut Session| {
@@ -3660,11 +3665,11 @@ fn a_paint_after_anything_else_drew_writes_every_row(#[case] between: fn(&mut Se
     assert!(s.screen.rows().contains(&"> ab".to_owned()));
 }
 
-/// A line more on the last row scrolls the screen. The rows of the frame
-/// before go up with it, so they are still what the screen shows, and
-/// only the new row is written.
+/// A line more on the last row scrolls the screen, and all rows are
+/// written again: the rows of the frame before went up with the scroll
+/// only if the screen has no more rows than the painter knows of.
 #[test]
-fn rows_the_screen_scrolled_up_are_not_written_again() {
+fn rows_the_screen_scrolled_up_are_written_again() {
     let prompt = FixedPrompt::new("> ", "");
     let mut s = Session::after_output(20, 3, &["o1", "o2"]);
     s.painter.set_paints_frames(true);
@@ -3672,7 +3677,26 @@ fn rows_the_screen_scrolled_up_are_not_written_again() {
 
     let sent = sent_by(&mut s, |s| s.paint(&prompt, "ab\ncd", ""));
 
-    assert!(!sent.contains("> ab"), "{sent:?}");
+    assert!(sent.contains("> ab"), "{sent:?}");
     assert_eq!(s.screen.rows(), ["o2", "> ab", "cd"]);
+    assert_eq!(s.screen.cursor(), (2, 2));
+}
+
+/// On a screen taller than the painter holds it to be, the line feeds of a
+/// scroll only move the cursor. The prompt is then drawn a row up, over
+/// the output there, and whole: nothing of it is left to a row it is not
+/// on.
+#[test]
+fn a_scroll_that_the_screen_did_not_make_leaves_no_row_half_drawn() {
+    let prompt = FixedPrompt::new("> ", "");
+    // Six rows, of which the painter knows three.
+    let mut s = Session::after_output(20, 6, &["o1", "o2"]);
+    s.painter.set_paints_frames(true);
+    s.painter.terminal_size = (20, 3);
+    s.paint(&prompt, "ab", "");
+
+    s.paint(&prompt, "ab\ncd", "");
+
+    assert_eq!(s.screen.rows()[1..3], ["> ab", "cd"]);
     assert_eq!(s.screen.cursor(), (2, 2));
 }
