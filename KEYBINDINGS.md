@@ -375,13 +375,14 @@ since `;` is not available and this is otherwise the only way to drop one.
 | `c` | Change selection (delete and enter insert mode) |
 | `y` | Yank selection |
 | `p`, `P` | Paste after selection / paste before selection |
+| `R` | Replace with yanked text |
 | `r<char>` | Replace with a character |
 | `~` | Switch case of the selected text |
 | `` ` `` | Set the selected text to lower case |
 | `u`, `U` | Undo change / redo change |
 | `Enter` | Submit the input, or insert a newline and switch to insert if it is incomplete |
 
-`d`, `y` and `p` return to normal mode, `c` switches to insert.
+`d`, `y`, `p` and `R` return to normal mode, `c` switches to insert.
 
 A paste in normal mode selects what it pasted. From select mode the selection
 stays on the text it covered. Text ending in a line ending is pasted as whole

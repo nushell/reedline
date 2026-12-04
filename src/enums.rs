@@ -674,6 +674,14 @@ pub enum EditCommand {
         select_pasted: bool,
     },
 
+    /// Replace the selection with `count` copies of the cut buffer and select
+    /// the result (helix `R`). Does nothing without a selection or with an
+    /// empty cut buffer.
+    ReplaceSelection {
+        /// Number of times the cut buffer content is placed
+        count: usize,
+    },
+
     /// Upper case the current word
     UppercaseWord,
 
@@ -983,7 +991,8 @@ impl EditCommand {
             | EditCommand::SwitchcaseSelection
             | EditCommand::Paste
             | EditCommand::CutTextObject { .. }
-            | EditCommand::PasteAtSelectionEdge { .. } => EditType::EditText,
+            | EditCommand::PasteAtSelectionEdge { .. }
+            | EditCommand::ReplaceSelection { .. } => EditType::EditText,
 
             #[cfg(feature = "system_clipboard")] // Sadly cfg attributes in patterns don't work
             EditCommand::CutSelectionSystem | EditCommand::PasteSystem => EditType::EditText,

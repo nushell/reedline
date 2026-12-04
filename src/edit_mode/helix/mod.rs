@@ -128,6 +128,8 @@ enum Op {
     Switchcase,
     /// `` ` ``. Keeps the selection, as `Switchcase` does.
     Lowercase,
+    /// `R`. Replace the selection with the yanked text.
+    ReplaceWithYanked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -566,6 +568,11 @@ fn interpret(mode: HelixMode, count: Option<usize>, key: KeyEvent) -> Outcome {
                 Some(HelixMode::Insert),
             ),
             'y' => exec(count, Verb::OnSelection(Op::Yank), Some(HelixMode::Normal)),
+            'R' => exec(
+                count,
+                Verb::OnSelection(Op::ReplaceWithYanked),
+                Some(HelixMode::Normal),
+            ),
             'o' => exec(
                 count,
                 Verb::OpenLine(Direction::Forward),
@@ -631,6 +638,9 @@ fn lower(action: Action, mode: HelixMode) -> ReedlineEvent {
             Op::Replace(ch) => ReedlineEvent::Edit(vec![EditCommand::ReplaceChar(ch)]),
             Op::Switchcase => ReedlineEvent::Edit(vec![EditCommand::SwitchcaseSelection]),
             Op::Lowercase => ReedlineEvent::Edit(vec![EditCommand::LowercaseSelection]),
+            Op::ReplaceWithYanked => ReedlineEvent::Edit(vec![EditCommand::ReplaceSelection {
+                count: action.count,
+            }]),
         },
         Verb::Collapse(dir) => ReedlineEvent::Edit(vec![EditCommand::CollapseSelection(dir)]),
         // Only the first open seeks; the rest go *above* the blank line it just
@@ -1660,6 +1670,23 @@ mod test {
             helix.parse_event(paste),
             ReedlineEvent::Edit(vec![EditCommand::InsertString("hello".to_string())])
         );
+    }
+
+    // ---- replace with yanked ----
+
+    #[test]
+    fn replace_with_yanked_carries_the_count_and_leaves_select_mode() {
+        let mut helix = normal();
+        let _ = helix.parse_event(chr('v'));
+        let _ = helix.parse_event(chr('2'));
+        assert_eq!(
+            helix.parse_event(chr('R')),
+            ReedlineEvent::Multiple(vec![
+                ReedlineEvent::Edit(vec![EditCommand::ReplaceSelection { count: 2 }]),
+                ReedlineEvent::Repaint,
+            ])
+        );
+        assert_eq!(helix.mode, HelixMode::Normal);
     }
 
     // ---- open line ----
