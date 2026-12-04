@@ -870,21 +870,27 @@ impl Menu for IdeMenu {
         editor: &mut Editor,
         completer: &mut dyn Completer,
     ) -> bool {
+        if self.completions.retains_prefix_for(editor) {
+            return false;
+        }
         // If the values were already updated (e.g. quick completions are true)
         // there is no need to update the values from the menu
         if !values_updated {
             self.update_values(editor, completer);
         }
 
-        // `common_prefix` guards against stale completions
-        if self.completions.common_prefix(editor) {
-            // Recalculate spans for replacement
-            self.update_values(editor, completer);
-
-            true
-        } else {
-            false
+        if !self
+            .completions
+            .apply_common_prefix(editor, !self.phase.provisional())
+        {
+            return false;
         }
+        if !self.completions.retains_prefix_for(editor) {
+            self.update_values(editor, completer);
+        } else if let Some(MenuEvent::Activate(updated)) = &mut self.event {
+            *updated = true;
+        }
+        true
     }
 
     fn set_active(&mut self, active: bool) {
