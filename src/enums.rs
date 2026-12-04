@@ -335,6 +335,12 @@ impl MotionTarget {
     }
 }
 
+/// What [`EditCommand::PasteAtSelectionEdge`] did before it could be told not
+/// to select the pasted text.
+fn select_pasted_default() -> bool {
+    true
+}
+
 /// Editing actions which can be mapped to key bindings.
 ///
 /// Executed by `Reedline::run_edit_commands()`
@@ -652,15 +658,20 @@ pub enum EditCommand {
     /// Paste the cut buffer after the insertion point (vi `p`)
     PasteCutBufferAfter,
 
-    /// Paste the cut buffer at the selection edge in the given `direction` and
-    /// select the pasted text (helix `p`/`P`). Selecting the result means the
-    /// command cannot simply be issued twice for a count, so it carries `count`
-    /// explicitly.
+    /// Paste the cut buffer at the selection edge in the given `direction`
+    /// (helix `p`/`P`). Selecting the result means the command cannot simply
+    /// be issued twice for a count, so it carries `count` explicitly.
     PasteAtSelectionEdge {
         /// Whether to paste on the forward or backward edge of the selection
         direction: Direction,
         /// Number of times the cut buffer content is placed
         count: usize,
+        /// Whether the pasted text becomes the selection, as in helix normal
+        /// mode. Otherwise the selection stays on the text it covered, as in
+        /// helix select mode. A command serialised before the field existed
+        /// reads as `true`, which is what the paste did then.
+        #[serde(default = "select_pasted_default")]
+        select_pasted: bool,
     },
 
     /// Upper case the current word
@@ -1341,5 +1352,29 @@ impl TryFrom<Event> for ReedlineRawEvent {
 impl From<ReedlineRawEvent> for Event {
     fn from(event: ReedlineRawEvent) -> Self {
         event.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Direction;
+
+    /// A host may keep bindings serialised. One written before
+    /// `select_pasted` existed must still read, and mean what it did.
+    #[test]
+    fn a_paste_serialised_without_select_pasted_still_selects_the_text() {
+        let command: EditCommand =
+            serde_json::from_str(r#"{"PasteAtSelectionEdge":{"direction":"Forward","count":2}}"#)
+                .unwrap();
+
+        assert_eq!(
+            command,
+            EditCommand::PasteAtSelectionEdge {
+                direction: Direction::Forward,
+                count: 2,
+                select_pasted: true,
+            }
+        );
     }
 }
