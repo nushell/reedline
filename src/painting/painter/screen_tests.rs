@@ -3627,6 +3627,11 @@ fn a_keystroke_sends_the_grapheme_typed_and_nothing_around_it() {
 #[case::a_message_above_the_prompt(|s: &mut Session| s.commit(&["msg"]))]
 #[case::a_resize(|s: &mut Session| s.painter.handle_resize(20, 4))]
 #[case::a_host_that_took_the_terminal(|s: &mut Session| s.painter.invalidate_prompt_start_row())]
+#[case::a_completer_that_says_it_took_the_terminal(|s: &mut Session| {
+    s.painter.terminal_taken_signal().took_terminal();
+})]
+// The window has another height and the event of it is not read yet.
+#[case::a_resize_not_heard_of_yet(|s: &mut Session| s.painter.stdout.terminal_is_now((20, 5)))]
 // As `Painter::clear_screen` does it, which then asks the terminal for its
 // size, and a test has none to ask.
 #[case::a_cleared_screen(|s: &mut Session| {
@@ -3662,7 +3667,7 @@ fn a_paint_after_anything_else_drew_writes_every_row(#[case] between: fn(&mut Se
 
 /// A line more on the last row scrolls the screen. The rows of the frame
 /// before go up with it, so they are still what the screen shows, and
-/// only the new row is written.
+/// only the new row is written, from the cursor.
 #[test]
 fn rows_the_screen_scrolled_up_are_not_written_again() {
     let prompt = FixedPrompt::new("> ", "");
@@ -3943,4 +3948,23 @@ fn a_resize_after_other_output_asks_for_the_cursor() {
     assert_eq!(s.painter.prompt_start_row, PromptStartRow::Verified(1));
     assert_eq!(s.screen.rows()[..3], ["out", "> ab", "cd"]);
     assert_eq!(s.screen.cursor(), (2, 2));
+}
+
+/// On a screen taller than the painter holds it to be, the line feeds that
+/// make room only move the cursor. The new row is written from the cursor,
+/// so it lands below the prompt all the same, and nothing above is drawn
+/// over.
+#[test]
+fn a_scroll_that_the_screen_did_not_make_leaves_no_row_half_drawn() {
+    let prompt = FixedPrompt::new("> ", "");
+    // Six rows, of which the painter knows three.
+    let mut s = Session::after_output(20, 6, &["o1", "o2"]);
+    s.painter.set_paints_frames(true);
+    s.painter.terminal_size = (20, 3);
+    s.paint(&prompt, "ab", "");
+
+    s.paint(&prompt, "ab\ncd", "");
+
+    assert_eq!(s.screen.rows()[..4], ["o1", "o2", "> ab", "cd"]);
+    assert_eq!(s.screen.cursor(), (2, 3));
 }

@@ -291,6 +291,18 @@ pub(crate) fn write_frame(
             }
             continue;
         };
+        // A mark of a row above that is due is sent ahead of the row, not
+        // from a column within it: a terminal may take the place a mark
+        // arrives at for where the input starts.
+        let from = match from {
+            0 => 0,
+            from if last_mark(&row.cells[..from]).is_none()
+                && pen.due(above(), &row.cells[from..]).is_some() =>
+            {
+                0
+            }
+            from => from,
+        };
         let from = from.max(usize::from(lead.is_some()));
         let column = row.column_of(from);
         if lead.is_some() {
@@ -301,7 +313,7 @@ pub(crate) fn write_frame(
         }
 
         let cells = &row.cells[from..];
-        pen.tell(last_mark(&row.cells[..from]).or_else(above), cells, out)?;
+        pen.tell(last_mark(&row.cells[..from]).or_else(&above), cells, out)?;
         styled.put(cells);
         out.queue(Print(styled.take_plain()))?;
         pen.wrote(cells);
@@ -442,13 +454,19 @@ impl Pen<'_> {
     /// rows writes them, unless the terminal was sent it last, `cells`
     /// start with a mark of their own, or it may not be sent again.
     fn tell(&mut self, said: Option<&str>, cells: &[Cell], out: &mut impl Write) -> Result<()> {
-        let resume = self.resume.filter(|_| draws_unmarked(cells));
-        let due = said.filter(|mark| self.sent.as_deref() != Some(*mark));
-        if let Some(mark) = due.filter(|mark| resume.is_some_and(|resume| resume.contains(mark))) {
+        if let Some(mark) = self.due(said, cells) {
             out.queue(Print(mark))?;
             self.sent = Some(mark.to_owned());
         }
         Ok(())
+    }
+
+    /// The mark [`Pen::tell`] sends ahead of `cells` for `said`, `None`
+    /// where it sends none.
+    fn due<'m>(&self, said: Option<&'m str>, cells: &[Cell]) -> Option<&'m str> {
+        let resume = self.resume.filter(|_| draws_unmarked(cells));
+        said.filter(|mark| self.sent.as_deref() != Some(*mark))
+            .filter(|mark| resume.is_some_and(|resume| resume.contains(mark)))
     }
 
     /// Take note of the marks among `cells`, which were written.

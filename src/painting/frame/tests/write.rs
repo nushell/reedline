@@ -943,6 +943,25 @@ fn cells_below_a_mark_that_was_not_sent_are_told_what_they_are() {
     assert_eq!(sent(&[], Some("<R>")), "\x1b[1B\x1b[1Gtwo\x1b[1A\x1b[5G");
 }
 
+/// A mark of a row above that is due is sent ahead of the row it is due
+/// on, which is then written from its first column: not from the column
+/// the row first differs on.
+#[test]
+fn a_mark_of_a_row_above_is_sent_ahead_of_the_whole_row() {
+    let with_status = |status| {
+        layout(&LayoutInput {
+            status,
+            marks: Some(MARKS),
+            ..prompt_input("ab", "", 20)
+        })
+    };
+    let (before, after) = (with_status("say one"), with_status("say two"));
+    let sent = |pen| written_with_marks(&before, &after, &["<I>"], pen).0;
+
+    assert_eq!(sent(Some("<I>")), "\x1b[1Btwo\x1b[1A\x1b[5G");
+    assert_eq!(sent(Some("<R>")), "\x1b[1B\x1b[1G<I>say two\x1b[1A\x1b[5G");
+}
+
 /// A right prompt written alone leaves the terminal taking what follows
 /// for more of it. The next grapheme typed is then written from the mark
 /// that says the input starts, with the input before it: the mark stays

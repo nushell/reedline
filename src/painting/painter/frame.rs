@@ -46,6 +46,10 @@ pub(super) struct PaintedFrame {
     anchor: u16,
     /// Columns and rows of the screen it was drawn on.
     size: (u16, u16),
+    /// The size the terminal gave when it was drawn, `None` where it gave
+    /// none. Not always `size`, whose height may be a measured one, and
+    /// what tells of a window resized before the event of it is read.
+    reported: Option<(u16, u16)>,
     /// How many of the rows shown were drawn, which is all the screen had
     /// rows for.
     rows: u16,
@@ -573,6 +577,7 @@ impl Painter {
                 shown,
                 anchor: room.anchor,
                 size: (width, height),
+                reported: self.stdout.size(),
                 // Set once the paint is flushed, below.
                 writes: 0,
                 reflowed: false,
@@ -685,6 +690,7 @@ impl Painter {
             anchored
                 && !painted.reflowed
                 && self.terminal_size == painted.size
+                && self.stdout.size() == painted.reported
                 && self.stdout.writes() == painted.writes
         })
     }
