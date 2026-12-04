@@ -3905,6 +3905,28 @@ fn a_resize_back_to_the_first_width_draws_all_rows_again() {
     assert_eq!(s.screen.cursor(), (2, 2));
 }
 
+/// A click that settles the row leaves the right prompt where it is for
+/// the exit, which draws it again: the exit is the one of a prompt that
+/// was never clicked.
+#[rstest::rstest]
+#[case::the_right_prompt_on_the_first_line(false)]
+#[case::the_right_prompt_on_the_last_line(true)]
+fn a_click_keeps_the_right_prompt_of_the_exit_on_its_row(#[case] on_last_line: bool) {
+    let prompt = FixedPrompt::new("> ", "").with_right("RIGHT", on_last_line);
+    let exit = |clicked: bool| {
+        let mut s = from_the_cursor(20, 8, &["out", "more"], "");
+        s.paint(&prompt, "ab\ncd", "\nef");
+        if clicked {
+            s.painter.settle_floating_anchor();
+        }
+        s.painter.move_cursor_to_end().expect("the exit failed");
+        s.screen.sync(s.painter.stdout.captured());
+        (s.screen.rows(), s.screen.cursor())
+    };
+
+    assert_eq!(exit(true), exit(false));
+}
+
 /// Where something was written since the frame was painted, nothing says
 /// where the cursor is, and the resize asks for it as it always did.
 #[test]

@@ -491,31 +491,13 @@ impl Painter {
                 // the rows below, which is the anchor's, and scrolls by the
                 // same rows when the anchor is right.
                 Some(painted) if rows > painted.room => {
-                    let (at, last) = (painted.cursor(), rows - 1);
-                    self.stdout.queue(Print("\r"))?;
-                    for _ in at.row..last {
-                        self.stdout.queue(Print("\n"))?;
-                    }
-                    Some(Position {
-                        row: at.row.max(last),
-                        col: 0,
-                    })
+                    Some(self.feed_down_to(painted.cursor().row, rows - 1)?)
                 }
                 Some(painted) => Some(painted.cursor()),
                 // A paint of all rows from the cursor: the rows are made
                 // the same way.
                 None => match floating {
-                    Some(below) => {
-                        let last = rows.saturating_sub(1);
-                        self.stdout.queue(Print("\r"))?;
-                        for _ in below..last {
-                            self.stdout.queue(Print("\n"))?;
-                        }
-                        Some(Position {
-                            row: below.max(last),
-                            col: 0,
-                        })
-                    }
+                    Some(below) => Some(self.feed_down_to(below, rows.saturating_sub(1))?),
                     // Nothing is known of the cursor, so the screen is
                     // scrolled by what the anchor says is missing.
                     None => {
@@ -625,6 +607,21 @@ impl Painter {
         painted
     }
 
+    /// Make the rows of a frame down to `last` from the cursor, which is
+    /// on row `from` of it, and say where that leaves the cursor: a line
+    /// feed for every row between them, which scrolls the screen where it
+    /// runs out of rows. Rows counted from the first one drawn.
+    fn feed_down_to(&mut self, from: u16, last: u16) -> Result<Position> {
+        self.stdout.queue(Print("\r"))?;
+        for _ in from..last {
+            self.stdout.queue(Print("\n"))?;
+        }
+        Ok(Position {
+            row: from.max(last),
+            col: 0,
+        })
+    }
+
     /// Give a prompt drawn from the cursor its screen row, by asking the
     /// terminal where the cursor is: the prompt starts as many rows above
     /// as the last paint left the cursor below its first row.
@@ -632,8 +629,9 @@ impl Painter {
     /// For what needs the screen row: a click, which comes with one, the
     /// streaming painter, and a prompt whose cursor something else may have
     /// moved, where the answer is taken for where it is drawn next. Does
-    /// nothing for a prompt that has its row, and leaves one the terminal
-    /// does not answer for as it was.
+    /// nothing for a prompt that has its row. One the terminal does not
+    /// answer for stays drawn from the cursor, by the rows it had it below
+    /// its first one, since nothing better is known.
     pub(crate) fn settle_floating_anchor(&mut self) {
         let (below, trusted) = match self.prompt_start_row {
             PromptStartRow::Floating(below) => (below, true),
@@ -644,10 +642,14 @@ impl Painter {
             Ok(Some((_, cursor_row))) => {
                 let row = cursor_row.saturating_sub(below);
                 self.prompt_start_row.mark_verified(row);
-                // The frame on screen was drawn from row 0 of its own count.
+                // The frame on screen was drawn from row 0 of its own count,
+                // and so was the right prompt the exit draws again.
                 match &mut self.painted_frame {
                     Some(painted) if trusted => painted.anchor = row,
                     _ => self.painted_frame = None,
+                }
+                if let Some((_, right)) = &mut self.exit_right_prompt {
+                    right.row = right.row.saturating_add(row);
                 }
             }
             Ok(None) | Err(_) => {
@@ -664,8 +666,9 @@ impl Painter {
     /// the rest.
     ///
     /// It does while nothing was written to the terminal since that paint
-    /// was flushed, the screen has the size it was drawn on, and the
-    /// prompt's row is verified and the one it was drawn from. An anchor
+    /// was flushed, the screen has the size it was drawn on and was not
+    /// resized in between, and the prompt's row is verified and the one it
+    /// was drawn from, or the prompt is drawn from the cursor. An anchor
     /// that is stale is not enough here, as it is for a click: stale says
     /// that something the painter does not know of may have drawn.
     ///
@@ -740,7 +743,7 @@ impl Painter {
             self.prompt_start_row,
             PromptStartRow::Verified(row) | PromptStartRow::Stale(row) if row == painted.anchor
         );
-        (anchored && self.terminal_size == painted.size).then_some(painted)
+        (anchored && !painted.reflowed && self.terminal_size == painted.size).then_some(painted)
     }
 
     /// What the last frame paint drew on the screen cell `(column, row)`,

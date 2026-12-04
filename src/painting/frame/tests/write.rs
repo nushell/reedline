@@ -4,7 +4,9 @@
 
 use crate::painting::frame::grid::Frame;
 use crate::painting::frame::layout::{layout, BufferText, LayoutInput, Marks, Span};
-use crate::painting::frame::write::{make_room, write_frame, OnScreen, Place, Room};
+use crate::painting::frame::write::{
+    make_room, rows_above_cursor_after_reflow, write_frame, OnScreen, Place, Room,
+};
 use crate::painting::test_screen::TestScreen;
 use pretty_assertions::assert_eq;
 use rstest::rstest;
@@ -1001,5 +1003,33 @@ fn make_room_scrolls_just_enough_and_moves_the_anchor_with_it(
             scroll,
             anchor: anchor_after,
         }
+    );
+}
+
+/// Where a terminal that lays its lines out again leaves the cursor, in
+/// rows below the first one of a frame of `> ` and `buffer`, the cursor at
+/// its end.
+#[rstest]
+// `> abcdefgh` fills the row, and the blank typed after it is on the next.
+#[case::the_same_width_moves_nothing("abcdefgh ", 10, 10, 1)]
+#[case::a_blank_before_the_cursor_is_part_of_its_line("abcdefgh ", 10, 5, 2)]
+#[case::a_wrapped_line_is_one_row_again_where_it_fits("abcdefghijkl", 10, 20, 0)]
+#[case::a_wrapped_line_is_cut_again("abcdefghijkl", 10, 5, 2)]
+#[case::the_cursor_stays_on_a_last_row_the_line_fills("abcdefghijkl", 10, 7, 1)]
+#[case::a_row_above_takes_two_rows("abcdefghijkl\ncd", 20, 10, 2)]
+#[case::a_row_above_that_still_fits("ab\ncd", 20, 10, 1)]
+#[case::the_second_row_of_the_cursors_line("ab\nabcdefghijkl", 20, 10, 2)]
+fn the_reflow_is_counted_by_the_lines_the_terminal_knows(
+    #[case] buffer: &str,
+    #[case] width: u16,
+    #[case] new_width: u16,
+    #[case] below: u16,
+) {
+    let frame = frame(buffer, "", width);
+    let rows = frame.height();
+
+    assert_eq!(
+        rows_above_cursor_after_reflow(&frame, &(0..rows), rows, frame.cursor(), width, new_width),
+        below
     );
 }

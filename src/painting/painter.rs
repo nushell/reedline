@@ -628,6 +628,15 @@ impl PromptStartRow {
         *self = PromptStartRow::Verified(row);
     }
 
+    /// How many rows below its first row a prompt drawn from the cursor
+    /// has the cursor, `None` for a prompt with a screen row or none yet.
+    pub(crate) fn rows_below_start(self) -> Option<u16> {
+        match self {
+            PromptStartRow::Floating(below) | PromptStartRow::FloatingStale(below) => Some(below),
+            _ => None,
+        }
+    }
+
     /// Demote to stale, preserving the last-known row if any. Idempotent.
     pub(crate) fn invalidate(&mut self) {
         match *self {
@@ -1162,11 +1171,8 @@ impl Painter {
             .flatten();
         // A prompt whose row was never asked for is that many rows above
         // the cursor just read.
-        let start_row = match (self.prompt_start_row, cursor) {
-            (
-                PromptStartRow::Floating(below) | PromptStartRow::FloatingStale(below),
-                Some((_, row)),
-            ) => row.saturating_sub(below),
+        let start_row = match (self.prompt_start_row.rows_below_start(), cursor) {
+            (Some(below), Some((_, row))) => row.saturating_sub(below),
             _ => self.prompt_start_row.last_known_row(),
         };
         let final_row = start_row.saturating_add(self.last_required_lines);
@@ -2258,6 +2264,9 @@ impl Painter {
     /// behind above the prompt. So the size is the terminal's own where it
     /// gives one. A resize that comes while the cursor answers is caught
     /// by the paint, see [`Painter::catch_up_with_terminal`].
+    ///
+    /// A prompt the frame painter drew from the cursor is not asked for:
+    /// see `Painter::follow_reflow`.
     pub(crate) fn handle_resize(&mut self, width: u16, height: u16) {
         self.terminal_size = self.stdout.size().unwrap_or((width, height));
         // The terminal may have reflowed or cleared the marked row.
@@ -2397,10 +2406,7 @@ impl Painter {
         // Drawn from the cursor, the right prompt's row is counted from
         // the prompt's first one, as the cursor's is: it is reached from
         // here, before the text after the cursor moves the cursor on.
-        let floating = match self.prompt_start_row {
-            PromptStartRow::Floating(below) | PromptStartRow::FloatingStale(below) => Some(below),
-            _ => None,
-        };
+        let floating = self.prompt_start_row.rows_below_start();
         if let (Some(below), Some((text, rp))) = (floating, &self.exit_right_prompt) {
             self.stdout.queue(SavePosition)?;
             if rp.row > below {

@@ -111,12 +111,12 @@ impl OnScreen<'_> {
 /// the row `at` says, and leave the cursor where the frame puts it.
 ///
 /// `shown` is what [`Frame::viewport`] answers: the frame's other rows are
-/// not drawn. Of those rows only what fits between `anchor` and the bottom
+/// not drawn. Of those rows only what fits between that row and the bottom
 /// of the screen is drawn. Making room first, by scrolling, is the
 /// caller's job, as are flushing and hiding the cursor while drawing.
 ///
 /// Without `on_screen` nothing is known of what the screen holds, so it
-/// is cleared from `anchor` down first, and every row is written onto a
+/// is cleared from that row down first, and every row is written onto a
 /// blank one. A row starts with a move to its first column, but for a row
 /// the text wrapped onto: there the terminal wraps, see [`wraps_onto`],
 /// and one cell later the writer moves to where the frame has the cursor.
@@ -132,7 +132,7 @@ impl OnScreen<'_> {
 /// what was written for the row above, and one that is the first shown of
 /// a taller frame is drawn as it would be below the others.
 ///
-/// With `on_screen`, what the screen shows from `anchor` down, only what
+/// With `on_screen`, what the screen shows from that row down, only what
 /// differs from it is written, see [`OnScreen`]: of a row the cells from
 /// the first one that differs, and of a row with asides the stretches that
 /// differ, see [`write_row_with_asides`]. A row is cleared to its end
@@ -216,14 +216,12 @@ pub(crate) fn write_frame(
         column: cursor.map(|cursor| cursor.col),
     };
     match on_screen {
-        None if anchor < height && cursor.is_some() => {
-            moves.to(0, 0, out)?;
-            out.queue(Clear(ClearType::UntilNewLine))?;
-            moves.to(1, 0, out)?;
-            out.queue(Clear(ClearType::FromCursorDown))?;
-        }
         None if anchor < height => {
             moves.to(0, 0, out)?;
+            if cursor.is_some() {
+                out.queue(Clear(ClearType::UntilNewLine))?;
+                moves.to(1, 0, out)?;
+            }
             out.queue(Clear(ClearType::FromCursorDown))?;
         }
         None => {}
@@ -359,7 +357,7 @@ struct Moves {
     /// every move is to a screen row, by `anchor`.
     relative: bool,
     /// The row the cursor is on, counted from the frame's first drawn row.
-    /// `None` when it is not known: the next move then goes by `anchor`.
+    /// `None` until the first move of a writer that goes by `anchor`.
     row: Option<u16>,
     /// The column the cursor is on, `None` when it is not known.
     column: Option<u16>,
@@ -543,8 +541,10 @@ fn extent_of(row: &Row) -> u16 {
 /// on the cell it was on.
 ///
 /// A terminal that does not reflow leaves the cursor where it was, which
-/// this cannot tell. Where the two differ the count is the lower one, see
-/// [`extent_of`].
+/// this cannot tell. Where terminals differ the count is the lower one,
+/// see [`extent_of`]. It is also a row short per row a wide grapheme does
+/// not fit the end of, which a terminal wraps a column early: the line is
+/// counted by its columns alone.
 pub(crate) fn rows_above_cursor_after_reflow(
     frame: &Frame,
     shown: &Range<u16>,
@@ -553,16 +553,16 @@ pub(crate) fn rows_above_cursor_after_reflow(
     width: u16,
     new_width: u16,
 ) -> u16 {
-    if new_width == 0 {
+    // At the width it was drawn for nothing is laid out again.
+    if new_width == 0 || new_width == width {
         return cursor.row;
     }
-    let drawn: Vec<&Row> = frame
-        .rows
-        .iter()
-        .skip(usize::from(shown.start))
-        .take(usize::from(rows))
-        .collect();
-    let (width, new_width) = (u32::from(width), u32::from(new_width));
+    let start = usize::from(shown.start).min(frame.rows.len());
+    let end = start
+        .saturating_add(usize::from(rows))
+        .min(frame.rows.len());
+    let drawn = &frame.rows[start..end];
+    let (columns, new_width) = (u32::from(width), u32::from(new_width));
     let cursor_row = usize::from(cursor.row);
     let mut above = 0u32;
     let mut first = 0;
@@ -570,20 +570,22 @@ pub(crate) fn rows_above_cursor_after_reflow(
         // The rows of one line: this row and those the terminal wrapped
         // onto from it.
         let mut end = first + 1;
-        while end < drawn.len() && wraps_onto(drawn[end - 1], drawn[end], width as u16) {
+        while end < drawn.len() && wraps_onto(&drawn[end - 1], &drawn[end], width) {
             end += 1;
         }
         let full_rows = (end - first - 1) as u32;
-        let extent = full_rows * width + u32::from(extent_of(drawn[end - 1]));
-        let line_rows = extent.div_ceil(new_width).max(1);
+        let extent = full_rows * columns + u32::from(extent_of(&drawn[end - 1]));
         if (first..end).contains(&cursor_row) {
-            let before = (cursor_row - first) as u32 * width + u32::from(cursor.col);
-            // At the end of a line that fills its last row the cursor is on
-            // that row, not on one after it.
+            let before = (cursor_row - first) as u32 * columns + u32::from(cursor.col);
+            // The cells up to the cursor are part of its line, blanks and
+            // all: it is on a row only because they were written. At the
+            // end of a line that fills its last row the cursor is on that
+            // row, not on one after it.
+            let line_rows = extent.max(before).div_ceil(new_width).max(1);
             above += (before / new_width).min(line_rows - 1);
             break;
         }
-        above += line_rows;
+        above += extent.div_ceil(new_width).max(1);
         first = end;
     }
     u16::try_from(above).unwrap_or(u16::MAX)
