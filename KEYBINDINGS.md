@@ -432,10 +432,6 @@ Each returns to normal mode. A count goes before the `Space`: `3 Space p`
 pastes three copies. Reedline has a single selection, so upstream's `Space y`
 (all selections) and `Space Y` (main selection) are the same command.
 
-A paste in normal mode selects what it pasted. From select mode the selection
-stays on the text it covered. Text ending in a line ending is pasted as whole
-lines, above or below the selection, and pasted line endings become `\n`.
-
 ### Not yet available
 
 `;`, `,`, `J`, `G`, `X`, `>`, `<`, the `/` `n` `N` search family, the `m` match
