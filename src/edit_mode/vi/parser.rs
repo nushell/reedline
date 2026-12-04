@@ -49,6 +49,13 @@ pub enum Register {
     /// both name it, as they do in vim everywhere else.
     #[cfg(feature = "system_clipboard")]
     System,
+    /// Any other name: a register reedline does not have.
+    ///
+    /// The command it prefixes is parsed to its end and then dropped. Running
+    /// it on the cut buffer instead would do what the prefix was typed to
+    /// prevent: `"_dd` exists to delete without touching the cut buffer.
+    #[cfg(feature = "system_clipboard")]
+    Unsupported,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -113,7 +120,23 @@ impl ParsedViSequence {
         }
     }
 
+    /// Whether the sequence named a register reedline does not have, and is
+    /// dropped once complete.
+    fn is_dropped(&self) -> bool {
+        #[cfg(feature = "system_clipboard")]
+        {
+            self.register == ParseResult::Valid(Register::Unsupported)
+        }
+        #[cfg(not(feature = "system_clipboard"))]
+        {
+            false
+        }
+    }
+
     pub fn changes_mode(&self, mode: ViMode) -> Option<ViMode> {
+        if self.is_dropped() {
+            return None;
+        }
         match (&self.command, &self.motion) {
             (Some(Command::EnterViInsert), ParseResult::Incomplete)
             | (Some(Command::EnterViAppend), ParseResult::Incomplete)
@@ -220,6 +243,9 @@ impl ParsedViSequence {
     }
 
     pub fn to_reedline_event(&self, vi_state: &mut Vi) -> ReedlineEvent {
+        if self.is_dropped() {
+            return ReedlineEvent::None;
+        }
         match (&self.multiplier, &self.command, &self.count, &self.motion) {
             (_, Some(command), None, ParseResult::Incomplete) => {
                 let events = self.apply_count_and_register(Some(command.to_reedline(vi_state)));
@@ -272,8 +298,8 @@ where
 ///
 /// Only the system clipboard registers exist, so without `system_clipboard`
 /// the `"` is left for the rest of the parse to reject, rather than held as a
-/// prefix that could only swallow the next key. Any other register name is
-/// invalid and drops the sequence, as an invalid name does in vim.
+/// prefix that could only swallow the next key. Any other register name
+/// takes its command with it, see [`Register::Unsupported`].
 fn parse_register<'iter, I>(input: &mut Peekable<I>) -> ParseResult<Register>
 where
     I: Iterator<Item = &'iter char>,
@@ -282,7 +308,7 @@ where
     if input.next_if(|c| **c == '"').is_some() {
         return match input.next() {
             Some('+' | '*') => ParseResult::Valid(Register::System),
-            Some(_) => ParseResult::Invalid,
+            Some(_) => ParseResult::Valid(Register::Unsupported),
             None => ParseResult::Incomplete,
         };
     }
@@ -1028,13 +1054,41 @@ mod tests {
             assert!(!res.is_complete(ViMode::Normal));
         }
 
+        /// Vim cancels a pending operator on `"`, the register goes first.
+        #[test]
+        fn a_register_after_the_operator_drops_the_sequence() {
+            assert!(!vi_parse(&['d', '"', '+', 'w']).is_valid());
+        }
+
+        /// A register reedline does not have waits for its command like any
+        /// other, so the command's keys are not left over to run on their own.
         #[rstest]
-        #[case::named_register(&['"', 'a'])]
-        #[case::unnamed_register(&['"', '"'])]
-        // Vim cancels a pending operator on `"`, the register goes first.
-        #[case::after_the_operator(&['d', '"', '+', 'w'])]
-        fn other_registers_drop_the_sequence(#[case] input: &[char]) {
-            assert!(!vi_parse(input).is_valid());
+        #[case::black_hole(&['"', '_'])]
+        #[case::named(&['"', 'a'])]
+        #[case::unnamed(&['"', '"'])]
+        #[case::pending_operator(&['"', '_', 'd'])]
+        fn an_unsupported_register_waits_for_its_command(#[case] input: &[char]) {
+            let res = vi_parse(input);
+            assert!(res.is_valid());
+            assert!(!res.is_complete(ViMode::Normal));
+        }
+
+        /// `"_dd` deletes without touching the cut buffer in vim. Running the
+        /// `dd` as a plain cut would overwrite it, so the command is dropped.
+        #[rstest]
+        #[case::black_hole_delete(&['"', '_', 'd', 'd'])]
+        #[case::named_delete(&['"', 'a', 'd', 'w'])]
+        #[case::named_paste(&['"', 'a', 'p'])]
+        #[case::counted(&['2', '"', 'a', '3', 'x'])]
+        #[case::change(&['"', '_', 'c', 'w'])]
+        #[case::bare_motion(&['"', 'a', 'w'])]
+        fn an_unsupported_register_drops_its_command(#[case] input: &[char]) {
+            let mut vi = Vi::default();
+            let res = vi_parse(input);
+            assert!(res.is_complete(ViMode::Normal));
+            assert_eq!(res.to_reedline_event(&mut vi), ReedlineEvent::None);
+            assert_eq!(res.changes_mode(ViMode::Normal), None, "`c` stays normal");
+            assert_eq!(vi.previous, None, "nothing for `.` to repeat");
         }
 
         #[test]

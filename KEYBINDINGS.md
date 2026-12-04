@@ -307,7 +307,9 @@ visual mode leaves the selection as it is.
 
 `"+` and `"*` both name the clipboard. Vim separates them on X11 only, where
 `"*` is the primary selection, which reedline does not reach. No other register
-exists, so any other name after `"` drops the sequence.
+exists, so any other name after `"` drops the command it prefixes: `"add` and
+`"_dd` do nothing, where running the `dd` as a plain cut would overwrite the
+cut buffer.
 
 ## Helix mode
 
