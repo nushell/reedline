@@ -16,6 +16,13 @@ use crate::{Direction, Granularity, MotionTarget, WordEdge, WordKind};
 use std::cmp::{max, min};
 use std::ops::{DerefMut, Range};
 
+/// The most copies one counted paste places.
+///
+/// The edit modes cap a typed count at the same value. A host can build the
+/// command with any count though, and `str::repeat` panics once the length
+/// overflows.
+const MAX_PASTE_COUNT: usize = u16::MAX as usize;
+
 /// Stateful editor executing changes to the underlying [`LineBuffer`]
 ///
 /// In comparison to the state-less [`LineBuffer`] the [`Editor`] keeps track of
@@ -1212,7 +1219,7 @@ impl Editor {
             }
         };
 
-        let to_paste = content.repeat(count);
+        let to_paste = content.repeat(count.min(MAX_PASTE_COUNT));
         self.line_buffer.set_cursor(Cursor::point(at));
         self.line_buffer.insert_str(&to_paste);
         let pasted = to_paste.len();
@@ -1238,7 +1245,7 @@ impl Editor {
         if content.is_empty() {
             return;
         }
-        let replacement = line::normalize_line_endings(&content).repeat(count);
+        let replacement = line::normalize_line_endings(&content).repeat(count.min(MAX_PASTE_COUNT));
         self.line_buffer.replace_range(start..end, &replacement);
         self.line_buffer
             .set_cursor(Cursor::new(start, start + replacement.len()));
@@ -6771,6 +6778,25 @@ mod test {
 
             assert_eq!(editor.get_buffer(), buffer);
             assert_eq!(editor.get_selection(), Some(selection));
+        }
+
+        /// A host can build the command with any count. `str::repeat` panics
+        /// when the length overflows, so the count is capped.
+        #[rstest]
+        #[case::replace(EditCommand::ReplaceSelection { count: usize::MAX })]
+        #[case::paste(EditCommand::PasteAtSelectionEdge {
+            direction: Direction::Forward,
+            count: usize::MAX,
+            select_pasted: true,
+        })]
+        fn a_counted_helix_paste_caps_an_absurd_count(#[case] command: EditCommand) {
+            let mut editor = helix_editor("foo bar");
+            editor.line_buffer.set_cursor(Cursor::new(4, 7));
+            editor.cut_buffer.set("XY", Granularity::CharWise);
+
+            editor.run_edit_command(&command);
+
+            assert_eq!(editor.get_selection().map(|(s, e)| e - s), Some(2 * 65535));
         }
 
         /// The replacement is one undo step back to the original text.
