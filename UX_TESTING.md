@@ -18,6 +18,8 @@ Ideally we would validate the user experience for every PR but there are probabl
 
 To catch potential index overflows etc. running the example binary in debug mode via `cargo run` can be helpful. Yet in some cases the experience might be better/smoother when running the actual release build via `cargo run --release`. This is especially true for resizing. If the slower execution in debug mode causes noticeable issues report them with the checklist.
 
+The checklist is written against `cargo run --example demo`. It takes `--vi` or `--helix` for the edit mode and `--frame` to run the same demo on the frame painter, in any order (`cargo run --example demo -- --vi --frame`). While both painters exist, go through the checklist once with `--frame` and once without it. Typing `help` at the demo's prompt lists its key bindings and the commands that change the prompt, the status line and the footer or pre-fill the next buffer while it runs.
+
 > Copy the checklist below, as part of your PR finalization
 
 ## Manual checks

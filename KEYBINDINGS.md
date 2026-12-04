@@ -126,7 +126,7 @@ Reedline's default when no edit mode is configured. All four
 | Key | Action |
 | --- | --- |
 | `Enter` | Submit the input, or insert a newline if it is incomplete |
-| `Alt-Backspace`, `Alt-m` | Delete the word to the left |
+| `Alt-Backspace`, `Alt-m`, `Ctrl-Alt-h` | Delete the word to the left |
 | `Alt-Delete` | Delete the word to the right |
 | `Ctrl-w` | Cut the word to the left, overriding the common binding |
 | `Alt-d` | Cut the word to the right |
@@ -431,6 +431,10 @@ system clipboard instead of reedline's own cut buffer. Without the feature
 Each returns to normal mode. A count goes before the `Space`: `3 Space p`
 pastes three copies. Reedline has a single selection, so upstream's `Space y`
 (all selections) and `Space Y` (main selection) are the same command.
+
+A paste in normal mode selects what it pasted. From select mode the selection
+stays on the text it covered. Text ending in a line ending is pasted as whole
+lines, above or below the selection, and pasted line endings become `\n`.
 
 ### Not yet available
 
