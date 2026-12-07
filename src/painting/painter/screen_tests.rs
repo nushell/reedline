@@ -3700,3 +3700,23 @@ fn a_scroll_that_the_screen_did_not_make_leaves_no_row_half_drawn() {
     assert_eq!(s.screen.rows()[1..3], ["> ab", "cd"]);
     assert_eq!(s.screen.cursor(), (2, 2));
 }
+
+/// The window was resized before a paint and its event is not read yet.
+/// That paint writes every row, since the terminal reports a size other
+/// than the one before, but it is laid out for the old width, which the
+/// terminal wrapped or cut. The paint after it has to write every row too,
+/// though the size has not changed since.
+#[test]
+fn the_paint_after_one_laid_out_for_a_width_gone_writes_every_row() {
+    let prompt = FixedPrompt::new("> ", "");
+    let mut s = Session::after_output(20, 4, &["o1"]);
+    s.painter.set_paints_frames(true);
+    s.paint(&prompt, "ab", "");
+
+    s.painter.stdout.terminal_is_now((10, 4));
+    let first = sent_by(&mut s, |s| s.paint(&prompt, "ab", ""));
+    assert_eq!(first.matches("> ab").count(), 1, "{first:?}");
+
+    let second = sent_by(&mut s, |s| s.paint(&prompt, "abc", ""));
+    assert!(second.contains("> abc"), "diffed: {second:?}");
+}

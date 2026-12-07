@@ -560,11 +560,19 @@ impl Painter {
     /// What a terminal does to its screen on its own, as when the user
     /// clears it there, is not known to the painter either. A resize, a
     /// clear through reedline and every new prompt paint in full.
+    ///
+    /// A paint that ran after a resize whose event was not read yet was laid
+    /// out for the old width, and the terminal wrapped or cut it at the new
+    /// one. Its cells are not where the frame has them, so the paint after
+    /// it writes in full too, though the size has not changed since.
     pub(super) fn frame_is_still_on_screen(&self) -> bool {
         self.painted_frame.as_ref().is_some_and(|painted| {
             self.prompt_start_row == PromptStartRow::Verified(painted.anchor)
                 && self.terminal_size == painted.size
                 && self.stdout.size() == painted.reported
+                && painted
+                    .reported
+                    .is_none_or(|(width, _)| width == painted.size.0)
                 && self.stdout.writes() == painted.writes
         })
     }
