@@ -3968,3 +3968,69 @@ fn a_scroll_that_the_screen_did_not_make_leaves_no_row_half_drawn() {
     assert_eq!(s.screen.rows()[..4], ["o1", "o2", "> ab", "cd"]);
     assert_eq!(s.screen.cursor(), (2, 3));
 }
+
+/// The window was resized before a paint and its event is not read yet.
+/// That paint writes every row, since the terminal reports a size other
+/// than the one before, but it is laid out for the old width, which the
+/// terminal wrapped or cut. The paint after it has to write every row too,
+/// though the size has not changed since.
+#[test]
+fn the_paint_after_one_laid_out_for_a_width_gone_writes_every_row() {
+    let prompt = FixedPrompt::new("> ", "");
+    let mut s = Session::after_output(20, 4, &["o1"]);
+    s.painter.set_paints_frames(true);
+    s.paint(&prompt, "ab", "");
+
+    s.painter.stdout.terminal_is_now((10, 4));
+    let first = sent_by(&mut s, |s| s.paint(&prompt, "ab", ""));
+    assert_eq!(first.matches("> ab").count(), 1, "{first:?}");
+
+    let second = sent_by(&mut s, |s| s.paint(&prompt, "abc", ""));
+    assert!(second.contains("> abc"), "diffed: {second:?}");
+}
+
+/// A terminal that does not cluster graphemes draws the family emoji as
+/// three faces, 6 columns where the frame counts 2. A grapheme typed after
+/// it is written from the emoji on, so the terminal places it after what
+/// it drew, and not with a move to the frame's column, which is inside the
+/// emoji there.
+#[rstest::rstest]
+#[case::a_row_of_its_own("")]
+#[case::a_row_with_a_right_prompt("RIGHT")]
+fn a_change_after_a_grapheme_of_disputed_width_is_written_from_it(#[case] right: &'static str) {
+    let prompt = FixedPrompt::new("> ", "").with_right(right, false);
+    let mut s = Session::after_output(40, 4, &["o1"]);
+    s.painter.set_paints_frames(true);
+    s.paint(
+        &prompt,
+        "echo \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} abc",
+        "",
+    );
+
+    let sent = sent_by(&mut s, |s| {
+        s.paint(
+            &prompt,
+            "echo \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} abcx",
+            "",
+        )
+    });
+    assert!(
+        sent.contains("\x1b[8G\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} abcx"),
+        "{sent:?}"
+    );
+}
+
+/// Wide graphemes all terminals draw at the same width keep the diff.
+#[test]
+fn a_change_after_a_wide_grapheme_writes_only_what_differs() {
+    let prompt = FixedPrompt::new("> ", "");
+    let mut s = Session::after_output(40, 4, &["o1"]);
+    s.painter.set_paints_frames(true);
+    s.paint(&prompt, "echo \u{4f60}\u{1f600} abc", "");
+
+    let sent = sent_by(&mut s, |s| {
+        s.paint(&prompt, "echo \u{4f60}\u{1f600} abcx", "")
+    });
+    // The cursor is on the cell already.
+    assert!(sent.contains("\x1b[?25lx\x1b["), "{sent:?}");
+}
