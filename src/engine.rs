@@ -527,28 +527,6 @@ impl Drop for Reedline {
     }
 }
 
-/// Mark the painter's cached prompt anchor stale around a menu running its completer,
-/// which may have left the cached row pointing at content that has scrolled. See
-/// [`ReedlineMenu::queries_host_completer`] for why only some completers count, and
-/// #1130 for the bug.
-///
-/// Skipped once the host holds a [`TerminalTakenSignal`]: its completers mark that
-/// when they take the terminal, and the painter reads the mark before it draws. Also
-/// skipped for a menu the same keystroke deactivated, whose queued event nothing goes
-/// on to consume.
-///
-/// Call this from every event that reaches the completer, which is not the same set as
-/// the events that change the menu's selection: `MenuNext` splices a partial completion
-/// and queries, while `MenuPrevious` only moves and does not.
-fn invalidate_anchor_if_host_completer_runs(menu: &ReedlineMenu, painter: &mut Painter) {
-    if menu.is_active()
-        && menu.queries_host_completer()
-        && !painter.completers_report_taking_the_terminal()
-    {
-        painter.invalidate_prompt_start_row();
-    }
-}
-
 /// The char a key event contributes to a paste burst: a char press under the
 /// modifiers that type text, AltGr's Ctrl-Alt included, since ConPTY reports
 /// a pasted `@` or `{` on such layouts that way.
@@ -1243,17 +1221,15 @@ impl Reedline {
     /// Get a [`TerminalTakenSignal`] for the host's completers to mark when they take the
     /// terminal, as running an interactive picker does.
     ///
-    /// Without one, reedline cannot tell which completer calls write to the terminal,
-    /// so it asks the terminal where the prompt is after every keystroke that runs a
-    /// host completer under an open menu, a cursor-position round trip each time. Once
-    /// a host has asked for the signal, reedline makes that query only after a
-    /// completer marked it. That holds for every host completer: the engine's, and the
-    /// one each [`ReedlineMenu::WithCompleter`] menu runs, so each that can take the
-    /// terminal needs the signal. A host whose completers never touch the terminal asks
-    /// for the signal and never marks it.
+    /// Reedline cannot see what a completer writes to the terminal, so it trusts the row
+    /// it drew the prompt at until a completer marks the signal. A completer that writes
+    /// to the screen or moves the cursor without marking leaves the next paint drawn
+    /// from the wrong row. That holds for every host completer: the engine's, and the
+    /// one each [`ReedlineMenu::WithCompleter`] menu runs. A host whose completers never
+    /// touch the terminal does not need the signal.
     ///
-    /// The handle is created on the first call; later calls return clones.
-    pub fn terminal_taken_signal(&mut self) -> TerminalTakenSignal {
+    /// Every call returns a clone of the same handle.
+    pub fn terminal_taken_signal(&self) -> TerminalTakenSignal {
         self.painter.terminal_taken_signal()
     }
 
@@ -1672,23 +1648,10 @@ impl Reedline {
     /// input loop so it is reachable from tests, which cannot drive the loop itself.
     fn settle_completions(&mut self, prompt: &dyn Prompt) -> Result<()> {
         let Some(menu_index) = self.menus.iter().position(|menu| menu.is_active()) else {
-            // No menu to answer to, so nothing can still be owed. The request still ran,
-            // though: its menu closed while it did, and as host code it may have scrolled
-            // the terminal just as it may under an open menu (below), so the next paint
-            // must not trust the cached row either, unless completers report that.
-            if !self.painter.completers_report_taking_the_terminal() {
-                self.painter.invalidate_prompt_start_row();
-            }
+            // No menu to answer to, so nothing can still be owed.
             self.deferred_menu_completion = None;
             return Ok(());
         };
-
-        // The request that just finished was host code, which may have scrolled the
-        // terminal while it ran in the background — after the keystroke that
-        // dispatched it had already re-verified the anchor. `update_values` below
-        // can also dispatch another request for a line that moved on. Either way
-        // the repaint at the end of this settle must not trust the cached row.
-        invalidate_anchor_if_host_completer_runs(&self.menus[menu_index], &mut self.painter);
 
         let menu = &mut self.menus[menu_index];
         // The request this menu was waiting on finished, so repopulate it.
@@ -2133,10 +2096,6 @@ impl Reedline {
                 if self.active_menu().is_none() {
                     if let Some(index) = self.menus.iter().position(|menu| menu.name() == name) {
                         self.menus[index].menu_event(MenuEvent::Activate(self.quick_completions));
-                        invalidate_anchor_if_host_completer_runs(
-                            &self.menus[index],
-                            &mut self.painter,
-                        );
 
                         if self.decide_menu_completion(index, false) {
                             return self.handle_editor_event(prompt, ReedlineEvent::Enter);
@@ -2198,7 +2157,6 @@ impl Reedline {
                                 self.completer.as_mut(),
                                 self.history.as_ref(),
                             );
-                            invalidate_anchor_if_host_completer_runs(menu, &mut self.painter);
                         }
                         menu.menu_event(MenuEvent::NextElement);
                         Ok(EventStatus::Handled)
@@ -2242,27 +2200,19 @@ impl Reedline {
                         Ok(EventStatus::Handled)
                     })
             }
-            // These two spell out `active_menu()`, since that borrows all of `self` and
-            // the painter has to stay reachable alongside the menu.
             ReedlineEvent::MenuPageNext => {
-                match self.menus.iter_mut().find(|menu| menu.is_active()) {
-                    Some(menu) => {
+                self.active_menu()
+                    .map_or(Ok(EventStatus::Inapplicable), |menu| {
                         menu.menu_event(MenuEvent::NextPage);
-                        invalidate_anchor_if_host_completer_runs(menu, &mut self.painter);
                         Ok(EventStatus::Handled)
-                    }
-                    None => Ok(EventStatus::Inapplicable),
-                }
+                    })
             }
             ReedlineEvent::MenuPagePrevious => {
-                match self.menus.iter_mut().find(|menu| menu.is_active()) {
-                    Some(menu) => {
+                self.active_menu()
+                    .map_or(Ok(EventStatus::Inapplicable), |menu| {
                         menu.menu_event(MenuEvent::PreviousPage);
-                        invalidate_anchor_if_host_completer_runs(menu, &mut self.painter);
                         Ok(EventStatus::Handled)
-                    }
-                    None => Ok(EventStatus::Inapplicable),
-                }
+                    })
             }
             ReedlineEvent::HistoryHintComplete => Ok(self.accept_history_hint(true)),
             ReedlineEvent::HistoryHintWordComplete => Ok(self.accept_history_hint(false)),
@@ -2434,7 +2384,6 @@ impl Reedline {
                     }
                     if quick_complete {
                         menu.menu_event(MenuEvent::Edit(self.quick_completions));
-                        invalidate_anchor_if_host_completer_runs(menu, &mut self.painter);
                         menu.update_values(
                             &mut self.editor,
                             self.completer.as_mut(),
@@ -2459,7 +2408,6 @@ impl Reedline {
                         menu.menu_event(MenuEvent::Deactivate);
                     } else {
                         menu.menu_event(MenuEvent::Edit(self.quick_completions));
-                        invalidate_anchor_if_host_completer_runs(menu, &mut self.painter);
                     }
                 }
                 Ok(status.into())
@@ -8806,31 +8754,6 @@ mod tests {
         reedline
     }
 
-    /// The anchor cache exists to keep `cursor::position()` off the hot path (#1090),
-    /// so an event may only spend that round-trip when it actually runs a host
-    /// completer. Which events those are does not follow from whether the menu's
-    /// selection moved: `MenuNext` splices a partial completion first, `MenuPrevious`
-    /// does not. See #1130.
-    #[rstest]
-    #[case::next_queries_the_completer(ReedlineEvent::MenuNext, false)]
-    #[case::previous_only_moves(ReedlineEvent::MenuPrevious, true)]
-    fn menu_events_invalidate_the_anchor_only_when_they_query(
-        #[case] event: ReedlineEvent,
-        #[case] stays_verified: bool,
-    ) {
-        let mut reedline = engine_with_partial_completion_menu();
-        reedline.painter.force_prompt_anchored_for_test(0);
-
-        reedline
-            .handle_event(&DefaultPrompt::default(), event)
-            .unwrap();
-
-        assert_eq!(
-            reedline.painter.prompt_anchor_is_verified_for_test(),
-            stays_verified
-        );
-    }
-
     fn send_edit(reedline: &mut Reedline, command: EditCommand) {
         reedline
             .handle_event(
@@ -10631,9 +10554,9 @@ mod tests {
     /// The case settling has to cover with no menu open: the menu that asked for
     /// completions closed while the request ran, and the background work ran a
     /// picker that scrolled the screen up to make room below the prompt, as
-    /// `fzf --height` does, and put the cursor back on the prompt (#1130). The
-    /// next keystroke has to find the prompt where it moved to, not draw a second
-    /// one at the row it left.
+    /// `fzf --height` does, put the cursor back on the prompt (#1130) and marked
+    /// the signal. The next keystroke has to find the prompt where it moved to, not
+    /// draw a second one at the row it left.
     #[test]
     fn a_picker_scrolling_after_the_menu_closed_moves_the_prompt() {
         let mut reedline = Reedline::create()
@@ -10666,6 +10589,7 @@ mod tests {
         reedline
             .painter
             .host_output_for_test(b"\x1b[6;1H\n\n\n\x1b[2;5H");
+        reedline.terminal_taken_signal().took_terminal();
         reedline.settle_completions(&prompt).unwrap();
         reedline
             .handle_event(
@@ -10704,11 +10628,9 @@ mod tests {
     /// [`typing_under_a_menu_queries_the_cursor`].
     #[derive(Clone, Copy, Debug)]
     enum TerminalUse {
-        /// The host never asked for a [`TerminalTakenSignal`].
-        Unreported,
-        /// The host holds a signal and its completer never marks it.
+        /// The completer never marks the signal, as one that only computes.
         Untouched,
-        /// The host holds a signal and its completer marks it on every call.
+        /// The completer marks the signal on every call.
         Taken,
     }
 
@@ -10724,11 +10646,7 @@ mod tests {
         reedline.painter = Painter::new(W::screen(30, 6));
         reedline.painter.handle_resize(30, 6);
         let signal = match terminal_use {
-            TerminalUse::Unreported => None,
-            TerminalUse::Untouched => {
-                let _unmarked = reedline.terminal_taken_signal();
-                None
-            }
+            TerminalUse::Untouched => None,
             TerminalUse::Taken => Some(reedline.terminal_taken_signal()),
         };
         let mut reedline = reedline.with_completer(Box::new(PickerCompleter {
@@ -10758,12 +10676,9 @@ mod tests {
         )
     }
 
-    /// Each keystroke under an open menu runs the completer as the menu repaints. A
-    /// host that never asked for the signal pays a cursor query for each, as reedline
-    /// cannot tell which calls wrote. A host holding the signal pays one only for a
-    /// call that marked it.
+    /// Each keystroke under an open menu runs the completer as the menu repaints. Only
+    /// a call that marked the signal costs a cursor query.
     #[rstest]
-    #[case::unreported(TerminalUse::Unreported, 2)]
     #[case::untouched(TerminalUse::Untouched, 0)]
     #[case::taken(TerminalUse::Taken, 2)]
     fn typing_under_a_menu_queries_the_cursor(
@@ -10841,16 +10756,15 @@ mod tests {
         assert_eq!(reedline.painter.cursor_queries_for_test(), measured);
     }
 
-    /// Settling a request that outlived its menu trusts the anchor once the host
-    /// holds the signal, since a completer that took the terminal would have marked it.
+    /// Settling a request that outlived its menu trusts the anchor, since a completer
+    /// that took the terminal would have marked the signal.
     #[test]
-    fn settling_without_a_menu_trusts_the_anchor_under_the_signal() {
+    fn settling_without_a_menu_trusts_the_anchor() {
         let mut reedline = Reedline::create()
             .with_completer(Box::new(DeferredCompleter::pending(&["crates"])))
             .with_menu(ReedlineMenu::EngineCompleter(Box::new(
                 ColumnarMenu::default().with_name("completion_menu"),
             )));
-        let _unmarked = reedline.terminal_taken_signal();
         reedline.painter.force_prompt_anchored_for_test(0);
 
         reedline
@@ -10860,14 +10774,15 @@ mod tests {
         assert!(reedline.painter.prompt_anchor_is_verified_for_test());
     }
 
-    /// A menu event that runs the completer leaves the anchor alone once the host
-    /// holds the signal: the painter reads the mark before it draws.
+    /// A menu event leaves the anchor alone, whether it runs the completer or not: the
+    /// painter reads the signal before it draws. `MenuNext` splices a partial
+    /// completion and queries, `MenuPrevious` only moves.
     #[rstest]
     #[case::next_queries_the_completer(ReedlineEvent::MenuNext)]
+    #[case::previous_only_moves(ReedlineEvent::MenuPrevious)]
     #[case::next_page(ReedlineEvent::MenuPageNext)]
     fn menu_events_leave_the_anchor_to_the_signal(#[case] event: ReedlineEvent) {
         let mut reedline = engine_with_partial_completion_menu();
-        let _unmarked = reedline.terminal_taken_signal();
         reedline.painter.force_prompt_anchored_for_test(0);
 
         reedline
