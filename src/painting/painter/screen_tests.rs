@@ -4034,3 +4034,29 @@ fn a_change_after_a_wide_grapheme_writes_only_what_differs() {
     // The cursor is on the cell already.
     assert!(sent.contains("\x1b[?25lx\x1b["), "{sent:?}");
 }
+
+/// A grapheme a terminal draws wider than the frame counts (a ZWJ family,
+/// 6 columns where the frame has 2, on a terminal that does not cluster)
+/// runs a row near the margin onto the next. Moves counted from the cursor
+/// would be a row off from there on, for the rest of the prompt. The
+/// prompt asks for its row once and writes by screen row from then on,
+/// erasing what ran onto the row below.
+#[test]
+fn a_row_the_terminal_wrapped_on_its_own_does_not_shift_the_frame() {
+    let prompt = FixedPrompt::new("> ", "");
+    let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+    let mut s = from_the_cursor(12, 8, &["out"], "");
+    let line = format!("abcde{family}");
+    s.paint(&prompt, "abcde", "");
+    assert_eq!(s.painter.cursor_queries_for_test(), 0);
+
+    s.paint(&prompt, &format!("{line}\nx"), "");
+    s.paint(&prompt, &format!("{line}z\nx"), "");
+    s.paint(&prompt, &format!("{line}zz\nx"), "");
+    s.paint(&prompt, &format!("{line}zz\nxy"), "");
+    let rows = s.screen.rows();
+    assert_eq!(rows[0], "out", "{rows:?}");
+    assert!(rows[1].starts_with("> abcde"), "{rows:?}");
+    assert_eq!(rows[2], "xy", "{rows:?}");
+    assert_eq!(s.painter.cursor_queries_for_test(), 1);
+}

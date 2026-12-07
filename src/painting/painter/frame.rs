@@ -9,8 +9,9 @@ use nu_ansi_term::Style;
 use std::{borrow::Cow, ops::Range};
 
 use crate::painting::frame::{
-    click_offset, layout, make_room, rows_above_cursor_after_reflow, rows_drawn, rows_in, rows_of,
-    write_frame, Frame, Hit, LayoutInput, Marks, MenuSlot, OnScreen, Place, Position, Source,
+    any_may_run_over, click_offset, layout, make_room, rows_above_cursor_after_reflow, rows_drawn,
+    rows_in, rows_of, write_frame, Frame, Hit, LayoutInput, Marks, MenuSlot, OnScreen, Place,
+    Position, Source,
 };
 
 use super::*;
@@ -470,6 +471,19 @@ impl Painter {
 
         // No synchronized update of its own, as in `repaint_buffer` (#1302).
         // One `print_external_message` left open is still ended below.
+        //
+        // A row a terminal may run past the margin, where it draws a
+        // grapheme wider than the frame counts, takes the rows below it a
+        // row down, and moves counted from the cursor stay a row off from
+        // then on. Written by screen row, each row is reached on its own
+        // and the next one written over what ran onto it. A prompt drawn
+        // from the cursor asks for its row for that, once: it keeps it
+        // after. One the terminal does not answer for stays drawn from the
+        // cursor.
+        let runs_over = any_may_run_over(&frame, &shown, width);
+        if runs_over {
+            self.settle_floating_anchor();
+        }
         let previous = self.painted_frame.take();
         // Drawn from the cursor, which is this many rows below the first
         // row drawn. The rows count from 0 then, as on a screen where the
@@ -556,7 +570,7 @@ impl Painter {
                 shown.clone(),
                 Place {
                     anchor: room.anchor,
-                    cursor,
+                    cursor: cursor.filter(|_| !(runs_over && floating.is_none())),
                 },
                 on_screen.as_ref(),
                 width,

@@ -4,6 +4,7 @@ use super::grid::{
 use super::style::CellStyle;
 use std::io::{Result, Write};
 use std::ops::Range;
+use unicode_width::UnicodeWidthChar;
 
 use crossterm::{
     cursor::{MoveDown, MoveTo, MoveToColumn, MoveUp},
@@ -241,7 +242,17 @@ pub(crate) fn write_frame(
     // Whether the row above was written up to its last cell, which leaves
     // the terminal's wrap pending where the row fills the width.
     let mut pending = false;
+    // Whether the row above was written and may have run past the margin,
+    // see [`may_run_over`]. Written by screen row, the row below is erased
+    // before it is written, which takes what ran onto it along. Moves
+    // counted from the cursor would be a row off there, and are not made.
+    let mut ran_over = false;
     for i in 0..visible {
+        if std::mem::take(&mut ran_over) && !wraps(i) {
+            moves.to(0, i, out)?;
+            out.queue(Clear(ClearType::UntilNewLine))?;
+            erased[usize::from(i)] = true;
+        }
         let row = row_at(i);
         // What the screen shows on this row: nothing where it was erased,
         // and below the rows that were drawn.
@@ -254,6 +265,7 @@ pub(crate) fn write_frame(
 
         if !row.asides.is_empty() {
             write_row_with_asides(row, before, above(), &mut pen, (&mut moves, i), width, out)?;
+            ran_over = !moves.relative && may_run_over(row, width);
             continue;
         }
 
@@ -318,6 +330,7 @@ pub(crate) fn write_frame(
         out.queue(Print(styled.take_plain()))?;
         pen.wrote(cells);
         moves.wrote(Some(i));
+        ran_over = !moves.relative && may_run_over(row, width);
         // Right of the row the screen is blank already, unless what it
         // showed was wider. A row that fills the width is not cleared to
         // its end: the cursor still sits on its last cell, and the clear
@@ -331,6 +344,10 @@ pub(crate) fn write_frame(
     // Below a paint the screen is blank, so there is something to clear
     // only where the one before drew more rows than this one.
     let below = anchor + visible;
+    if ran_over && below < height {
+        moves.to(0, visible, out)?;
+        out.queue(Clear(ClearType::UntilNewLine))?;
+    }
     if below < height && on_screen.is_some_and(|screen| screen.rows > visible) {
         moves.to(0, visible, out)?;
         out.queue(Clear(ClearType::FromCursorDown))?;
@@ -517,6 +534,45 @@ fn width_in_dispute(grapheme: &str) -> bool {
                 | '\u{1f3fb}'..='\u{1f3ff}' // skin tones
             )
         })
+}
+
+/// Whether a terminal that draws each part of a grapheme of disputed width
+/// on its own (see [`width_in_dispute`]) may run `row` past the margin
+/// where the frame has it end within it. Such a terminal wraps the rest of
+/// the row onto the next one, which moves counted from the cursor do not
+/// know of: every row after it would be drawn a row off, paint after
+/// paint.
+fn may_run_over(row: &Row, width: u16) -> bool {
+    let runs_over = |from: u16, cells: &[Cell]| {
+        let mut disputed = false;
+        let end = cells.iter().fold(u32::from(from), |end, cell| {
+            let drawn = if width_in_dispute(&cell.grapheme) {
+                disputed = true;
+                let apart: usize = cell.grapheme.chars().filter_map(|c| c.width()).sum();
+                u32::try_from(apart)
+                    .unwrap_or(u32::MAX)
+                    .max(u32::from(cell.width))
+            } else {
+                u32::from(cell.width)
+            };
+            end.saturating_add(drawn)
+        });
+        disputed && end > u32::from(width)
+    };
+    runs_over(0, &row.cells)
+        || row
+            .asides
+            .iter()
+            .any(|aside| runs_over(aside.column, &aside.cells))
+}
+
+/// Whether any of the rows `shown` of `frame` [`may_run_over`].
+pub(crate) fn any_may_run_over(frame: &Frame, shown: &Range<u16>, width: u16) -> bool {
+    let rows = usize::from(shown.start)..usize::from(shown.end);
+    frame
+        .rows
+        .get(rows)
+        .is_some_and(|rows| rows.iter().any(|row| may_run_over(row, width)))
 }
 
 /// Whether `cells` draw something before the first mark among them.
