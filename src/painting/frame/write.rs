@@ -231,7 +231,7 @@ pub(crate) fn write_frame(
             Some(before) => {
                 let same = same_start(&row.cells, &before.cells);
                 let shows = same == row.cells.len() && same == before.cells.len();
-                let from = pen.start(&row.cells, same);
+                let from = settled_start(&row.cells, pen.start(&row.cells, same));
                 // No move reaches the column past the last one.
                 let from = if row.column_of(from) < width { from } else { 0 };
                 (!shows).then_some(from)
@@ -373,6 +373,48 @@ impl Pen<'_> {
     }
 }
 
+/// Where to write `cells` from, to write the ones from slot `from` on:
+/// `from`, or an earlier grapheme whose width terminals do not agree on.
+///
+/// The frame places every cell by the widths `unicode-width` gives. Where a
+/// terminal draws a grapheme wider, all cells after it on the row are
+/// further right than the frame has them, and a cell written there with a
+/// move lands on top of whatever is drawn in its place:
+///
+/// ```text
+/// frame:    echo 👪 abc|        a move to the column after `c` ...
+/// xterm:    echo 👨👩👧 abc|    ... lands in the middle of the emoji
+/// ```
+///
+/// Written from such a grapheme on, the cells after it follow the
+/// terminal's own advance, as they did in a paint of the whole row. The
+/// cells before it are where the frame has them, as the first one is.
+fn settled_start(cells: &[Cell], from: usize) -> usize {
+    cells[..from]
+        .iter()
+        .position(|cell| width_in_dispute(&cell.grapheme))
+        .unwrap_or(from)
+}
+
+/// Whether terminals disagree on how wide `grapheme` is drawn: one put
+/// together from emoji, where a terminal that does not cluster graphemes
+/// (xterm, alacritty, tmux, the Linux console) draws each part on its own
+/// while kitty, WezTerm and Ghostty draw one. That is a sequence joined by
+/// a zero width joiner, a text character turned emoji by VS16, an emoji
+/// with a skin tone, a flag and a keycap.
+fn width_in_dispute(grapheme: &str) -> bool {
+    grapheme.chars().nth(1).is_some()
+        && grapheme.chars().any(|c| {
+            matches!(c,
+                '\u{200d}' // zero width joiner
+                | '\u{fe0f}' // VS16
+                | '\u{20e3}' // combining keycap
+                | '\u{1f1e6}'..='\u{1f1ff}' // regional indicators
+                | '\u{1f3fb}'..='\u{1f3ff}' // skin tones
+            )
+        })
+}
+
 /// Whether `cells` draw something before the first mark among them.
 fn draws_unmarked(cells: &[Cell]) -> bool {
     cells
@@ -493,9 +535,12 @@ fn write_row_with_asides(
                 .column
                 .saturating_add(width_of(&stretch.cells[..slot]))
         };
-        let from = Some(pen.start(&stretch.cells, same))
-            .filter(|from| column_of(*from) < width)
-            .unwrap_or(0);
+        let from = Some(settled_start(
+            &stretch.cells,
+            pen.start(&stretch.cells, same),
+        ))
+        .filter(|from| column_of(*from) < width)
+        .unwrap_or(0);
         if cursor != Some(column_of(from)) {
             out.queue(MoveTo(column_of(from), screen_row))?;
         }
