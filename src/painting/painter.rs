@@ -13,7 +13,7 @@ use {
     crate::{
         menu::{Menu, ReedlineMenu},
         painting::PromptLines,
-        utils::environment::{term_is_dumb, var_os},
+        utils::environment::{term_is_dumb, term_reflows, var_os},
         Prompt,
     },
     crossterm::{
@@ -657,6 +657,9 @@ pub struct Painter {
     terminal_size: (u16, u16),
     /// Cached terminal policy, refreshed on resize.
     term_is_dumb: bool,
+    /// Whether the terminal reflows its lines on a resize, see
+    /// [`term_reflows`], read once: the environment does not change.
+    term_reflows: bool,
     last_required_lines: u16,
     large_buffer: bool,
     after_cursor_lines: Option<String>,
@@ -727,6 +730,7 @@ impl Painter {
             prompt_height: 0,
             terminal_size: (0, 0),
             term_is_dumb,
+            term_reflows: term_reflows(|key| var_os(key)),
             last_required_lines: 0,
             large_buffer: false,
             after_cursor_lines: None,
@@ -2634,6 +2638,13 @@ impl Painter {
             self.stdout.queue(Print("\n"))?;
         }
         Ok(())
+    }
+
+    /// Pin whether the terminal reflows, which is otherwise read from the
+    /// environment of whoever runs the tests.
+    #[cfg(test)]
+    pub(crate) fn pin_reflow_for_test(&mut self, reflows: bool) {
+        self.term_reflows = reflows;
     }
 
     #[cfg(test)]

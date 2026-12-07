@@ -85,8 +85,9 @@ impl Session {
         let mut painter = Painter::new(W::screen(width, height));
         painter.terminal_size = (width, height);
         // Pinned rather than read from `TERM`, which differs between a
-        // developer's shell and CI.
+        // developer's shell and CI, as is whether it reflows.
         painter.term_is_dumb = false;
+        painter.term_reflows = true;
         painter.prompt_start_row.mark_verified(anchor_row);
         Self {
             painter,
@@ -4059,4 +4060,52 @@ fn a_row_the_terminal_wrapped_on_its_own_does_not_shift_the_frame() {
     assert!(rows[1].starts_with("> abcde"), "{rows:?}");
     assert_eq!(rows[2], "xy", "{rows:?}");
     assert_eq!(s.painter.cursor_queries_for_test(), 1);
+}
+
+/// A terminal that does not reflow (xterm, st, the Linux console) keeps
+/// every row where it was on a resize. A right prompt flush with the right
+/// margin makes its row as wide as the screen, which a reflowing terminal
+/// takes onto two rows once the screen is a column narrower. Counted as
+/// that, the prompt would be drawn a row up, over the last line of output.
+#[test]
+fn a_shrink_without_reflow_keeps_the_output_above() {
+    let prompt = FixedPrompt::new("> ", "").with_right("RIGHT", false);
+    let mut s = from_the_cursor(20, 8, &["o1", "o2", "o3"], "");
+    s.painter.term_reflows = false;
+    s.paint(&prompt, "ab\ncd", "");
+    assert_eq!(
+        s.screen.rows()[..5],
+        ["o1", "o2", "o3", "> ab           RIGHT", "cd"]
+    );
+
+    s.screen.resize(19, 8);
+    s.painter.stdout.terminal_screen().resize(19, 8);
+    s.painter.stdout.terminal_is_now((19, 8));
+    s.painter.handle_resize(19, 8);
+    s.paint(&prompt, "ab\ncd", "");
+
+    assert_eq!(
+        s.screen.rows()[..5],
+        ["o1", "o2", "o3", "> ab          RIGHT", "cd"]
+    );
+    assert_eq!(s.painter.cursor_queries_for_test(), 0);
+}
+
+/// On a grow, a terminal that does not reflow keeps a buffer line it
+/// wrapped on two rows, and the prompt still starts on the first of them.
+#[test]
+fn a_grow_without_reflow_after_a_wrapped_row_leaves_no_row_behind() {
+    let prompt = FixedPrompt::new("> ", "");
+    let mut s = from_the_cursor(10, 8, &["o1"], "");
+    s.painter.term_reflows = false;
+    s.paint(&prompt, "abcdefghijk\nx", "");
+
+    s.screen.resize(20, 8);
+    s.painter.stdout.terminal_screen().resize(20, 8);
+    s.painter.stdout.terminal_is_now((20, 8));
+    s.painter.handle_resize(20, 8);
+    s.paint(&prompt, "abcdefghijk\nx", "");
+
+    assert_eq!(s.screen.rows()[..4], ["o1", "> abcdefghijk", "x", ""]);
+    assert_eq!(s.painter.cursor_queries_for_test(), 0);
 }

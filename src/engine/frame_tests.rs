@@ -114,6 +114,7 @@ fn engine(frames: bool, (width, height): (u16, u16)) -> Reedline {
         .with_ansi_colors(false)
         .with_mouse_click(MouseClickMode::Enabled);
     rl.painter = Painter::new(W::screen(width, height));
+    rl.painter.pin_reflow_for_test(true);
     // Size first: `handle_resize` invalidates the anchor the next line pins.
     rl.painter.handle_resize(width, height);
     rl.painter.force_prompt_anchored_for_test(0);

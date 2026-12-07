@@ -725,7 +725,9 @@ impl Painter {
     /// cursor the prompt starts now, and the frame on screen says that, see
     /// [`rows_above_cursor_after_reflow`]. The paint then draws all rows
     /// from where the reflow left the first one, so the prompt moves once,
-    /// with the terminal, and not a second time.
+    /// with the terminal, and not a second time. A terminal that does not
+    /// reflow, see [`term_reflows`](crate::utils::environment::term_reflows),
+    /// leaves the prompt's rows and the cursor where they were.
     ///
     /// Not kept without a frame the screen still shows as it was painted:
     /// then nothing says where the cursor is, and it is asked for. Counted
@@ -744,14 +746,19 @@ impl Painter {
         else {
             return false;
         };
-        let below = rows_above_cursor_after_reflow(
-            &painted.frame,
-            &painted.shown,
-            painted.rows,
-            painted.cursor(),
-            painted.size.0,
-            width,
-        );
+        // A terminal that does not reflow keeps every row, and the cursor
+        // on its own.
+        let below = match self.term_reflows {
+            true => rows_above_cursor_after_reflow(
+                &painted.frame,
+                &painted.shown,
+                painted.rows,
+                painted.cursor(),
+                painted.size.0,
+                width,
+            ),
+            false => painted.cursor().row,
+        };
         painted.reflowed = true;
         self.prompt_start_row = PromptStartRow::Floating(below);
         true
