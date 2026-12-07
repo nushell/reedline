@@ -459,8 +459,8 @@ fn wraps_onto(above: &Row, row: &Row, width: u16) -> bool {
         && row.asides.is_empty()
 }
 
-/// Draw `row`, which has asides, on screen row `screen_row`, from the
-/// cursor on its first column, on a screen `width` columns wide.
+/// Draw `row`, which has asides, on screen row `screen_row` of a screen
+/// `width` columns wide.
 ///
 /// The row is written in the stretches it shows as, see [`Row::shown`],
 /// each from a move to its own column unless the cursor is there already.

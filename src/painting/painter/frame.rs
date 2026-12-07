@@ -464,9 +464,9 @@ impl Painter {
             // have: on a taller one the line feeds move the cursor and
             // nothing else, and the rows are not where the anchor says.
             // So after a scroll all rows are written. The marks a row
-            // written on its own may
-            // be told again are the one of the input and, once the terminal
-            // has the prompt's start, the one of a prompt drawn again.
+            // written on its own may be told again are the one of the
+            // input and, once the terminal has the prompt's start, the one
+            // of a prompt drawn again.
             let resume: Vec<&str> = marks
                 .iter()
                 .flat_map(|marks| {
