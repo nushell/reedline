@@ -2130,7 +2130,7 @@ fn marks(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect()
 }
 
-const PROMPT_START: &str = "133;A;k=i";
+const PROMPT_START: &str = "133;A;k=i;redraw=0";
 const PROMPT_AGAIN: &str = "133;P;k=i";
 const RIGHT_START: &str = "133;P;k=r";
 const INPUT_START: &str = "133;B";

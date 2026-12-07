@@ -83,6 +83,14 @@ pub trait SemanticPromptMarkers: Send + Sync {
 /// - Ghostty
 /// - WezTerm
 /// - Kitty
+///
+/// A prompt start carries `redraw=0`. Without it kitty and Ghostty erase
+/// the prompt on a resize, taking it for one the shell draws again from
+/// scratch. Reedline instead draws over the prompt where the terminal's
+/// reflow left it, and over an erased one it moved up by the rows the
+/// reflow took away, leaving the first row of a prompt over two rows
+/// behind on every resize. With it they reflow the prompt as the
+/// terminals that know no such erase do.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Osc133Markers;
 
@@ -96,8 +104,8 @@ impl Osc133Markers {
 impl SemanticPromptMarkers for Osc133Markers {
     fn prompt_start(&self, kind: PromptKind) -> Cow<'_, str> {
         match kind {
-            PromptKind::Primary => Cow::Borrowed("\x1b]133;A;k=i\x1b\\"),
-            PromptKind::Secondary => Cow::Borrowed("\x1b]133;A;k=s\x1b\\"),
+            PromptKind::Primary => Cow::Borrowed("\x1b]133;A;k=i;redraw=0\x1b\\"),
+            PromptKind::Secondary => Cow::Borrowed("\x1b]133;A;k=s;redraw=0\x1b\\"),
             PromptKind::Right => Cow::Borrowed("\x1b]133;P;k=r\x1b\\"),
         }
     }
@@ -115,7 +123,8 @@ impl SemanticPromptMarkers for Osc133Markers {
 /// OSC 133 semantic prompt markers with click events enabled.
 ///
 /// Use this when you want terminals to send mouse click events for
-/// click-to-cursor support.
+/// click-to-cursor support. A prompt start carries `redraw=0`, as in
+/// [`Osc133Markers`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Osc133ClickEventsMarkers;
 
@@ -129,8 +138,8 @@ impl Osc133ClickEventsMarkers {
 impl SemanticPromptMarkers for Osc133ClickEventsMarkers {
     fn prompt_start(&self, kind: PromptKind) -> Cow<'_, str> {
         match kind {
-            PromptKind::Primary => Cow::Borrowed("\x1b]133;A;k=i;click_events=1\x1b\\"),
-            PromptKind::Secondary => Cow::Borrowed("\x1b]133;A;k=s;click_events=1\x1b\\"),
+            PromptKind::Primary => Cow::Borrowed("\x1b]133;A;k=i;click_events=1;redraw=0\x1b\\"),
+            PromptKind::Secondary => Cow::Borrowed("\x1b]133;A;k=s;click_events=1;redraw=0\x1b\\"),
             PromptKind::Right => Cow::Borrowed("\x1b]133;P;k=r\x1b\\"),
         }
     }
@@ -185,7 +194,7 @@ mod tests {
         let markers = Osc133Markers;
         assert_eq!(
             markers.prompt_start(PromptKind::Primary).as_ref(),
-            "\x1b]133;A;k=i\x1b\\" // Override 'A' with 'P' to avoid newline issues
+            "\x1b]133;A;k=i;redraw=0\x1b\\"
         );
     }
 
@@ -194,7 +203,7 @@ mod tests {
         let markers = Osc133Markers;
         assert_eq!(
             markers.prompt_start(PromptKind::Secondary).as_ref(),
-            "\x1b]133;A;k=s\x1b\\" // Override 'A' with 'P' to avoid newline issues
+            "\x1b]133;A;k=s;redraw=0\x1b\\"
         );
     }
 
@@ -218,7 +227,7 @@ mod tests {
         let markers = Osc133ClickEventsMarkers;
         assert_eq!(
             markers.prompt_start(PromptKind::Primary).as_ref(),
-            "\x1b]133;A;k=i;click_events=1\x1b\\"
+            "\x1b]133;A;k=i;click_events=1;redraw=0\x1b\\"
         );
     }
 
@@ -227,7 +236,7 @@ mod tests {
         let markers = Osc133ClickEventsMarkers;
         assert_eq!(
             markers.prompt_start(PromptKind::Secondary).as_ref(),
-            "\x1b]133;A;k=s;click_events=1\x1b\\"
+            "\x1b]133;A;k=s;click_events=1;redraw=0\x1b\\"
         );
     }
 

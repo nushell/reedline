@@ -490,7 +490,7 @@ mod test {
         let result =
             super::render_as_string(&renderable, &prompt_style, multiline_prompt, Some(&markers));
         // The result should contain the secondary prompt marker before ::: and B after
-        assert!(result.contains("\x1b]133;A;k=s\x1b\\"));
+        assert!(result.contains("\x1b]133;A;k=s;redraw=0\x1b\\"));
         assert!(result.contains("\x1b]133;B\x1b\\"));
     }
 

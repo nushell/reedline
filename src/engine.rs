@@ -6152,7 +6152,7 @@ mod tests {
 
         assert_eq!(
             markers.prompt_start(PromptKind::Primary).as_ref(),
-            "\x1b]133;A;k=i;click_events=1\x1b\\"
+            "\x1b]133;A;k=i;click_events=1;redraw=0\x1b\\"
         );
     }
 

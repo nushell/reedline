@@ -688,11 +688,11 @@ fn every_line_after_the_first_starts_with_a_continuation_marker(#[case] cursor: 
     assert_eq!(
         frame,
         marks(&[
-            ("133;A;k=i", "> "),
+            ("133;A;k=i;redraw=0", "> "),
             ("133;B", "ab"),
-            ("133;A;k=s", ": "),
+            ("133;A;k=s;redraw=0", ": "),
             ("133;B", "cd"),
-            ("133;A;k=s", ": "),
+            ("133;A;k=s;redraw=0", ": "),
             ("133;B", "ef"),
         ])
     );
@@ -711,9 +711,9 @@ fn a_continuation_is_marked_also_when_it_draws_nothing() {
     assert_eq!(
         frame,
         marks(&[
-            ("133;A;k=i", "> "),
+            ("133;A;k=i;redraw=0", "> "),
             ("133;B", "ab"),
-            ("133;A;k=s", ""),
+            ("133;A;k=s;redraw=0", ""),
             ("133;B", "cd"),
         ])
     );
@@ -760,14 +760,14 @@ fn only_the_frame_marks_a_continuation_without_coloring() {
 
     assert_eq!(
         streaming,
-        marks(&[("133;A;k=i", "> "), ("133;B", "ab: cd")])
+        marks(&[("133;A;k=i;redraw=0", "> "), ("133;B", "ab: cd")])
     );
     assert_eq!(
         frame,
         marks(&[
-            ("133;A;k=i", "> "),
+            ("133;A;k=i;redraw=0", "> "),
             ("133;B", "ab"),
-            ("133;A;k=s", ": "),
+            ("133;A;k=s;redraw=0", ": "),
             ("133;B", "cd"),
         ])
     );
@@ -787,9 +787,9 @@ fn a_hint_of_several_lines_carries_its_markers_through_both_painters() {
     assert_eq!(
         frame,
         marks(&[
-            ("133;A;k=i", "> "),
+            ("133;A;k=i;redraw=0", "> "),
             ("133;B", "abc"),
-            ("133;A;k=s", ": "),
+            ("133;A;k=s;redraw=0", ": "),
             ("133;B", "d"),
         ])
     );
@@ -810,7 +810,10 @@ fn a_history_match_brings_no_continuation_marker_through_both_painters() {
     });
 
     assert_eq!(frame, streaming);
-    assert_eq!(frame, marks(&[("133;A;k=i", "> ? "), ("133;B", "abcd")]));
+    assert_eq!(
+        frame,
+        marks(&[("133;A;k=i;redraw=0", "> ? "), ("133;B", "abcd")])
+    );
 }
 
 /// What a shell like nushell paints on every keystroke: a right prompt,
@@ -870,7 +873,7 @@ fn a_paint_with_a_right_prompt_and_osc_133_is_a_frame_paint() {
             ("133;P;k=i", "> "),
             ("133;P;k=r", "R"),
             ("133;B", "ab"),
-            ("133;A;k=s;click_events=1", ""),
+            ("133;A;k=s;click_events=1;redraw=0", ""),
             ("133;B", "cd"),
         ])
     );
@@ -878,10 +881,10 @@ fn a_paint_with_a_right_prompt_and_osc_133_is_a_frame_paint() {
     assert_eq!(
         frame.2,
         marks(&[
-            ("133;A;k=i;click_events=1", "> "),
+            ("133;A;k=i;click_events=1;redraw=0", "> "),
             ("133;P;k=r", "R"),
             ("133;B", "adbd"),
-            ("133;A;k=s;click_events=1", ""),
+            ("133;A;k=s;click_events=1;redraw=0", ""),
             ("133;B", "dcd"),
         ])
     );
@@ -1701,7 +1704,7 @@ fn a_menu_below_a_right_prompt_and_markers_draws_the_same_through_both_painters(
 
     assert_eq!(frame, streaming);
     assert!(frame.0 .0[0].ends_with("{purple}R"));
-    assert_eq!(frame.1, ["133;A;k=i", "133;P;k=r", "133;B"]);
+    assert_eq!(frame.1, ["133;A;k=i;redraw=0", "133;P;k=r", "133;B"]);
 }
 
 /// Enter with a menu open takes the selected entry into the buffer and
