@@ -10,17 +10,44 @@
 //!
 //! Leaving raw mode needs nothing extra: crossterm writes back the whole
 //! terminal mode it saved on entry.
+//!
+//! On Windows the console input mode belongs to the console, not to a
+//! process, so a program that exits with `ENABLE_VIRTUAL_TERMINAL_INPUT`
+//! still set leaves it set for the editor and for every later process in
+//! that console. crossterm's raw mode only clears the line, echo and
+//! processed input flags, and its event reader expects virtual key codes, so
+//! with the flag on, arrow keys arrive as the characters of `ESC [ D` and
+//! Enter, Backspace and Ctrl+C as bare control characters. Entering raw mode
+//! clears it.
 
 use std::io;
 
 /// Enables raw mode with `OPOST` and `ONLCR` on, so a bare `\n` still starts
-/// a new line
+/// a new line, and on Windows with virtual terminal input off
 pub(crate) fn enable() -> io::Result<()> {
     crossterm::terminal::enable_raw_mode()?;
     #[cfg(unix)]
     if let Some(tty) = super::tty_mode::tty() {
         // Without it the editor still works; only stray output staircases.
         let _ = keep_output_processing(&tty);
+    }
+    #[cfg(windows)]
+    if let Some(console) = super::tty_mode::console() {
+        // Failing here leaves the console as it was: no worse than before.
+        let _ = disable_virtual_terminal_input(&console);
+    }
+    Ok(())
+}
+
+/// Clears `ENABLE_VIRTUAL_TERMINAL_INPUT` on `console`, so keys arrive as
+/// key events crossterm can decode
+#[cfg(windows)]
+fn disable_virtual_terminal_input(console: &crossterm_winapi::ConsoleMode) -> io::Result<()> {
+    const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
+
+    let mode = console.mode()?;
+    if mode & ENABLE_VIRTUAL_TERMINAL_INPUT != 0 {
+        console.set_mode(mode & !ENABLE_VIRTUAL_TERMINAL_INPUT)?;
     }
     Ok(())
 }

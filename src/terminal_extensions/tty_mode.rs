@@ -56,11 +56,17 @@ pub(crate) struct TtyModeGuard {
     mode: u32,
 }
 
+/// The console input crossterm switches into raw mode
+#[cfg(windows)]
+pub(super) fn console() -> Option<crossterm_winapi::ConsoleMode> {
+    let handle = crossterm_winapi::Handle::current_in_handle().ok()?;
+    Some(crossterm_winapi::ConsoleMode::from(handle))
+}
+
 #[cfg(windows)]
 impl TtyModeGuard {
     pub fn save() -> Option<Self> {
-        let handle = crossterm_winapi::Handle::current_in_handle().ok()?;
-        let console = crossterm_winapi::ConsoleMode::from(handle);
+        let console = console()?;
         let mode = console.mode().ok()?;
         Some(Self { console, mode })
     }
