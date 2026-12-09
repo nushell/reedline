@@ -3243,45 +3243,29 @@ impl Reedline {
                     }
                 }
                 ParseAction::ForwardSearch => {
-                    let item_id = if indicator == "!" {
-                        None
-                    } else {
-                        Some(HistoryItemId::new(i64::try_from(index).ok()?))
-                    };
                     // An explicit ID is read off a listing, which shows every
-                    // session, so it is looked up in all of history. Only the
-                    // bare `!` keeps to the session, as the relative forms do.
-                    //
-                    // The IDs asked for are a window around the one wanted:
-                    // `start_id` is exclusive in both backends, but `end_id`
-                    // is exclusive in the file-backed history and inclusive
-                    // in sqlite. `find` then picks the one wanted.
-                    let session = match item_id {
-                        Some(_) => None,
-                        None => self.get_history_session_id(),
+                    // session, so it is loaded from whichever session it is
+                    // in. The bare `!` has none and recalls the oldest entry
+                    // the session sees, as the relative forms keep to it.
+                    let entry = if indicator == "!" {
+                        self.history
+                            .search(SearchQuery {
+                                direction: SearchDirection::Forward,
+                                start_time: None,
+                                end_time: None,
+                                start_id: None,
+                                end_id: None,
+                                limit: Some(1),
+                                filter: SearchFilter::anything(self.get_history_session_id()),
+                            })
+                            .ok()?
+                            .into_iter()
+                            .next()?
+                    } else {
+                        let id = HistoryItemId::new(i64::try_from(index).ok()?);
+                        self.history.load(id).ok()?
                     };
-                    self.history
-                        .search(SearchQuery {
-                            direction: SearchDirection::Forward,
-                            start_time: None,
-                            end_time: None,
-                            start_id: item_id.map(|id| HistoryItemId::new(id.0 - 1)),
-                            end_id: item_id
-                                .and_then(|id| id.0.checked_add(1))
-                                .map(HistoryItemId::new),
-                            limit: Some(1),
-                            filter: SearchFilter::anything(session),
-                        })
-                        .ok()?
-                        .into_iter()
-                        .find(|item| item_id.is_none_or(|id| item.id == Some(id)))
-                        .map(|history| {
-                            (
-                                parsed.remainder.len(),
-                                indicator.len(),
-                                history.command_line,
-                            )
-                        })
+                    Some((parsed.remainder.len(), indicator.len(), entry.command_line))
                 }
                 ParseAction::LastToken => self
                     .history
@@ -7619,6 +7603,9 @@ mod tests {
             ("!4", "echo other session"),
             ("!-2", "echo selected"),
             ("!-3", three_back),
+            ("!0", "!0"),
+            ("!7", "!7"),
+            ("!18446744073709551617", "!18446744073709551617"),
         ] {
             set_buffer_at_end(&mut reedline, input);
             if let Some(ReedlineEvent::Edit(edits)) = reedline.parse_bang_command() {
@@ -7644,6 +7631,7 @@ mod tests {
             ("!1", "echo one"),
             ("!2", "echo two"),
             ("!3", "!3"),
+            ("!18446744073709551617", "!18446744073709551617"),
         ] {
             set_buffer_at_end(&mut reedline, input);
             if let Some(ReedlineEvent::Edit(edits)) = reedline.parse_bang_command() {
