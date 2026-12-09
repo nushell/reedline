@@ -40,16 +40,6 @@ impl TestBackend {
         }
     }
 
-    /// The id a backend gives its first entry: file-backed ids are indices
-    /// from 0, sqlite rowids start at 1.
-    pub(crate) fn first_id(self) -> i64 {
-        match self {
-            Self::File => 0,
-            #[cfg(feature = "_sqlite")]
-            Self::Sqlite => 1,
-        }
-    }
-
     /// Opens the same files as [`Self::in_dir`], through the read-only constructors.
     pub(crate) fn read_only_in_dir(self, dir: &std::path::Path) -> Box<dyn History> {
         match self {

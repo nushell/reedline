@@ -17,6 +17,17 @@ use std::{
 pub const HISTORY_SIZE: usize = 1000;
 pub const NEWLINE_ESCAPE: &str = "<\\n>";
 
+/// The id of the entry at `index`: its position in the history, from 1 as
+/// sqlite counts.
+fn id_of(index: usize) -> HistoryItemId {
+    HistoryItemId::new(i64::try_from(index).map_or(i64::MAX, |index| index + 1))
+}
+
+/// The index of the entry `id` names, `None` for one below 1.
+fn index_of(id: HistoryItemId) -> Option<usize> {
+    usize::try_from(id.0.checked_sub(1)?).ok()
+}
+
 /// Stateful history that allows up/down-arrow browsing with an internal cursor.
 ///
 /// Can optionally be associated with a newline separated history file using the [`FileBackedHistory::with_file()`] constructor.
@@ -25,6 +36,12 @@ pub const NEWLINE_ESCAPE: &str = "<\\n>";
 /// If the history is associated to a file all new changes within a given history capacity will be written to disk when History is dropped.
 /// Each write takes an exclusive lock on the file so concurrent sessions do not interleave.
 /// On a filesystem that cannot lock, such as NFS without a lock daemon, the write goes ahead unlocked.
+///
+/// An entry's id is its position in the history, from 1: with a file, its line among the
+/// newest `capacity` lines that were loaded. Once the history holds `capacity` entries the
+/// oldest one goes for each new one, and the ids of the rest move down by one, as the
+/// file's lines do once it is synced. A reader that opens the file afresh numbers it the
+/// same way.
 #[derive(Debug)]
 pub struct FileBackedHistory {
     capacity: usize,
@@ -117,7 +134,7 @@ impl History for FileBackedHistory {
                     self.len_on_disk = self.len_on_disk.saturating_sub(1);
                 }
                 self.entries.push_back(entry.to_string());
-                Some(HistoryItemId::new((self.entries.len() - 1) as i64))
+                Some(id_of(self.entries.len() - 1))
             } else {
                 None
             };
@@ -127,8 +144,8 @@ impl History for FileBackedHistory {
     fn load(&self, id: HistoryItemId) -> Result<super::HistoryItem> {
         Ok(FileBackedHistory::construct_entry(
             Some(id),
-            self.entries
-                .get(id.0 as usize)
+            index_of(id)
+                .and_then(|index| self.entries.get(index))
                 .ok_or(ReedlineError(ReedlineErrorVariants::OtherHistoryError(
                     "Item does not exist",
                 )))?
@@ -163,9 +180,11 @@ impl History for FileBackedHistory {
                 },
             ));
         }
-        let (min_id, max_id) = {
-            let start = query.start_id.map(|e| e.0);
-            let end = query.end_id.map(|e| e.0);
+        // The exclusive id bounds as indices into `entries`, one below the
+        // ids. Signed: the index below the first entry is -1.
+        let (min_index, max_index) = {
+            let start = query.start_id.map(|e| e.0.saturating_sub(1));
+            let end = query.end_id.map(|e| e.0.saturating_sub(1));
             if let SearchDirection::Backward = query.direction {
                 (end, start)
             } else {
@@ -173,15 +192,15 @@ impl History for FileBackedHistory {
             }
         };
         // add one to make it inclusive
-        let min_id = min_id.map(|e| e + 1).unwrap_or(0);
+        let min_index = min_index.map_or(0, |e| e.saturating_add(1).max(0));
         // subtract one to make it inclusive
-        let max_id = max_id
-            .map(|e| e - 1)
+        let max_index = max_index
+            .map(|e| e.saturating_sub(1))
             .unwrap_or(self.entries.len() as i64 - 1);
-        if max_id < 0 || min_id > self.entries.len() as i64 - 1 {
+        if max_index < min_index || max_index < 0 || min_index > self.entries.len() as i64 - 1 {
             return Ok(vec![]);
         }
-        let intrinsic_limit = max_id - min_id + 1;
+        let intrinsic_limit = max_index - min_index + 1;
         let limit = if let Some(given_limit) = query.limit {
             std::cmp::min(intrinsic_limit, given_limit) as usize
         } else {
@@ -202,7 +221,7 @@ impl History for FileBackedHistory {
                 }
             }
             Some(FileBackedHistory::construct_entry(
-                Some(HistoryItemId::new(idx as i64)),
+                Some(id_of(idx)),
                 cmd.to_string(), // todo: this copy might be a perf bottleneck
             ))
         };
@@ -211,7 +230,7 @@ impl History for FileBackedHistory {
             .entries
             .iter()
             .enumerate()
-            .skip(min_id as usize)
+            .skip(min_index as usize)
             .take(intrinsic_limit as usize);
         if let SearchDirection::Backward = query.direction {
             Ok(iter.rev().filter_map(filter).take(limit).collect())
@@ -487,5 +506,113 @@ mod tests {
 
         let history = FileBackedHistory::with_file(10, path).unwrap();
         assert_eq!(history.entries, [typed, multiline]);
+    }
+
+    fn save_lines(history: &mut FileBackedHistory, lines: &[&str]) {
+        for line in lines {
+            history
+                .save(FileBackedHistory::construct_entry(None, (*line).into()))
+                .unwrap();
+        }
+    }
+
+    /// The id and command line of each search result, in the order found.
+    fn listed(history: &FileBackedHistory, query: SearchQuery) -> Vec<(i64, String)> {
+        history
+            .search(query)
+            .unwrap()
+            .into_iter()
+            .map(|item| (item.id.expect("an entry has an id").0, item.command_line))
+            .collect()
+    }
+
+    fn all() -> SearchQuery {
+        SearchQuery::everything(SearchDirection::Forward, None)
+    }
+
+    /// Ids are positions from 1, as sqlite counts its rows, so `!n` names
+    /// the same entry with either backend.
+    #[test]
+    fn ids_are_line_numbers_from_one() {
+        let mut history = FileBackedHistory::default();
+        save_lines(&mut history, &["one", "two", "three"]);
+
+        assert_eq!(
+            listed(&history, all()),
+            [(1, "one".into()), (2, "two".into()), (3, "three".into())]
+        );
+        assert_eq!(
+            history.load(HistoryItemId::new(1)).unwrap().command_line,
+            "one"
+        );
+        assert!(history.load(HistoryItemId::new(0)).is_err());
+        assert!(history.load(HistoryItemId::new(4)).is_err());
+    }
+
+    /// `start_id` and `end_id` are ids as well, both exclusive.
+    #[test]
+    fn a_search_between_ids_counts_from_one() {
+        let mut history = FileBackedHistory::default();
+        save_lines(&mut history, &["one", "two", "three", "four"]);
+
+        let between = |direction, start_id: i64, end_id: i64| SearchQuery {
+            start_id: Some(HistoryItemId::new(start_id)),
+            end_id: Some(HistoryItemId::new(end_id)),
+            ..SearchQuery::everything(direction, None)
+        };
+        assert_eq!(
+            listed(&history, between(SearchDirection::Forward, 1, 4)),
+            [(2, "two".into()), (3, "three".into())]
+        );
+        assert_eq!(
+            listed(&history, between(SearchDirection::Backward, 4, 1)),
+            [(3, "three".into()), (2, "two".into())]
+        );
+    }
+
+    /// Bounds with no id between them find nothing, rather than every entry
+    /// past the start.
+    #[rstest]
+    #[case::the_same_id(SearchDirection::Forward, 2, 2)]
+    #[case::adjacent_ids(SearchDirection::Forward, 2, 3)]
+    #[case::the_end_before_the_start(SearchDirection::Forward, 3, 1)]
+    #[case::backward_the_same_id(SearchDirection::Backward, 2, 2)]
+    #[case::backward_the_end_after_the_start(SearchDirection::Backward, 1, 3)]
+    fn a_search_between_ids_with_none_between_finds_nothing(
+        #[case] direction: SearchDirection,
+        #[case] start_id: i64,
+        #[case] end_id: i64,
+    ) {
+        let mut history = FileBackedHistory::default();
+        save_lines(&mut history, &["one", "two", "three", "four"]);
+
+        let query = SearchQuery {
+            start_id: Some(HistoryItemId::new(start_id)),
+            end_id: Some(HistoryItemId::new(end_id)),
+            ..SearchQuery::everything(direction, None)
+        };
+        assert_eq!(listed(&history, query), []);
+    }
+
+    /// A full file drops its oldest line for each new one, and every id moves
+    /// down by one with it. A reader that opens the file afresh, as nushell's
+    /// `history` does to list it, numbers it the same way after a sync.
+    #[test]
+    fn ids_match_a_fresh_reader_of_a_full_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.txt");
+        let mut live = FileBackedHistory::with_file(3, path.clone()).unwrap();
+        for line in ["one", "two", "three", "four"] {
+            live.save(FileBackedHistory::construct_entry(None, line.into()))
+                .unwrap();
+            live.sync().unwrap();
+        }
+        let fresh = FileBackedHistory::with_file(3, path).unwrap();
+
+        assert_eq!(
+            listed(&live, all()),
+            [(1, "two".into()), (2, "three".into()), (3, "four".into())]
+        );
+        assert_eq!(listed(&live, all()), listed(&fresh, all()));
     }
 }
