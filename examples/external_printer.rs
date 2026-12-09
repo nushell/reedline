@@ -11,9 +11,11 @@ use {
 };
 
 fn main() {
-    let printer = ExternalPrinter::default();
+    let mut line_editor = Reedline::create();
+    // Each line wakes the editor, which prints it as it arrives.
+    let printer = ExternalPrinter::default().with_wake(line_editor.wake());
 
-    // grab a sender per producer thread; only the engine holds the receiving end
+    // grab a sender per producer thread; only the engine holds the receiving end.
     let p_sender_slow = printer.sender();
     let p_sender_fast = printer.sender();
 
@@ -38,7 +40,7 @@ fn main() {
         }
     });
 
-    let mut line_editor = Reedline::create().with_external_printer(printer);
+    line_editor = line_editor.with_external_printer(printer);
     let prompt = DefaultPrompt::default();
 
     loop {
