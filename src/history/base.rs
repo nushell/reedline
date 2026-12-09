@@ -268,10 +268,6 @@ mod test {
     use super::*;
     fn create_filled_example_history(backend: TestBackend) -> Result<Box<dyn History>> {
         let mut history = backend.in_memory();
-        if backend.first_id() == 0 {
-            // A dummy at id 0, so the numbered ids below hold for every backend.
-            history.save(create_item(1, "/", "dummy", 0))?;
-        }
         history.save(create_item(1, "/home/me", "cd ~/Downloads", 0))?; // 1
         history.save(create_item(1, "/home/me/Downloads", "unzp foo.zip", 1))?; // 2
         history.save(create_item(1, "/home/me/Downloads", "unzip foo.zip", 0))?; // 3
@@ -328,8 +324,7 @@ mod test {
     #[cfg_attr(feature = "_sqlite", case::sqlite(TestBackend::Sqlite))]
     fn count_all(#[case] backend: TestBackend) -> Result<()> {
         let history = create_filled_example_history(backend)?;
-        // Twelve entries, plus the dummy on a backend counting from 0.
-        assert_eq!(history.count_all()?, 13 - backend.first_id());
+        assert_eq!(history.count_all()?, 12);
         Ok(())
     }
 
@@ -353,7 +348,7 @@ mod test {
             limit: Some(1),
             ..SearchQuery::everything(SearchDirection::Forward, None)
         })?;
-        search_returned(&*history, res, vec![backend.first_id()])?;
+        search_returned(&*history, res, vec![1])?;
         Ok(())
     }
 

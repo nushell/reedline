@@ -7884,22 +7884,22 @@ mod tests {
         }
     }
 
-    // The file-backed history takes the same query, with IDs that are
-    // positions and an `end_id` that is exclusive there.
+    // The file-backed history numbers its lines from 1, as sqlite does.
     #[test]
     #[cfg(feature = "bashisms")]
     fn file_backed_numbered_bang_recall_uses_item_id() {
         let mut history = FileBackedHistory::default();
-        for line in ["echo zero", "echo one", "echo two"] {
+        for line in ["echo one", "echo two", "echo three"] {
             history.save(HistoryItem::from_command_line(line)).unwrap();
         }
         let mut reedline = Reedline::create().with_history(Box::new(history));
 
         for (input, expected) in [
-            ("!0", "echo zero"),
+            ("!0", "!0"),
             ("!1", "echo one"),
             ("!2", "echo two"),
-            ("!3", "!3"),
+            ("!3", "echo three"),
+            ("!4", "!4"),
             ("!18446744073709551617", "!18446744073709551617"),
         ] {
             set_buffer_at_end(&mut reedline, input);
