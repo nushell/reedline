@@ -13,8 +13,10 @@
 //! on the look that follows.
 //!
 //! A hangup fails the read with `UnexpectedEof` only if two things agree: poll
-//! reports `POLLHUP`/`POLLERR`, and the fd no longer answers as a terminal. A
-//! host is likely to exit on that error, so poll alone is not trusted with it.
+//! reports `POLLHUP`/`POLLERR`, and the fd no longer works as a terminal: a
+//! write of no bytes fails with `EIO`, or `isatty` fails. macOS needs the
+//! write, since its `isatty` keeps answering for a hung up pty. A host is
+//! likely to exit on that error, so poll alone is not trusted with it.
 //! Where the two disagree the watch retires and crossterm waits as before.
 //!
 //! What this cannot close: a hangup that lands while crossterm is having its
@@ -228,7 +230,7 @@ mod unix {
             }
 
             let tty = fds[0].revents();
-            match judge(tty, || rustix::termios::isatty(&self.tty)) {
+            match judge(tty, || still_a_tty(&self.tty)) {
                 Line::Alive => {}
                 Line::Gone => {
                     return Err(io::Error::new(
@@ -248,6 +250,18 @@ mod unix {
                 while matches!((&self.winch).read(&mut buf), Ok(n) if n > 0) {}
             }
             Ok(tty.contains(PollFlags::IN))
+        }
+    }
+
+    /// Whether `tty` still works as a terminal. A write of no bytes fails
+    /// with `EIO` once the far end is gone, on macOS too, where `isatty` and
+    /// `tcgetattr` keep answering for a hung up pty. It takes no input and
+    /// writes nothing. Any other answer, as `EBADF` from a read-only fd,
+    /// leaves it to `isatty`.
+    fn still_a_tty(tty: &OwnedFd) -> bool {
+        match rustix::io::write(tty, &[]) {
+            Err(rustix::io::Errno::IO) => false,
+            _ => rustix::termios::isatty(tty),
         }
     }
 
