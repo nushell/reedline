@@ -3923,13 +3923,30 @@ impl Reedline {
             buffer = expanded;
         }
         self.hide_hints = true;
+        // The frame painter shows a buffer taller than the screen down to
+        // its cursor's row, and scrollback holds the rows above the screen.
+        // A cursor moved up among them would leave them on the screen below
+        // their copy in scrollback, so the last paint has it at the end of
+        // the buffer (#948). Only for that paint: the host still reads the
+        // cursor where it was.
+        let kept = self.painter.paints_frames().then(|| {
+            let kept = self.editor.line_buffer().clone();
+            let line_buffer = self.editor.line_buffer_mut();
+            line_buffer.set_cursor(crate::core_editor::Cursor::point(line_buffer.len()));
+            kept
+        });
         // Additional repaint to show the content without hints etc.
-        if let Some(transient_prompt) = self.transient_prompt.take() {
-            self.repaint(transient_prompt.as_ref())?;
+        let painted = if let Some(transient_prompt) = self.transient_prompt.take() {
+            let painted = self.repaint(transient_prompt.as_ref());
             self.transient_prompt = Some(transient_prompt);
+            painted
         } else {
-            self.repaint(prompt)?;
+            self.repaint(prompt)
+        };
+        if let Some(kept) = kept {
+            *self.editor.line_buffer_mut() = kept;
         }
+        painted?;
         if !buffer.is_empty() {
             let mut entry = HistoryItem::from_command_line(&buffer);
             entry.session_id = self.get_history_session_id();
@@ -9816,6 +9833,33 @@ mod tests {
         let rows = rl.painter.screen_rows_for_test();
         assert!(rows[0].ends_with("ab"), "no first line: {rows:?}");
         assert_eq!(rows[1], "::: cd");
+    }
+
+    /// A buffer taller than the screen, submitted with the cursor moved up
+    /// to rows that are in scrollback already, leaves each of its rows there
+    /// once. The host still reads the cursor where it was (#948).
+    #[test]
+    fn a_tall_buffer_submitted_with_the_cursor_up_leaves_each_row_once() {
+        let mut rl = Reedline::create().with_ansi_colors(false);
+        rl.painter = Painter::new(W::screen(20, 3));
+        rl.painter.handle_resize(20, 3);
+        rl.painter.force_prompt_anchored_for_test(0);
+        let mut rl = rl.with_frame_painter(true);
+        // The empty prompt first, as a session paints it: a paste is sent
+        // to scrollback by a paint that has a frame before it.
+        rl.repaint(&short_prompt()).unwrap();
+        rl.run_edit_commands(&[EditCommand::InsertString("1\n2\n3\n4\n5".into())]);
+        rl.repaint(&short_prompt()).unwrap();
+        rl.run_edit_commands(&[EditCommand::MoveToStart { select: false }]);
+        rl.repaint(&short_prompt()).unwrap();
+
+        rl.submit_buffer(&short_prompt()).unwrap();
+        rl.painter.move_cursor_to_end().unwrap();
+
+        let rows = rl.painter.screen_history_for_test();
+        let ends: Vec<_> = rows.iter().filter_map(|row| row.chars().last()).collect();
+        assert_eq!(ends, ['1', '2', '3', '4', '5'], "{rows:?}");
+        assert_eq!(rl.current_insertion_point(), 0);
     }
 
     fn vi_with_hint(hint: &'static str) -> Reedline {
