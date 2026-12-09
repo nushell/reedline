@@ -573,9 +573,9 @@ impl CompletionDisplay {
 /// (see [`escape_control_keep_sgr`]).
 ///
 /// `value` is never touched: it is what accepting inserts, and the buffer
-/// renders it escaped. Escaping shifts the characters `match_indices` points
-/// at, so a rewritten entry drops them and its highlighting falls back to
-/// finding the typed text. A clean list keeps its `Arc`.
+/// renders it escaped. Escaping shows a control character as two, so the
+/// graphemes `match_indices` points at move with it (see [`shown_indices`]).
+/// A clean list keeps its `Arc`.
 pub(crate) fn escape_suggestions(values: Suggestions) -> Suggestions {
     let mut escaped: Option<Vec<Suggestion>> = None;
     for (i, suggestion) in values.iter().enumerate() {
@@ -600,16 +600,23 @@ fn escape_suggestion(suggestion: &Suggestion) -> Option<Suggestion> {
 
     // Only a `display_override` is styled by the completer. Shown bare, `value`
     // is data, so its SGR is escaped too.
-    let shown = match &suggestion.display_override {
-        Some(display) => escaped(display),
-        None => changed(escape_control(&suggestion.value)),
+    let (shown, keep_sgr) = match &suggestion.display_override {
+        Some(display) => (escaped(display), true),
+        None => (changed(escape_control(&suggestion.value)), false),
     };
 
     let mut out: Option<Suggestion> = None;
     if let Some(shown) = shown {
         let out = out.get_or_insert_with(|| suggestion.clone());
         out.display_override = Some(shown);
-        out.match_indices = None;
+        out.match_indices = suggestion.match_indices.as_deref().map(|indices| {
+            shown_indices(
+                suggestion.display_value(),
+                indices,
+                keep_sgr,
+                escape_control,
+            )
+        });
     }
     if let Some(description) = suggestion.description.as_deref().and_then(escaped) {
         out.get_or_insert_with(|| suggestion.clone()).description = Some(description);
@@ -622,6 +629,68 @@ fn escape_suggestion(suggestion: &Suggestion) -> Option<Suggestion> {
         }
     }
     out
+}
+
+/// `indices`, graphemes of `text` as a completer matched them, moved onto the
+/// graphemes of what `text` is shown as: each of its graphemes as `show` has
+/// it, and with `keep_sgr` its SGR as it is, which takes no grapheme and, as
+/// when a menu styles the text, ends one. A grapheme shown is matched when any
+/// part of it is: one that `show` makes two (`^G`) matches as two, and a
+/// combining mark that joins the `G` after it takes its match along.
+pub(crate) fn shown_indices(
+    text: &str,
+    indices: &[usize],
+    keep_sgr: bool,
+    show: impl Fn(&str) -> Cow<'_, str>,
+) -> Vec<usize> {
+    let mut matched = indices.to_vec();
+    matched.sort_unstable();
+    let mut moved = Vec::with_capacity(indices.len());
+    // What the graphemes since the last SGR are shown as, the bytes of it that
+    // matched, and how many graphemes were shown before.
+    let (mut run, mut marks, mut before) = (String::new(), Vec::new(), 0);
+    let mut rest = text;
+    let mut from = 0;
+    while !rest.is_empty() {
+        if let Some(len) = sgr_len(rest).filter(|_| keep_sgr) {
+            before += mark_run(&run, &marks, before, &mut moved);
+            run.clear();
+            marks.clear();
+            rest = &rest[len..];
+            continue;
+        }
+        let Some(grapheme) = rest.graphemes(true).next() else {
+            break;
+        };
+        let start = run.len();
+        run.push_str(&show(grapheme));
+        if run.len() > start && matched.binary_search(&from).is_ok() {
+            marks.push(start..run.len());
+        }
+        from += 1;
+        rest = &rest[grapheme.len()..];
+    }
+    mark_run(&run, &marks, before, &mut moved);
+    moved
+}
+
+/// Pushes onto `moved` the place of each grapheme of `run` that overlaps one of
+/// the byte ranges `marks`, which are in order, counting from `first`. Returns
+/// how many graphemes `run` has.
+fn mark_run(run: &str, marks: &[Range<usize>], first: usize, moved: &mut Vec<usize>) -> usize {
+    let mut marks = marks.iter().peekable();
+    let mut count = 0;
+    for (at, grapheme) in run.grapheme_indices(true) {
+        while marks.next_if(|mark| mark.end <= at).is_some() {}
+        if marks
+            .peek()
+            .is_some_and(|mark| mark.start < at + grapheme.len())
+        {
+            moved.push(first + count);
+        }
+        count += 1;
+    }
+    count
 }
 
 /// Longest common prefix of what the suggestions would leave on the line.
@@ -1159,7 +1228,8 @@ mod tests {
         assert_eq!(escaped[0].display_value(), "foo^[[2Kbar");
         assert_eq!(escaped[0].description.as_deref(), Some("^[]52;c;aGk=^G"));
         assert_eq!(escaped[0].extra, Some(vec!["^[[Gx".to_string()]));
-        assert_eq!(escaped[0].match_indices, None);
+        // `foo` matched, and comes before what was escaped.
+        assert_eq!(escaped[0].match_indices, Some(vec![0, 1, 2]));
         assert_eq!(escaped[1], styled);
         assert_eq!(escaped[2].value, concealed.value);
         assert_eq!(escaped[2].display_value(), "^[[8mevil^[[0mfoo");
@@ -1957,5 +2027,70 @@ mod tests {
         #[case] expected: &str,
     ) {
         assert_eq!(expected, truncate_with_ansi(value, max_width));
+    }
+
+    /// A completer's match indices count the graphemes of what it gave. They
+    /// used to be dropped once escaping changed the text, so a fuzzy match lost
+    /// its highlighting to a search for the typed text. They move with the
+    /// escape instead.
+    #[rstest]
+    #[case::after_a_control(None, "a\x07bc", vec![2, 3], vec![3, 4])]
+    #[case::the_control_itself(None, "a\x07b", vec![1], vec![1, 2])]
+    #[case::sgr_escaped_in_a_value(None, "\x1b[1mx", vec![4], vec![5])]
+    #[case::sgr_kept_in_a_display(Some("\x1b[1mx\x1b[0m\x01y"), "xy", vec![2], vec![3])]
+    fn match_indices_move_with_the_escape(
+        #[case] display: Option<&str>,
+        #[case] value: &str,
+        #[case] indices: Vec<usize>,
+        #[case] moved: Vec<usize>,
+    ) {
+        let suggestion = Suggestion {
+            value: value.to_string(),
+            display_override: display.map(str::to_string),
+            match_indices: Some(indices),
+            ..Default::default()
+        };
+        let escaped = escape_suggestions(vec![suggestion].into());
+        assert_eq!(escaped[0].match_indices, Some(moved));
+    }
+
+    #[test]
+    fn moved_indices_highlight_what_matched() {
+        let suggestion = Suggestion {
+            value: "a\x07bc".to_string(),
+            match_indices: Some(vec![2, 3]),
+            ..Default::default()
+        };
+        let escaped = escape_suggestions(vec![suggestion].into());
+        let shown = escaped[0].display_value();
+        let indices = get_match_indices(shown, &escaped[0].match_indices, "zz");
+        let rendered = style_suggestion(
+            shown,
+            &indices,
+            &Style::new(),
+            &Style::new().underline(),
+            None,
+        );
+        assert!(rendered.ends_with("\x1b[4mbc\x1b[0m"), "{rendered:?}");
+    }
+
+    /// A completer's indices need not be in order, nor given once each.
+    #[test]
+    fn shown_indices_take_indices_in_any_order() {
+        let shown = |indices: &[usize]| shown_indices("a\x07bc", indices, false, escape_control);
+        assert_eq!(shown(&[3, 2, 3]), vec![3, 4]);
+        assert_eq!(shown(&[2, 3]), vec![3, 4]);
+    }
+
+    #[test]
+    fn escaped_indices_stay_aligned_when_combining_mark_follows_escaped_control() {
+        let suggestion = Suggestion {
+            value: "\x07\u{301}b".into(),
+            match_indices: Some(vec![2]),
+            ..Default::default()
+        };
+        let escaped = escape_suggestions(vec![suggestion].into());
+        assert_eq!(escaped[0].display_value(), "^G\u{301}b");
+        assert_eq!(escaped[0].match_indices, Some(vec![2]));
     }
 }

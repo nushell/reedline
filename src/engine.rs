@@ -528,6 +528,20 @@ impl Drop for Reedline {
     }
 }
 
+/// Whether `events` are many enough to be an unbracketed paste, which the
+/// streaming painter then reads on to its end. Resize and mouse events do not
+/// count: a flick of the wheel is no paste, nor are the resizes of a window
+/// being dragged, which wait on their own. A resize during a paste still
+/// leaves the paste's own events to count.
+fn looks_like_paste(events: &[Event]) -> bool {
+    events
+        .iter()
+        .filter(|event| !matches!(event, Event::Resize(_, _) | Event::Mouse(_)))
+        .take(EVENTS_THRESHOLD + 1)
+        .count()
+        > EVENTS_THRESHOLD
+}
+
 /// The char a key event contributes to a paste burst: a char press under the
 /// modifiers that type text, AltGr's Ctrl-Alt included, since ConPTY reports
 /// a pasted `@` or `{` on such layouts that way.
@@ -1551,7 +1565,7 @@ impl Reedline {
                 // resize still waits for both painters, since a resize can
                 // query the cursor (always for the streaming painter, for the
                 // frame painter when no painted frame is left to follow).
-                let paste_wait = !self.painter.paints_frames() && events.len() > EVENTS_THRESHOLD;
+                let paste_wait = !self.painter.paints_frames() && looks_like_paste(&events);
                 let resize_wait = events.iter().any(|e| matches!(e, Event::Resize(_, _)));
                 if paste_wait || resize_wait {
                     while !Self::line_input_completed(&events) && event::poll(POLL_WAIT)? {
@@ -1746,7 +1760,9 @@ impl Reedline {
     ) -> Result<ControlFlow<Signal>> {
         // Convert `Event` into `ReedlineEvent`. Also, fuse consecutive
         // `ReedlineEvent::EditCommand` into one. Also, if there're multiple
-        // `ReedlineEvent::Resize`, only keep the last one.
+        // `ReedlineEvent::Resize`, only keep one, at the place of the first and with the size of
+        // the last: events after it see the screen as resized, and none is judged by a layout
+        // that is gone.
         let mut reedline_events: Vec<ReedlineEvent> = vec![];
         // A detected paste burst is handled as ONE unit, bypassing the per-event
         // parse below. Routing each pasted char through `parse_event` is fragile:
@@ -1767,7 +1783,8 @@ impl Reedline {
             .is_some_and(|h| h.is_burst_active());
         // A resize is kept whichever arm parses the batch: the burst drain
         // pushes every event it reads, so a resize arriving mid-paste lands in
-        // the burst batch too and must not be swallowed there.
+        // the burst batch too and must not be swallowed there. A burst only
+        // inserts text, so its resize follows the insert.
         let mut resize = None;
         if burst_batch {
             let mut coalesced = String::new();
@@ -1816,6 +1833,8 @@ impl Reedline {
             }
         } else {
             let mut edits = vec![];
+            // Where the batch's resize is among `reedline_events`, once there is one.
+            let mut resize_at: Option<usize> = None;
             for event in events {
                 // Reclassify a newline key (bare `Enter`, or `Ctrl-J` for a raw
                 // LF) that the oracle judges paste-embedded into a newline even
@@ -1834,7 +1853,18 @@ impl Reedline {
                 if let Ok(event) = ReedlineRawEvent::try_from(event) {
                     match self.edit_mode.parse_event(event) {
                         ReedlineEvent::Edit(edit) => edits.extend(edit),
-                        ReedlineEvent::Resize(x, y) => resize = Some((x, y)),
+                        ReedlineEvent::Resize(x, y) => match resize_at {
+                            // Later sizes replace the first, which keeps its place.
+                            Some(at) => reedline_events[at] = ReedlineEvent::Resize(x, y),
+                            None => {
+                                if !edits.is_empty() {
+                                    reedline_events
+                                        .push(ReedlineEvent::Edit(std::mem::take(&mut edits)));
+                                }
+                                resize_at = Some(reedline_events.len());
+                                reedline_events.push(ReedlineEvent::Resize(x, y));
+                            }
+                        },
                         event => {
                             if !edits.is_empty() {
                                 reedline_events
@@ -4103,7 +4133,10 @@ mod tests {
     }
 
     fn drive(rl: &mut Reedline, keys: &[KeyEvent]) {
-        let prompt = DefaultPrompt::default();
+        let prompt = DefaultPrompt::new(
+            crate::DefaultPromptSegment::Basic("prompt".into()),
+            crate::DefaultPromptSegment::Empty,
+        );
         let events = keys.iter().copied().map(Event::Key).collect();
         let _ = rl.process_input_batch(&prompt, events).expect("batch ok");
     }
@@ -10676,9 +10709,17 @@ mod tests {
         (rl, asked)
     }
 
+    /// Fixed short prompt so status-line row budgets do not depend on `$PWD`.
+    fn status_prompt() -> DefaultPrompt {
+        DefaultPrompt::new(
+            crate::DefaultPromptSegment::Basic("prompt".into()),
+            crate::DefaultPromptSegment::Empty,
+        )
+    }
+
     /// What one repaint writes to an 80-column terminal `height` rows tall.
     fn repaint_output_on(rl: &mut Reedline, height: u16) -> String {
-        repaint_output_with(rl, &DefaultPrompt::default(), height)
+        repaint_output_with(rl, &status_prompt(), height)
     }
 
     /// [`repaint_output_on`] with `prompt` in place of the default one.
@@ -10750,7 +10791,7 @@ mod tests {
                 ColumnarMenu::default().with_name("completion_menu"),
             )));
         rl.handle_event(
-            &DefaultPrompt::default(),
+            &status_prompt(),
             ReedlineEvent::Menu("completion_menu".to_string()),
         )
         .expect("menu opens");
@@ -10777,7 +10818,7 @@ mod tests {
                 ColumnarMenu::default().with_name("completion_menu"),
             )));
         rl.handle_event(
-            &DefaultPrompt::default(),
+            &status_prompt(),
             ReedlineEvent::Menu("completion_menu".to_string()),
         )
         .expect("menu opens");
@@ -11063,7 +11104,7 @@ mod tests {
 
     /// A [`FooterPrompt`] with [`FOOTER_TEXT`] as its footer.
     fn footer_prompt() -> FooterPrompt {
-        FooterPrompt(DefaultPrompt::default(), FOOTER_TEXT)
+        FooterPrompt(status_prompt(), FOOTER_TEXT)
     }
 
     /// Whether the status line, the last menu entry and the footer's last
@@ -11080,7 +11121,7 @@ mod tests {
             .with_ansi_colors(false)
             .with_completer(Box::new(DefaultCompleter::new(words)))
             .with_menu(menu);
-        let prompt = FooterPrompt(DefaultPrompt::default(), footer);
+        let prompt = FooterPrompt(status_prompt(), footer);
         rl.handle_event(&prompt, ReedlineEvent::Menu("completion_menu".to_string()))
             .expect("menu opens");
 
@@ -11146,7 +11187,7 @@ mod tests {
     #[test]
     fn footer_is_asked_with_the_screen_width() {
         let (mut rl, _) = engine_with_status_line();
-        let prompt = FooterPrompt(DefaultPrompt::default(), "width={width}");
+        let prompt = FooterPrompt(status_prompt(), "width={width}");
 
         let output = repaint_output_with(&mut rl, &prompt, 10);
 
@@ -11217,7 +11258,7 @@ mod tests {
     #[case::with_a_footer("foot1\nfoot2")]
     fn typing_under_a_status_line_draws_in_place(#[case] footer: &'static str) {
         let (mut rl, _) = engine_with_status_line();
-        let prompt = FooterPrompt(DefaultPrompt::default(), footer);
+        let prompt = FooterPrompt(status_prompt(), footer);
         repaint_output_with(&mut rl, &prompt, 10);
         let start = rl.painter.captured_for_test().len();
 
@@ -11271,5 +11312,76 @@ mod tests {
         let _file = EditorFile::create(&path, "buffer").unwrap();
         assert!(!fs::symlink_metadata(&path).unwrap().is_symlink());
         assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
+    }
+
+    /// Only a batch of many input events reads on for the rest of a paste. A
+    /// resize used to count as one by itself, which held every redraw it asked
+    /// for back by the paste wait.
+    #[rstest]
+    #[case::a_resize_alone(vec![Event::Resize(80, 24)], false)]
+    #[case::resizes_only(vec![Event::Resize(80, 24); EVENTS_THRESHOLD + 5], false)]
+    #[case::a_few_keys_and_a_resize(
+        vec![Event::Key(ch('a')), Event::Resize(80, 24), Event::Key(ch('b'))],
+        false
+    )]
+    #[case::a_paste(vec![Event::Key(ch('a')); EVENTS_THRESHOLD + 1], true)]
+    #[case::just_short_of_a_paste(vec![Event::Key(ch('a')); EVENTS_THRESHOLD], false)]
+    fn only_many_input_events_look_like_a_paste(#[case] events: Vec<Event>, #[case] paste: bool) {
+        assert_eq!(looks_like_paste(&events), paste);
+    }
+
+    #[test]
+    fn a_resize_during_a_paste_still_reads_on() {
+        let mut events = vec![Event::Key(ch('a')); EVENTS_THRESHOLD + 1];
+        events.insert(3, Event::Resize(100, 30));
+        assert!(looks_like_paste(&events));
+    }
+
+    /// A click that comes after a resize in the same batch was made on the
+    /// resized screen. It used to be handled before the resize, against the
+    /// layout of the last paint, and moved the cursor to wherever that layout
+    /// had put the clicked cell. Handled in order, the resize drops that layout
+    /// first and the click is not trusted.
+    #[test]
+    fn a_click_after_a_resize_in_the_same_batch_is_not_mapped_by_the_old_layout() {
+        let mut reedline = Reedline::create().with_mouse_click(MouseClickMode::Enabled);
+        reedline.painter.force_prompt_anchored_for_test(0);
+        reedline
+            .editor
+            .set_buffer("hello".to_string(), UndoBehavior::CreateUndoPoint);
+        reedline.last_render_snapshot = Some(RenderSnapshot {
+            screen_width: 20,
+            screen_height: 10,
+            prompt_start_row: 0,
+            prompt_height: 1,
+            large_buffer: false,
+            prompt_str_left: "".to_string(),
+            prompt_indicator: "".to_string(),
+            before_cursor: "hello".to_string(),
+            after_cursor: "".to_string(),
+            first_buffer_col: 0,
+            menu_active: false,
+            menu_start_row: None,
+            status_start_row: None,
+            large_buffer_extra_rows_after_prompt: None,
+            large_buffer_offset: None,
+            right_prompt: None,
+        });
+        let click = Event::Mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 1,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+
+        let _ = reedline
+            .process_input_batch(
+                &DefaultPrompt::default(),
+                vec![Event::Resize(30, 10), click, Event::Resize(40, 10)],
+            )
+            .unwrap();
+
+        assert_eq!(reedline.current_insertion_point(), 5);
+        assert_eq!(reedline.painter.screen_width(), 40);
     }
 }
