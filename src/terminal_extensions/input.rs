@@ -52,7 +52,7 @@ pub(crate) fn read() -> io::Result<Event> {
 pub(crate) fn ensure_tty_alive() -> io::Result<()> {
     #[cfg(unix)]
     if let Some(watch) = unix::watch() {
-        watch.wait(Some(Duration::ZERO))?;
+        watch.wait(Duration::ZERO)?;
     }
     Ok(())
 }
@@ -61,10 +61,7 @@ pub(crate) fn ensure_tty_alive() -> io::Result<()> {
 mod unix {
     use std::{
         io::{self, Read},
-        os::{
-            fd::{AsFd, OwnedFd},
-            unix::net::UnixStream,
-        },
+        os::{fd::OwnedFd, unix::net::UnixStream},
         sync::{
             atomic::{AtomicBool, Ordering},
             OnceLock,
@@ -85,7 +82,7 @@ mod unix {
     /// How long crossterm gets to look for an event once the wait has woken
     ///
     /// `event::poll(Duration::ZERO)` skips what crossterm's `use-dev-tty`
-    /// source, which nushell enables, has already read and parsed but not yet
+    /// source, when enabled, has already read and parsed but not yet
     /// handed out, and it does not read the tty either. Any nonzero timeout
     /// gets past that, and an event that is ready returns at once.
     pub(super) const CROSSTERM_LOOK: Duration = Duration::from_millis(1);
@@ -131,14 +128,9 @@ mod unix {
 
     impl Watch {
         fn new() -> Option<Self> {
-            // Stdin if it is a terminal, else /dev/tty, the same choice crossterm
-            // makes. Decided once: `isatty` fails on a hung up tty.
-            let stdin = io::stdin();
-            let tty: OwnedFd = if rustix::termios::isatty(&stdin) {
-                stdin.as_fd().try_clone_to_owned().ok()?
-            } else {
-                std::fs::File::open("/dev/tty").ok()?.into()
-            };
+            // The tty crossterm reads. Decided once: `isatty` fails on a hung
+            // up tty.
+            let tty = crate::terminal_extensions::tty_mode::tty()?;
 
             // signal-hook runs SIGWINCH actions in the order they were added.
             // With crossterm's first, its pipe holds the resize by the time this
@@ -186,24 +178,22 @@ mod unix {
             mut look: impl FnMut(Duration) -> io::Result<bool>,
         ) -> io::Result<bool> {
             let deadline = Instant::now().checked_add(timeout);
-            // What is left of the timeout: `None` once it has run out,
-            // `Some(None)` for one that never does
+            // What is left of the timeout, `None` once it has run out.
+            // `Duration::MAX` stands for one that never does.
             let left = || match deadline {
                 Some(deadline) => deadline
                     .checked_duration_since(Instant::now())
-                    .filter(|left| !left.is_zero())
-                    .map(Some),
-                None => Some(None),
+                    .filter(|left| !left.is_zero()),
+                None => Some(Duration::MAX),
             };
 
             // Probe first, so crossterm is never entered on a dead tty
-            self.wait(Some(Duration::ZERO))?;
+            self.wait(Duration::ZERO)?;
             let mut idle_wakeups = 0;
             loop {
                 if !self.trusted() {
                     // Retired: this poll, and every one after it, is crossterm's
-                    let rest = left().map_or(Duration::ZERO, |left| left.unwrap_or(Duration::MAX));
-                    return look(rest);
+                    return look(left().unwrap_or(Duration::ZERO));
                 }
                 if look(CROSSTERM_LOOK)? {
                     return Ok(true);
@@ -214,7 +204,7 @@ mod unix {
                 if self.wait(remaining)? {
                     idle_wakeups += 1;
                     if idle_wakeups >= MAX_IDLE_WAKEUPS {
-                        return look(remaining.unwrap_or(Duration::MAX));
+                        return look(remaining);
                     }
                 } else {
                     idle_wakeups = 0;
@@ -222,10 +212,11 @@ mod unix {
             }
         }
 
-        /// Wait for input or a resize, `None` meaning no timeout. Returns whether
-        /// the tty is readable, and fails once the tty has hung up.
-        pub(super) fn wait(&self, timeout: Option<Duration>) -> io::Result<bool> {
-            let timeout = timeout.and_then(|t| Timespec::try_from(t).ok());
+        /// Wait for input or a resize, forever for a timeout poll cannot take
+        /// (`Duration::MAX`). Returns whether the tty is readable, and fails
+        /// once the tty has hung up.
+        pub(super) fn wait(&self, timeout: Duration) -> io::Result<bool> {
+            let timeout = Timespec::try_from(timeout).ok();
             let mut fds = [
                 PollFd::new(&self.tty, PollFlags::IN),
                 PollFd::new(&self.winch, PollFlags::IN),
@@ -309,14 +300,14 @@ mod tests {
     #[test]
     fn live_idle_tty_is_neither_readable_nor_an_error() {
         let (_master, watch) = pty();
-        assert!(!watch.wait(Some(Duration::ZERO)).unwrap());
+        assert!(!watch.wait(Duration::ZERO).unwrap());
     }
 
     /// Wait until `watch` reports the tty readable or fails, sitting out
     /// wakeups from SIGWINCH, which tests running in parallel raise
     fn wait_past_resizes(watch: &Watch) -> std::io::Result<()> {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !watch.wait(Some(Duration::from_secs(5)))? {
+        while !watch.wait(Duration::from_secs(5))? {
             assert!(Instant::now() < deadline, "the wait never woke");
         }
         Ok(())
@@ -333,7 +324,7 @@ mod tests {
     fn closed_terminal_is_unexpected_eof() {
         let (master, watch) = pty();
         drop(master);
-        let err = watch.wait(Some(Duration::ZERO)).unwrap_err();
+        let err = watch.wait(Duration::ZERO).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
         assert!(watch.trusted(), "a confirmed hangup is no reason to retire");
     }
@@ -358,7 +349,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
             signal_hook::low_level::raise(signal_hook::consts::SIGWINCH).unwrap();
         });
-        assert!(!watch.wait(Some(Duration::from_secs(5))).unwrap());
+        assert!(!watch.wait(Duration::from_secs(5)).unwrap());
         assert!(
             start.elapsed() < Duration::from_secs(2),
             "woke on the timeout"
