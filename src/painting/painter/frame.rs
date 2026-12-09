@@ -530,15 +530,14 @@ impl Painter {
             // shows there when it got shorter since rows went to scrollback.
             let unsent = previous
                 .as_ref()
-                .filter(|painted| painted.anchor < height)
+                .filter(|painted| painted.anchor < height && painted.in_history < shown.start)
                 .map(|painted| {
                     (
                         painted.in_history..shown.start,
                         painted.anchor,
                         painted.cursor(),
                     )
-                })
-                .filter(|(rows, ..)| !rows.is_empty());
+                });
             if let Some((rows, anchor, cursor)) = unsent {
                 if marks.is_some() && rows.start == 0 {
                     self.prompt_marked = true;
@@ -701,35 +700,25 @@ impl Painter {
         &mut self,
         frame: &Frame,
         rows: Range<u16>,
-        at: Place,
+        mut at: Place,
         width: u16,
         height: u16,
     ) -> Result<Position> {
-        let Place {
-            mut anchor,
-            mut cursor,
-        } = at;
         let last = Position {
             row: height.saturating_sub(1),
             col: 0,
         };
         let mut start = rows.start;
         while start < rows.end {
-            let fit = height.saturating_sub(anchor).max(1);
+            let fit = height.saturating_sub(at.anchor).max(1);
             let end = rows.end.min(start.saturating_add(fit));
-            write_frame(
-                frame,
-                start..end,
-                Place { anchor, cursor },
-                None,
-                width,
-                height,
-                &mut self.stdout,
-            )?;
-            self.queue_universal_scroll(anchor.saturating_add(end - start))?;
+            write_frame(frame, start..end, at, None, width, height, &mut self.stdout)?;
+            self.queue_universal_scroll(at.anchor.saturating_add(end - start))?;
             start = end;
-            anchor = 0;
-            cursor = Some(last);
+            at = Place {
+                anchor: 0,
+                cursor: Some(last),
+            };
         }
         Ok(last)
     }
