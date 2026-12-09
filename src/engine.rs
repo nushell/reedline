@@ -74,7 +74,8 @@ use {
 const POLL_WAIT: Duration = Duration::from_millis(100);
 // Since a paste event is multiple `Event::Key` events happening at the same
 // time, we specify how many events should be in the `crossterm_events` vector
-// before it is considered a paste. 10 events is conservative enough.
+// before it is considered a paste. 10 events is conservative enough. Only the
+// streaming painter waits POLL_WAIT for the rest of a paste.
 const EVENTS_THRESHOLD: usize = 10;
 
 /// Default maximum time Reedline will block on input before yielding control
@@ -1537,19 +1538,15 @@ impl Reedline {
                     events.push(crossterm::event::read()?);
                 }
 
-                // If we believe there's text pasting or resizing going on, batch
-                // more events at the cost of a slight delay.
-                //
-                // The wait for more of a paste is the streaming painter's: it
-                // clears and reprints the prompt, so it paints a paste once,
-                // and every paste pays POLL_WAIT after its last key (#907),
-                // which is every paste over a few characters without bracketed
-                // paste, as on Windows. The frame painter writes only the cells
-                // that changed, so it paints what has arrived right away and
-                // the rest of the paste as it comes. A resize still waits: each
-                // one queries the cursor.
+                // Wait for the rest of a paste or resize before painting. The
+                // frame painter writes only the cells that changed, so it skips
+                // the paste wait and paints a paste as it arrives (#907). A
+                // resize still waits for both painters, since a resize can
+                // query the cursor (always for the streaming painter, for the
+                // frame painter when no painted frame is left to follow).
                 let paste_wait = !self.painter.paints_frames() && events.len() > EVENTS_THRESHOLD;
-                if paste_wait || events.iter().any(|e| matches!(e, Event::Resize(_, _))) {
+                let resize_wait = events.iter().any(|e| matches!(e, Event::Resize(_, _)));
+                if paste_wait || resize_wait {
                     while !Self::line_input_completed(&events) && event::poll(POLL_WAIT)? {
                         events.push(crossterm::event::read()?);
                     }

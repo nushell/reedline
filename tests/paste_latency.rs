@@ -1,11 +1,8 @@
 //! How long a paste takes to reach the screen, measured through a real
 //! pseudo-terminal.
 //!
-//! A terminal without bracketed paste (Windows, or any terminal with it off)
-//! delivers a paste as a burst of key events. The frame painter paints such a
-//! burst as it arrives, where the streaming painter waits out a quiet period
-//! to paint it once (#907). Only the frame painter is tested here; the
-//! streaming painter's wait goes away with it.
+//! A terminal without bracketed paste delivers a paste as a burst of keys; the
+//! frame painter must paint it without waiting `POLL_WAIT` (#907).
 //!
 //! The test runs its own binary again as the editor, with a pty as its
 //! controlling terminal, so `read_line` reads real key events. The test side
@@ -132,7 +129,7 @@ impl Terminal {
         }
     }
 
-    fn type_bytes(&mut self, bytes: &[u8]) {
+    fn send(&mut self, bytes: &[u8]) {
         self.master.write_all(bytes).unwrap();
     }
 
@@ -173,7 +170,7 @@ impl Terminal {
             .count();
         for _ in 0..queries {
             let (row, col) = self.screen.screen().cursor_position();
-            self.type_bytes(format!("\x1b[{};{}R", row + 1, col + 1).as_bytes());
+            self.send(format!("\x1b[{};{}R", row + 1, col + 1).as_bytes());
         }
     }
 }
@@ -185,10 +182,9 @@ impl Drop for Terminal {
     }
 }
 
-/// Before #907 was fixed every paste waited out a 100ms quiet period before
-/// it was painted, and the streaming painter still does. The fastest of a
-/// few pastes is compared, so one slow scheduling on a loaded machine does
-/// not fail the test; the wait was a lower bound and failed every attempt.
+/// The fastest of a few pastes is compared, so one slow scheduling on a loaded
+/// machine does not fail the test; the 100ms wait was a lower bound and failed
+/// every attempt.
 #[test]
 fn paste_reaches_the_screen_without_a_long_wait() {
     let mut terminal = Terminal::spawn_editor();
@@ -201,9 +197,9 @@ fn paste_reaches_the_screen_without_a_long_wait() {
             // as a paste.
             let paste = format!("pasted-text-number-{n}-https://example.com/");
             let typed = Instant::now();
-            terminal.type_bytes(paste.as_bytes());
+            terminal.send(paste.as_bytes());
             let latency = terminal.wait_for(&paste) - typed;
-            terminal.type_bytes(b"\r");
+            terminal.send(b"\r");
             terminal.settle();
             latency
         })
