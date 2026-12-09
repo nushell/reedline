@@ -169,14 +169,21 @@ impl CompletionResult {
 }
 
 /// Vitality of a completer's background work, grabbed by the engine once per
-/// event-loop iteration. It tells the engine whether to keep polling for
-/// input (rather than blocking) and when a finished result is ready to display.
+/// event-loop iteration. It tells the engine how to wait for input meanwhile
+/// and when a finished result is ready to display.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompletionStatus {
     /// No background completion is in flight.... the engine may block on input.
     Idle,
-    /// A background completion is still running... the engine should keep polling.
+    /// A background completion is still running, and nothing says when it
+    /// ends: the engine asks again every
+    /// [poll interval](crate::Reedline::with_poll_interval).
     Pending,
+    /// A background completion is still running, and the completer wakes the
+    /// editor through a [`Wake`](crate::Wake) (see
+    /// [`Reedline::wake`](crate::Reedline::wake)) when it has something to
+    /// show: the engine sleeps until then.
+    WillWake,
     /// The latest background completion just finished! Its results are now
     /// available and any active menu should be refreshed.
     Ready,

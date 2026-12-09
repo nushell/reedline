@@ -515,6 +515,16 @@ impl RepaintSignal {
     }
 }
 
+/// What the completers' background work asks of one pass of the input loop.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct BackgroundCompletions {
+    /// A completion finished: its results are to be shown.
+    ready: bool,
+    /// A completion is running that wakes nothing, so it is asked about again
+    /// after a poll interval.
+    polled: bool,
+}
+
 impl Drop for Reedline {
     fn drop(&mut self) {
         if self.cursor_shapes.is_some() {
@@ -1241,8 +1251,9 @@ impl Reedline {
     /// input from another thread.
     ///
     /// Whatever works in the background for the editor takes a clone when it is
-    /// made, as an [`ExternalPrinter`](crate::ExternalPrinter) made
-    /// [`with_wake`](crate::ExternalPrinter::with_wake) does, and wakes the
+    /// made, as a completer that answers [`CompletionStatus::WillWake`] and an
+    /// [`ExternalPrinter`](crate::ExternalPrinter) made
+    /// [`with_wake`](crate::ExternalPrinter::with_wake) do, and wakes the
     /// editor when it has something for it. The editor then sleeps while it
     /// waits instead of checking on a timer.
     pub fn wake(&self) -> Wake {
@@ -1550,20 +1561,19 @@ impl Reedline {
                 }
             }
 
-            // A completion still in flight also forces polling, on top of
-            // `needs_polling`, so its result is picked up without a key press.
-            let status = self.completer.poll_completion();
-            // Anything BUT idle means work is in flight. We need to keep polling.
-            let completer_pending = status != CompletionStatus::Idle;
+            // A completion still in flight forces polling only when its
+            // completer (engine or active `WithCompleter` menu) does not wake
+            // the editor itself.
+            let completions = self.poll_completers();
 
-            if status == CompletionStatus::Ready {
+            if completions.ready {
                 self.settle_completions(prompt)?;
             }
 
             let mut events: Vec<Event> = vec![];
 
             if !self.immediately_accept {
-                if needs_polling || completer_pending {
+                if needs_polling || completions.polled {
                     if input::poll(self.poll_interval)? {
                         events.push(input::read()?);
                     }
@@ -1736,6 +1746,23 @@ impl Reedline {
         // One paint for every outcome, since painting the menu and then the accepted or
         // extended line would flicker on each completion.
         self.repaint(prompt)
+    }
+
+    /// Poll the engine completer and the completer of every
+    /// [`ReedlineMenu::WithCompleter`] menu.
+    fn poll_completers(&mut self) -> BackgroundCompletions {
+        let menu_completers = self.menus.iter_mut().filter_map(|menu| match menu {
+            ReedlineMenu::WithCompleter { completer, .. } => Some(completer.poll_completion()),
+            _ => None,
+        });
+        std::iter::once(self.completer.poll_completion())
+            .chain(menu_completers)
+            .fold(BackgroundCompletions::default(), |all, status| {
+                BackgroundCompletions {
+                    ready: all.ready || status == CompletionStatus::Ready,
+                    polled: all.polled || status == CompletionStatus::Pending,
+                }
+            })
     }
 
     /// The completion an opening menu applies to the line: a lone suggestion is accepted
@@ -7366,6 +7393,46 @@ mod tests {
         );
     }
 
+    /// A completer that answers `status` while its work runs.
+    struct Background(CompletionStatus);
+
+    impl Completer for Background {
+        fn complete(&mut self, _line: &str, _pos: usize) -> crate::CompletionResult {
+            crate::CompletionResult::Pending
+        }
+        fn poll_completion(&mut self) -> CompletionStatus {
+            self.0
+        }
+    }
+
+    /// Only a completion that wakes nothing has the loop ask again on a timer.
+    #[rstest]
+    #[case::wakes_the_editor(CompletionStatus::WillWake, false)]
+    #[case::wakes_nothing(CompletionStatus::Pending, true)]
+    #[case::idle(CompletionStatus::Idle, false)]
+    fn a_running_completion_is_polled_unless_it_wakes_the_editor(
+        #[case] status: CompletionStatus,
+        #[case] polled: bool,
+    ) {
+        let mut engine = Reedline::create().with_completer(Box::new(Background(status)));
+        let menu_only = Reedline::create().with_menu(ReedlineMenu::WithCompleter {
+            menu: Box::new(ColumnarMenu::default().with_name("m")),
+            completer: Box::new(Background(status)),
+        });
+        for mut reedline in [
+            std::mem::replace(&mut engine, Reedline::create()),
+            menu_only,
+        ] {
+            assert_eq!(
+                reedline.poll_completers(),
+                BackgroundCompletions {
+                    ready: false,
+                    polled
+                }
+            );
+        }
+    }
+
     /// A printer with the editor's wake has the loop sleep where a wake ends the sleep; one
     /// without is polled.
     #[test]
@@ -11372,5 +11439,54 @@ mod tests {
 
         assert_eq!(reedline.current_insertion_point(), 5);
         assert_eq!(reedline.painter.screen_width(), 40);
+    }
+
+    /// A menu's own completer is polled as the engine's is, and what it finished is settled
+    /// into the menu.
+    #[test]
+    fn a_menu_completer_that_finished_in_the_background_settles_into_its_menu() {
+        struct SecondAnswer(usize);
+        impl Completer for SecondAnswer {
+            fn complete(&mut self, _line: &str, pos: usize) -> CompletionResult {
+                self.0 += 1;
+                if self.0 == 1 {
+                    return CompletionResult::Pending;
+                }
+                CompletionResult::fresh(vec![Suggestion {
+                    value: "settled-item".into(),
+                    span: Span::new(0, pos),
+                    ..Suggestion::default()
+                }])
+            }
+            fn poll_completion(&mut self) -> CompletionStatus {
+                if self.0 == 1 {
+                    CompletionStatus::Ready
+                } else {
+                    CompletionStatus::Idle
+                }
+            }
+        }
+
+        let prompt = status_prompt();
+        let mut rl = Reedline::create()
+            .with_ansi_colors(false)
+            .with_quick_completions(true)
+            .with_partial_completions(false)
+            .with_menu(ReedlineMenu::WithCompleter {
+                menu: Box::new(ColumnarMenu::default().with_name("custom_menu")),
+                completer: Box::new(SecondAnswer(0)),
+            });
+        rl.painter = Painter::new(W::screen(50, 12));
+        rl.painter.handle_resize(50, 12);
+        rl.painter.force_prompt_anchored_for_test(0);
+        rl.run_edit_commands(&[EditCommand::InsertString("se".into())]);
+
+        rl.handle_event(&prompt, ReedlineEvent::Menu("custom_menu".into()))
+            .unwrap();
+        assert_eq!(rl.current_buffer_contents(), "se");
+
+        assert!(rl.poll_completers().ready);
+        rl.settle_completions(&prompt).unwrap();
+        assert_eq!(rl.current_buffer_contents(), "settled-item");
     }
 }
