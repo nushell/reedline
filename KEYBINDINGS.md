@@ -94,7 +94,7 @@ With the `system_clipboard` feature enabled, this set also carries:
 | --- | --- |
 | `Ctrl-Shift-x` | Cut the selection to the system clipboard |
 | `Ctrl-Shift-c` | Copy the selection to the system clipboard |
-| `Ctrl-Shift-v` | Paste from the system clipboard |
+| `Ctrl-Shift-v` | Paste from the system clipboard at the cursor, with `\r\n` and a lone `\r` turned into `\n`. An empty or unreadable clipboard pastes nothing and leaves a selection as it is |
 
 ### Selection
 
@@ -126,13 +126,13 @@ Reedline's default when no edit mode is configured. All four
 | Key | Action |
 | --- | --- |
 | `Enter` | Submit the input, or insert a newline if it is incomplete |
-| `Alt-Backspace`, `Alt-m` | Delete the word to the left |
+| `Alt-Backspace`, `Alt-m`, `Ctrl-Alt-h` | Delete the word to the left |
 | `Alt-Delete` | Delete the word to the right |
 | `Ctrl-w` | Cut the word to the left, overriding the common binding |
 | `Alt-d` | Cut the word to the right |
 | `Ctrl-k` | Cut to the end of the line, or join the next line when already at the end |
 | `Ctrl-u` | Cut from the start of the line to the cursor |
-| `Ctrl-y` | Paste the cut buffer before the cursor |
+| `Ctrl-y` | Paste the cut buffer before the cursor. An empty cut buffer pastes nothing and leaves a selection as it is |
 | `Ctrl-t` | Swap the two graphemes around the cursor |
 | `Ctrl-z` | Undo |
 | `Ctrl-g` | Redo |
@@ -276,12 +276,40 @@ something else in visual. This table lists the keys that differ.
 | `X` | Cut the selected lines, staying in visual mode |
 | `c`, `s` | Change the selection and switch to insert mode |
 | `y` | Copy the selection and return to normal mode |
-| `p`, `P` | Replace the selection with the cut buffer, after or before, staying in visual mode |
+| `p`, `P` | Replace the selection with the cut buffer, after or before, staying in visual mode. An empty cut buffer leaves the selection as it is |
 | `u`, `U` | Lowercase or uppercase the selection, then return to normal mode |
 | `~` | Switch the case of the selection, then return to normal mode |
 | `o`, `O` | Move the cursor to the other end of the selection |
 | `r<char>` | Replace every selected grapheme with `<char>`, then return to normal mode |
 | `Esc` | Drop the selection and return to normal mode |
+
+#### System clipboard
+
+With the `system_clipboard` feature, a `"+` or `"*` prefix runs the command
+after it against the system clipboard, in normal and visual mode: `"+yy` copies
+the line to it, `"+p` pastes from it, `"+dw` cuts a word into it. Without the
+feature `"` is rejected.
+
+The rules are vim's. A cut or copy into the clipboard fills the cut buffer too,
+so a plain `p` afterwards pastes the same text, while `"+p` leaves the cut
+buffer alone. That holds in visual mode too, where vim would store the text
+the paste replaces: reedline's visual `p` drops it, with or without a
+register. A line yanked with `"+yy` pastes back as a line until something
+else changes the clipboard, and so does text from another program that ends in
+a line ending. A count goes on either side of the prefix, and
+`2"+3x` multiplies the two. A counted cut reaches the clipboard as one piece:
+`"+3x` leaves three characters there, where a plain `3x` leaves the cut buffer
+with the last one. `.` repeats into the same register.
+
+A paste from the clipboard turns `\r\n` and a lone `\r` into `\n`, as a
+bracketed paste does. An empty or unreadable clipboard pastes nothing, and in
+visual mode leaves the selection as it is.
+
+`"+` and `"*` both name the clipboard. Vim separates them on X11 only, where
+`"*` is the primary selection, which reedline does not reach. No other register
+exists, so any other name after `"` drops the command it prefixes: `"add` and
+`"_dd` do nothing, where running the `dd` as a plain cut would overwrite the
+cut buffer.
 
 ## Helix mode
 
@@ -375,13 +403,34 @@ since `;` is not available and this is otherwise the only way to drop one.
 | `c` | Change selection (delete and enter insert mode) |
 | `y` | Yank selection |
 | `p`, `P` | Paste after selection / paste before selection |
+| `R` | Replace with yanked text |
 | `r<char>` | Replace with a character |
 | `~` | Switch case of the selected text |
 | `` ` `` | Set the selected text to lower case |
 | `u`, `U` | Undo change / redo change |
 | `Enter` | Submit the input, or insert a newline and switch to insert if it is incomplete |
 
-`d`, `y` and `p` return to normal mode, `c` switches to insert.
+`d`, `y`, `p` and `R` return to normal mode, `c` switches to insert.
+
+A paste in normal mode selects what it pasted. From select mode the selection
+stays on the text it covered. Text ending in a line ending is pasted as whole
+lines, above or below the selection, and pasted line endings become `\n`.
+
+#### System clipboard
+
+With the `system_clipboard` feature, `Space` prefixes the commands that use the
+system clipboard instead of reedline's own cut buffer. Without the feature
+`Space` does nothing.
+
+| Key | Action |
+| --- | --- |
+| `Space y`, `Space Y` | Yank selection to the system clipboard |
+| `Space p`, `Space P` | Paste the system clipboard after selection / before selection |
+| `Space R` | Replace selection by the system clipboard contents |
+
+Each returns to normal mode. A count goes before the `Space`: `3 Space p`
+pastes three copies. Reedline has a single selection, so upstream's `Space y`
+(all selections) and `Space Y` (main selection) are the same command.
 
 ### Not yet available
 

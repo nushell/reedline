@@ -43,7 +43,7 @@ fn parse_non_key_event(event: Event) -> ReedlineEvent {
         Event::FocusGained => ReedlineEvent::None,
         Event::FocusLost => ReedlineEvent::None,
         Event::Paste(body) => ReedlineEvent::Edit(vec![EditCommand::InsertString(
-            body.replace("\r\n", "\n").replace('\r', "\n"),
+            crate::core_editor::normalize_line_endings(&body),
         )]),
     }
 }

@@ -27,7 +27,7 @@ use {
             HistoryNavigationQuery, HistorySessionId, SearchDirection, SearchQuery,
         },
         painting::{
-            continue_hint_lines, escape_control, escape_control_keep_sgr, Painter,
+            continue_hint_lines, escape_control, escape_control_keep_sgr, FrameClick, Painter,
             PainterSuspendedState, PromptLines, RenderSnapshot, TerminalTakenSignal, W,
         },
         prompt::{PromptEditMode, PromptHistorySearchStatus},
@@ -52,7 +52,7 @@ use {
         terminal, QueueableCommand,
     },
     std::{
-        fs::File,
+        fs::{self, OpenOptions},
         io,
         io::Result,
         io::Write,
@@ -409,6 +409,51 @@ impl BufferEditor {
         rendered.args(args);
 
         rendered
+    }
+}
+
+/// The buffer editor's temp file for the length of one edit, removed on drop.
+struct EditorFile(PathBuf);
+
+impl EditorFile {
+    /// writes `contents` to a fresh file at `path`,
+    /// in preparation for spawning the buffer editor
+    ///
+    /// The file is readable by the user alone and removed when this drops,
+    /// on error paths too.
+    fn create(path: &Path, contents: &str) -> Result<EditorFile> {
+        // A file left behind, or planted at the path, is removed rather than
+        // written through: `create_new` refuses any existing path, a symlink
+        // included, so racing the removal only makes the open fail.
+        match fs::remove_file(path) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+            _ => {}
+        }
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(path)?;
+
+        // Guard first, so a failed write still removes the file.
+        let editor_file = EditorFile(path.to_path_buf());
+        write!(file, "{contents}")?;
+        Ok(editor_file)
+    }
+
+    /// reads the buffer from the temp file,
+    /// expected to be called after the buffer editor exits
+    fn read(&self) -> Result<String> {
+        let mut res = fs::read_to_string(&self.0)?;
+        let content_len = res.trim_end().len();
+        res.truncate(content_len);
+        Ok(res)
+    }
+}
+
+impl Drop for EditorFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
     }
 }
 
@@ -884,6 +929,21 @@ impl Reedline {
         self
     }
 
+    /// Paint through the frame painter (`true`) instead of the default,
+    /// streaming painter (`false`).
+    ///
+    /// The frame painter lays the prompt with its right prompt, the buffer,
+    /// the hint, the status line, the prompt footer and an open menu out
+    /// into a grid of rows and cells first and then writes that grid,
+    /// semantic markers included, where the streaming painter prints over
+    /// a cleared area. It is experimental and off by default. With it on,
+    /// every paint goes through it.
+    #[must_use]
+    pub fn with_frame_painter(mut self, enabled: bool) -> Self {
+        self.painter.set_paints_frames(enabled);
+        self
+    }
+
     /// Update current working directory.
     #[must_use]
     pub fn with_cwd(mut self, cwd: Option<String>) -> Self {
@@ -993,7 +1053,10 @@ impl Reedline {
 
     /// A builder that configures the alternate text editor used to edit the line buffer
     ///
-    /// You are responsible for providing a file path that is unique to this reedline session
+    /// You are responsible for providing a file path that is unique to this reedline session.
+    /// The path is reedline's scratch file: it is created fresh for each edit (mode 0600 on
+    /// unix), replacing a file or link already there, and removed afterwards. The command has
+    /// to block until editing is done, since the file is read back as soon as it exits.
     ///
     /// # Example
     /// ```rust,no_run
@@ -1001,9 +1064,12 @@ impl Reedline {
     ///
     /// use reedline::Reedline;
     /// use std::env::temp_dir;
+    /// use std::hash::{BuildHasher, RandomState};
     /// use std::process::Command;
     ///
-    /// let temp = std::env::temp_dir().join("my-random-unique.file");
+    /// // a name nobody can guess, so nobody can occupy it first
+    /// let unique = RandomState::new().hash_one(std::process::id());
+    /// let temp = temp_dir().join(format!("reedline-{unique:x}.txt"));
     /// let mut command = Command::new("vim");
     /// // you can provide additional flags:
     /// command.arg("-p"); // open in a new vim tab
@@ -1876,17 +1942,52 @@ impl Reedline {
 
     fn handle_event(&mut self, prompt: &dyn Prompt, event: ReedlineEvent) -> Result<EventStatus> {
         if self.input_mode == InputMode::HistorySearch {
-            self.handle_history_search_event(event)
+            self.handle_history_search_event(prompt, event)
         } else {
             self.handle_editor_event(prompt, event)
         }
     }
 
-    fn handle_history_search_event(&mut self, event: ReedlineEvent) -> io::Result<EventStatus> {
+    fn handle_history_search_event(
+        &mut self,
+        prompt: &dyn Prompt,
+        event: ReedlineEvent,
+    ) -> io::Result<EventStatus> {
         match event {
+            ReedlineEvent::Multiple(events) => {
+                // vi and helix send `Esc` as a list. Each event goes to
+                // whoever takes input by the time it is its turn: once one
+                // of them has left the search, the rest are for the line.
+                let mut latest_signal = EventStatus::Inapplicable;
+                let mut events = events.into_iter();
+                while let Some(event) = events.next() {
+                    // An edit the search has no use for leaves it and is
+                    // dropped. In a list that is the wrong reading: vi and
+                    // helix send `Enter` from normal mode behind an edit that
+                    // tidies the line, and leaving on that edit would hand
+                    // `Enter` to the line and submit what was there before
+                    // the search. Such an edit is skipped, so only an event
+                    // the search knows how to end on ends it.
+                    if self.input_mode == InputMode::HistorySearch
+                        && matches!(&event, ReedlineEvent::Edit(commands)
+                            if !edits_history_search_query(commands))
+                    {
+                        continue;
+                    }
+                    match self.handle_event(prompt, event)? {
+                        EventStatus::Handled => latest_signal = EventStatus::Handled,
+                        EventStatus::Inapplicable => {}
+                        EventStatus::Exits(signal) => {
+                            self.switch_modes_after_exit(events);
+                            return Ok(EventStatus::Exits(signal));
+                        }
+                    }
+                }
+                Ok(latest_signal)
+            }
             ReedlineEvent::UntilFound(events) => {
                 for event in events {
-                    match self.handle_history_search_event(event)? {
+                    match self.handle_history_search_event(prompt, event)? {
                         EventStatus::Inapplicable => {
                             // Try again with the next event handler
                         }
@@ -1989,7 +2090,6 @@ impl Reedline {
             | ReedlineEvent::ToEnd
             | ReedlineEvent::FirstHistory
             | ReedlineEvent::LeaveHistory
-            | ReedlineEvent::Multiple(_)
             | ReedlineEvent::None
             | ReedlineEvent::HistoryHintWordComplete
             | ReedlineEvent::OpenEditor
@@ -2004,6 +2104,22 @@ impl Reedline {
             | ReedlineEvent::MenuPageNext
             | ReedlineEvent::MenuPagePrevious
             | ReedlineEvent::SwitchMode(_) => Ok(EventStatus::Inapplicable),
+        }
+    }
+
+    /// Run what is left of a `Multiple` once one of its events has ended the
+    /// read: the `SwitchMode` events and nothing else.
+    ///
+    /// The exit already decided what goes back to the host, so an edit after
+    /// it would land in the buffer of the next prompt and a second exit would
+    /// replace the first. A mode switch is the one thing still worth doing,
+    /// since a binding like `[ExecuteHostCommand, SwitchMode]` means to come
+    /// back from the command in that mode (#1070).
+    fn switch_modes_after_exit(&mut self, rest: impl Iterator<Item = ReedlineEvent>) {
+        for event in rest {
+            if matches!(event, ReedlineEvent::SwitchMode(_)) {
+                self.change_edit_mode(event);
+            }
         }
     }
 
@@ -2402,7 +2518,8 @@ impl Reedline {
             }
             ReedlineEvent::Multiple(events) => {
                 let mut latest_signal = EventStatus::Inapplicable;
-                for event in events {
+                let mut events = events.into_iter();
+                while let Some(event) = events.next() {
                     match self.handle_editor_event(prompt, event)? {
                         EventStatus::Handled => {
                             latest_signal = EventStatus::Handled;
@@ -2411,9 +2528,7 @@ impl Reedline {
                             // NO OP
                         }
                         EventStatus::Exits(signal) => {
-                            // TODO: Check if we want to allow execution to
-                            // proceed if there are more events after the
-                            // terminating
+                            self.switch_modes_after_exit(events);
                             return Ok(EventStatus::Exits(signal));
                         }
                     }
@@ -2508,13 +2623,39 @@ impl Reedline {
     }
 
     fn handle_mouse_click(&mut self, column: u16, row: u16) -> Result<()> {
+        if self.input_mode != InputMode::Regular {
+            return Ok(());
+        }
+
+        // After a frame paint the frame says what is under the pointer, and
+        // there is no snapshot to ask: that paint dropped it.
+        if self.mouse_click_mode.is_enabled() {
+            // A click comes with its screen row, and a prompt drawn from
+            // the cursor has not asked for its own until now.
+            self.painter.settle_floating_anchor();
+            let buffer = self.editor.get_buffer();
+            if let Some(click) = self.painter.click_in_frame(column, row, buffer) {
+                match click {
+                    FrameClick::Buffer(offset) => self.editor.edit_buffer(
+                        |buf| buf.set_insertion_point(offset),
+                        UndoBehavior::MoveCursor,
+                    ),
+                    FrameClick::Menu {
+                        column,
+                        row,
+                        columns,
+                        rows,
+                    } => self.accept_menu_click(column, row, columns, rows),
+                    FrameClick::Nothing => {}
+                }
+                return Ok(());
+            }
+        }
+
         let snapshot = match &self.last_render_snapshot {
             Some(snapshot) => snapshot,
             None => return Ok(()),
         };
-        if self.input_mode != InputMode::Regular {
-            return Ok(());
-        }
 
         // Try to select the entry under the pointer if a menu is active
         if snapshot.menu_active {
@@ -2705,6 +2846,9 @@ impl Reedline {
     }
 
     /// Dispatches the applicable [`EditCommand`] actions for editing the history search string.
+    ///
+    /// Any command other than the ones [`edits_history_search_query`] names
+    /// leaves the search. Keep the two in step.
     ///
     /// Only modifies internal state, does not perform regular output!
     fn run_history_commands(&mut self, commands: &[EditCommand]) -> io::Result<()> {
@@ -3044,6 +3188,12 @@ impl Reedline {
 
     /// Repaint of either the buffer or the parts for reverse history search
     fn repaint(&mut self, prompt: &dyn Prompt) -> io::Result<()> {
+        // A window that is being resized is ahead of the events that say
+        // so. Everything below is laid out for the width the painter holds,
+        // so that is brought up to the terminal's first.
+        if self.painter.catch_up_with_terminal() {
+            self.last_render_snapshot = None;
+        }
         // Repainting
         if self.input_mode == InputMode::HistorySearch {
             self.history_search_paint(prompt)
@@ -3288,9 +3438,7 @@ impl Reedline {
             return Ok(());
         };
 
-        let mut file = File::create(&buffer_editor.temp_file)?;
-        write!(file, "{}", self.editor.get_buffer())?;
-        drop(file);
+        let editor_file = EditorFile::create(&buffer_editor.temp_file, self.editor.get_buffer())?;
 
         // Capture the prompt's screen range so that an editor
         // that leaves the cursor untouched (e.g. an editor that
@@ -3330,9 +3478,7 @@ impl Reedline {
             .painter
             .initialize_prompt_position(Some(&suspended_state));
 
-        let mut res = std::fs::read_to_string(&buffer_editor.temp_file)?;
-        let content_len = res.trim_end().len();
-        res.truncate(content_len);
+        let res = editor_file.read()?;
 
         self.editor.set_buffer(res, UndoBehavior::CreateUndoPoint);
 
@@ -3434,6 +3580,11 @@ impl Reedline {
             use_ansi_coloring,
             self.painter.semantic_markers(),
         );
+        // The frame layout puts the continuation in itself, so that it takes
+        // no buffer index. Rendered only for it, as it costs a second pass.
+        let bare_buffer = self.painter.paints_frames().then(|| {
+            styled_text.render_buffer_around(cursor_position_in_buffer, use_ansi_coloring)
+        });
 
         // With only auto-pair closers after the cursor, as in `(gs|)`, a
         // hinter that continues the text before it hints from that text and
@@ -3475,6 +3626,7 @@ impl Reedline {
                     prompt,
                     use_ansi_coloring,
                     self.painter.semantic_markers(),
+                    self.painter.paints_frames(),
                 );
                 let Some(closers) = trailing_closers.as_deref() else {
                     return hint;
@@ -3523,6 +3675,33 @@ impl Reedline {
                 &hint,
             )
         };
+        let lines = match &bare_buffer {
+            // Drawn in place of the closers, as above.
+            Some((before, _)) if hint_replaces_closers => lines.with_bare_buffer(before, &[]),
+            Some((before, after)) => lines.with_bare_buffer(before, after),
+            None => lines,
+        };
+        // With the frame painter on, what an active menu is told below, the
+        // cursor and the rows it has, comes from the frame this paint draws
+        // above it. Visible or not yet: a menu that turns visible in its
+        // update shows its indicator from the next paint on.
+        let block_under_menu = match self.menus.iter().find(|menu| menu.is_active()) {
+            Some(menu) if self.painter.paints_frames() => {
+                let indicator = menu.is_visible().then(|| menu.indicator());
+                // As the menu stood after the last paint. One that opens
+                // on this paint has no rectangle yet, thus the status line
+                // is sized for a menu on rows of its own this once.
+                let placement = menu.placement(use_ansi_coloring);
+                Some(self.painter.measure_block_under_menu(
+                    prompt,
+                    &lines,
+                    indicator,
+                    placement,
+                    use_ansi_coloring,
+                ))
+            }
+            _ => None,
+        };
         // History search paints elsewhere, so only submit hides the status
         // line and the prompt footer here. Measured only with one to show,
         // since the measure walks the whole buffer.
@@ -3534,11 +3713,15 @@ impl Reedline {
             // draws above it. Active, not visible: a menu opening on this
             // paint turns visible only in its update below. One that stays
             // hidden gets its status line checked again by the painter.
-            let block_rows = match self.menus.iter().find(|menu| menu.is_active()) {
-                Some(menu) => lines
+            let block_rows = match (
+                block_under_menu,
+                self.menus.iter().find(|menu| menu.is_active()),
+            ) {
+                (Some(block), _) => block.rows,
+                (None, Some(menu)) => lines
                     .required_lines(screen_width, false, Some(menu))
                     .saturating_sub(menu.menu_required_lines(screen_width)),
-                None => lines.required_lines(screen_width, false, None),
+                (None, None) => lines.required_lines(screen_width, false, None),
             };
             self.painter.status_room(block_rows)
         } else {
@@ -3562,23 +3745,33 @@ impl Reedline {
         let mut lines = lines
             .with_status(&status, use_ansi_coloring)
             .with_footer(&footer, use_ansi_coloring);
-        // Before the menus size themselves below the status line.
-        self.painter.reserve_status_and_footer_rows(
-            lines.status_rows(screen_width),
-            lines.footer_rows(screen_width),
-            status_room,
-        );
+        // Before the menus size themselves below the status line. Counted
+        // as the frame counts them where the room is the frame's.
+        let (status_rows, footer_rows) = match block_under_menu {
+            Some(_) => (
+                self.painter.frame_rows_of(&lines.status),
+                self.painter.frame_rows_of(&lines.footer),
+            ),
+            None => (
+                lines.status_rows(screen_width),
+                lines.footer_rows(screen_width),
+            ),
+        };
+        self.painter
+            .reserve_status_and_footer_rows(status_rows, footer_rows, status_room);
 
         // Updating the working details of the active menu
         for menu in self.menus.iter_mut() {
             if menu.is_active() {
                 // A menu still waiting on its first answer stays off screen, so a Tab
                 // resolving to one suggestion never draws a menu it takes away again.
-                if menu.is_visible() {
+                let was_visible = menu.is_visible();
+                if was_visible {
                     lines.prompt_indicator = menu.indicator().to_owned().into();
                 }
                 // If the menu requires the cursor position, update it (ide menu)
-                let cursor_pos = lines.cursor_pos(screen_width);
+                let cursor_pos = block_under_menu
+                    .map_or_else(|| lines.cursor_pos(screen_width), |block| block.cursor);
                 menu.set_cursor_pos(cursor_pos);
 
                 menu.update_working_details(
@@ -3592,10 +3785,39 @@ impl Reedline {
                 // so ask again: the painter picks the menu to draw below, and an
                 // indicator saying otherwise would draw its rows under the ordinary
                 // prompt. Reading it twice is the price of the loop: the indicator sets
-                // the prompt width that positions the cursor, which the update consumes,
-                // so on the frame a menu opens that width lags by one paint.
+                // the prompt width that positions the cursor, which the update consumes.
                 if menu.is_visible() {
                     lines.prompt_indicator = menu.indicator().to_owned().into();
+                    // A menu that turned visible in that update was told the cursor
+                    // of a prompt with the indicator it replaces. The cursor is
+                    // worked out again with its own, and the menu places itself
+                    // once more: its event is spent, so nothing is asked of the
+                    // completer twice. Otherwise a menu that hangs from the
+                    // cursor, as the IDE menu does, opens where the cursor was and
+                    // moves by the difference on the next paint.
+                    if !was_visible {
+                        let cursor_pos = match block_under_menu {
+                            Some(_) => {
+                                self.painter
+                                    .measure_block_under_menu(
+                                        prompt,
+                                        &lines,
+                                        None,
+                                        menu.placement(use_ansi_coloring),
+                                        use_ansi_coloring,
+                                    )
+                                    .cursor
+                            }
+                            None => lines.cursor_pos(screen_width),
+                        };
+                        menu.set_cursor_pos(cursor_pos);
+                        menu.update_working_details(
+                            &mut self.editor,
+                            self.completer.as_mut(),
+                            self.history.as_ref(),
+                            &self.painter,
+                        );
+                    }
                 }
             }
         }
@@ -3611,18 +3833,19 @@ impl Reedline {
             &self.cursor_shapes,
         )?;
 
-        if self.mouse_click_mode.is_enabled() {
-            if let Some(layout) = &self.painter.last_layout {
+        // A snapshot of this paint or none: a frame paint leaves no layout,
+        // and the snapshot of an earlier paint is of a screen it drew over.
+        self.last_render_snapshot = match &self.painter.last_layout {
+            Some(layout) if self.mouse_click_mode.is_enabled() => {
                 let buffer = self.editor.get_buffer();
                 let (raw_before, raw_after) = buffer.split_at(cursor_position_in_buffer);
-                self.last_render_snapshot = Some(
+                Some(
                     self.painter
                         .render_snapshot(&lines, menu, raw_before, raw_after, layout),
-                );
+                )
             }
-        } else {
-            self.last_render_snapshot = None;
-        }
+            _ => None,
+        };
 
         Ok(())
     }
@@ -3804,6 +4027,14 @@ impl Reedline {
     }
 }
 
+/// Whether one of `commands` edits the history search's query. Any other
+/// command means nothing to the search, see [`Reedline::run_history_commands`].
+fn edits_history_search_query(commands: &[EditCommand]) -> bool {
+    commands
+        .iter()
+        .any(|command| matches!(command, EditCommand::InsertChar(_) | EditCommand::Backspace))
+}
+
 /// Asks `highlighter` how `candidate`, a hint for the text before `cursor` in
 /// `line`, closes `closers`, the text after the cursor. The answer counts only
 /// if it is sound: one strictly increasing offset per closer, each at a
@@ -3829,6 +4060,9 @@ fn closer_offsets_for_hint(
             });
     sound.then_some(offsets)
 }
+
+#[cfg(test)]
+mod frame_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4642,8 +4876,11 @@ mod tests {
         let mut rl = auto_pair_engine(&[('(', ')')]);
         rl.enter_history_search();
 
-        rl.handle_history_search_event(ReedlineEvent::Edit(vec![EditCommand::InsertChar('(')]))
-            .expect("history search event handled");
+        rl.handle_event(
+            &DefaultPrompt::default(),
+            ReedlineEvent::Edit(vec![EditCommand::InsertChar('(')]),
+        )
+        .expect("history search event handled");
 
         assert_eq!(rl.input_mode, InputMode::HistorySearch);
         assert_eq!(rl.editor.get_buffer(), "");
@@ -6226,6 +6463,84 @@ mod tests {
             PromptEditMode::Helix(PromptHelixMode::Normal)
         );
         drive_until_signal(&mut rl, &[ctrl('v')]);
+        assert_eq!(
+            rl.prompt_edit_mode(),
+            PromptEditMode::Vi(PromptViMode::Normal)
+        );
+    }
+
+    /// The shape from #1070: come back from a host command in normal mode.
+    #[test]
+    fn a_mode_switch_after_an_exit_in_a_list_still_runs() {
+        let mut rl = seam_engine(Box::new(crate::Vi::default()));
+        assert_eq!(
+            rl.prompt_edit_mode(),
+            PromptEditMode::Vi(PromptViMode::Insert),
+            "setup"
+        );
+
+        let status = send(
+            &mut rl,
+            ReedlineEvent::Multiple(vec![
+                ReedlineEvent::ExecuteHostCommand("cd foo".into()),
+                ReedlineEvent::SwitchMode(PromptEditMode::Vi(PromptViMode::Normal)),
+            ]),
+        );
+
+        assert!(
+            matches!(&status, EventStatus::Exits(Signal::HostCommand(command)) if command == "cd foo"),
+            "{status:?}"
+        );
+        assert_eq!(
+            rl.prompt_edit_mode(),
+            PromptEditMode::Vi(PromptViMode::Normal)
+        );
+    }
+
+    /// The exit has decided what the host gets. An edit after it would show up
+    /// in the next prompt's buffer, and a second exit would clear the line the
+    /// host command is meant to come back to.
+    #[test]
+    fn nothing_but_a_mode_switch_runs_after_an_exit_in_a_list() {
+        let mut rl = seam_engine(Box::new(crate::Emacs::default()));
+        rl.run_edit_commands(&[EditCommand::InsertString("echo hi".into())]);
+
+        let status = send(
+            &mut rl,
+            ReedlineEvent::Multiple(vec![
+                ReedlineEvent::ExecuteHostCommand("cd foo".into()),
+                ReedlineEvent::Edit(vec![EditCommand::InsertChar('!')]),
+                ReedlineEvent::CtrlC,
+            ]),
+        );
+
+        assert!(
+            matches!(&status, EventStatus::Exits(Signal::HostCommand(command)) if command == "cd foo"),
+            "{status:?}"
+        );
+        assert_eq!(rl.current_buffer_contents(), "echo hi");
+    }
+
+    /// The history search takes a list one event at a time as well, and an
+    /// exit from it leaves the same rest.
+    #[test]
+    fn a_mode_switch_after_an_exit_from_history_search_still_runs() {
+        let mut rl = engine_in_history_search(Box::new(crate::Vi::default()));
+
+        let status = send(
+            &mut rl,
+            ReedlineEvent::Multiple(vec![
+                ReedlineEvent::CtrlC,
+                ReedlineEvent::Edit(vec![EditCommand::InsertChar('!')]),
+                ReedlineEvent::SwitchMode(PromptEditMode::Vi(PromptViMode::Normal)),
+            ]),
+        );
+
+        assert!(
+            matches!(status, EventStatus::Exits(Signal::CtrlC(_))),
+            "{status:?}"
+        );
+        assert_eq!(rl.current_buffer_contents(), "");
         assert_eq!(
             rl.prompt_edit_mode(),
             PromptEditMode::Vi(PromptViMode::Normal)
@@ -9047,6 +9362,122 @@ mod tests {
         assert_eq!(reedline.current_buffer_contents(), "");
     }
 
+    /// An engine searching its history for `q`, over the buffer `the line`
+    fn engine_in_history_search(edit_mode: Box<dyn EditMode>) -> Reedline {
+        let mut reedline = Reedline::create().with_edit_mode(edit_mode);
+        reedline.painter.force_prompt_anchored_for_test(0);
+        reedline.run_edit_commands(&[EditCommand::InsertString("the line".into())]);
+        send(&mut reedline, ReedlineEvent::SearchHistory);
+        send(
+            &mut reedline,
+            ReedlineEvent::Edit(vec![EditCommand::InsertChar('q')]),
+        );
+        assert_eq!(reedline.input_mode, InputMode::HistorySearch, "setup");
+        reedline
+    }
+
+    /// vi and helix send `Esc` wrapped in a `Multiple`, since leaving insert
+    /// mode takes more than the one event.
+    #[rstest]
+    #[case::emacs(Box::new(crate::Emacs::default()))]
+    #[case::vi(Box::new(crate::Vi::default()))]
+    #[case::helix(Box::new(crate::Helix::default()))]
+    fn the_esc_key_leaves_history_search(#[case] edit_mode: Box<dyn EditMode>) {
+        let mut reedline = engine_in_history_search(edit_mode);
+
+        drive(&mut reedline, &[key(KeyCode::Esc)]);
+
+        assert_eq!(reedline.input_mode, InputMode::Regular);
+        assert_eq!(reedline.current_buffer_contents(), "the line");
+    }
+
+    /// Once an event in the list has left the search, the ones after it are
+    /// meant for the line, as vi's step back onto the last character is.
+    #[test]
+    fn events_after_the_one_leaving_history_search_reach_the_editor() {
+        let mut reedline = engine_in_history_search(Box::new(crate::Emacs::default()));
+
+        let status = send(
+            &mut reedline,
+            ReedlineEvent::Multiple(vec![
+                ReedlineEvent::Esc,
+                ReedlineEvent::Edit(vec![EditCommand::InsertChar('!')]),
+            ]),
+        );
+
+        assert!(matches!(status, EventStatus::Handled));
+        assert_eq!(reedline.input_mode, InputMode::Regular);
+        assert_eq!(reedline.current_buffer_contents(), "the line!");
+    }
+
+    #[test]
+    fn a_list_of_events_that_stays_in_history_search_edits_the_query() {
+        let mut reedline = engine_in_history_search(Box::new(crate::Emacs::default()));
+
+        send(
+            &mut reedline,
+            ReedlineEvent::Multiple(vec![
+                ReedlineEvent::Edit(vec![EditCommand::InsertChar('r')]),
+                ReedlineEvent::Edit(vec![EditCommand::InsertChar('s')]),
+            ]),
+        );
+
+        assert_eq!(reedline.input_mode, InputMode::HistorySearch);
+        assert_eq!(
+            reedline.history_cursor.get_navigation(),
+            HistoryNavigationQuery::SubstringSearch("qrs".into())
+        );
+        assert_eq!(reedline.current_buffer_contents(), "the line");
+    }
+
+    /// vi and helix send `Enter` from normal mode behind an edit that tidies
+    /// the line. That edit must not leave the search, or `Enter` reaches the
+    /// line and submits what was there before the search.
+    #[rstest]
+    #[case::vi(Box::new(crate::Vi::default()))]
+    #[case::helix(Box::new(crate::Helix::default()))]
+    fn enter_in_normal_mode_takes_the_history_search_match(#[case] edit_mode: Box<dyn EditMode>) {
+        let mut reedline = Reedline::create().with_edit_mode(edit_mode);
+        reedline.painter.force_prompt_anchored_for_test(0);
+        reedline
+            .history
+            .save(HistoryItem::from_command_line("echo found"))
+            .unwrap();
+        reedline.run_edit_commands(&[EditCommand::InsertString("the line".into())]);
+        let ctrl_r = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+
+        // `Esc` for normal mode, `Ctrl-r` to open the search and once more to
+        // step onto the newest entry.
+        let signal = drive_until_signal(
+            &mut reedline,
+            &[key(KeyCode::Esc), ctrl_r, ctrl_r, key(KeyCode::Enter)],
+        );
+
+        assert!(signal.is_none(), "submitted {signal:?}");
+        assert_eq!(reedline.input_mode, InputMode::Regular);
+        assert_eq!(reedline.current_buffer_contents(), "echo found");
+    }
+
+    /// A list of edits that mean nothing to the search is ignored as a whole.
+    /// Leaving on the first would run the others on the line, so vi's `3x`
+    /// would cut two characters of a line the search never showed.
+    #[test]
+    fn a_list_of_line_edits_does_not_leave_history_search() {
+        let mut reedline = engine_in_history_search(Box::new(crate::Emacs::default()));
+
+        let status = send(
+            &mut reedline,
+            ReedlineEvent::Multiple(vec![
+                ReedlineEvent::Edit(vec![EditCommand::Clear]),
+                ReedlineEvent::Edit(vec![EditCommand::InsertString("ls".into())]),
+            ]),
+        );
+
+        assert!(matches!(status, EventStatus::Inapplicable));
+        assert_eq!(reedline.input_mode, InputMode::HistorySearch);
+        assert_eq!(reedline.current_buffer_contents(), "the line");
+    }
+
     /// Engine with a completion menu opened over "th" by a completer that has no
     /// word starting with it, so the menu is active but holds no values.
     fn engine_with_empty_menu() -> Reedline {
@@ -9275,6 +9706,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_frame_painter_is_off_until_the_host_turns_it_on() {
+        let reedline = Reedline::create();
+        assert!(!reedline.painter.paints_frames());
+
+        let reedline = reedline.with_frame_painter(true);
+        assert!(reedline.painter.paints_frames());
+
+        let reedline = reedline.with_frame_painter(false);
+        assert!(!reedline.painter.paints_frames());
+    }
+
     /// Paints `echo ` with a host hinter offering `hint`, returning the engine
     /// and what reached the terminal. A host hinter, not one of ours: the
     /// engine escapes whatever it returns.
@@ -9284,11 +9727,23 @@ mod tests {
             .with_hinter(Box::new(FixedHinter(hint)));
         // A capturing painter, anchored as `seam_engine` anchors its sink.
         rl.painter = Painter::new(W::capture());
+        // Sized, as a terminal is: only the rows that fit on it are drawn.
+        rl.painter.handle_resize(80, 24);
         rl.painter.force_prompt_anchored_for_test(0);
         rl.run_edit_commands(&[EditCommand::InsertString("echo ".into())]);
-        rl.repaint(&DefaultPrompt::default()).unwrap();
+        rl.repaint(&short_prompt()).unwrap();
         let painted = String::from_utf8_lossy(rl.painter.captured_for_test()).into_owned();
         (rl, painted)
+    }
+
+    /// A prompt of a few columns. The default one shows the working
+    /// directory, and a long one wraps the line a test looks for in the
+    /// painted bytes.
+    fn short_prompt() -> DefaultPrompt {
+        DefaultPrompt::new(
+            crate::DefaultPromptSegment::Basic(String::from("p")),
+            crate::DefaultPromptSegment::Empty,
+        )
     }
 
     #[test]
@@ -9324,17 +9779,35 @@ mod tests {
         let mut rl = Reedline::create()
             .with_ansi_colors(false)
             .with_hinter(Box::new(FixedHinter("a\nb")));
-        rl.painter = Painter::new(W::capture());
+        rl.painter = Painter::new(W::screen(40, 10));
         // Sized, or the painter takes every buffer for one too tall to show.
         rl.painter.handle_resize(40, 10);
         rl.painter.force_prompt_anchored_for_test(0);
         rl.run_edit_commands(&[EditCommand::InsertString("echo ".into())]);
-        rl.repaint(&DefaultPrompt::default()).unwrap();
-        let painted = String::from_utf8_lossy(rl.painter.captured_for_test()).into_owned();
-        assert!(painted.contains("a\r\n::: b"), "no indicator: {painted:?}");
+        rl.repaint(&short_prompt()).unwrap();
+        let rows = rl.painter.screen_rows_for_test();
+        assert!(rows[0].ends_with("echo a"), "no hint: {rows:?}");
+        assert_eq!(rows[1], "::: b");
 
         send(&mut rl, ReedlineEvent::HistoryHintComplete);
         assert_eq!(rl.current_buffer_contents(), "echo a\nb");
+    }
+
+    /// The engine hands the frame the buffer without its continuation, and
+    /// the layout draws one after each newline: once, not twice.
+    #[test]
+    fn through_the_frame_a_buffer_line_starts_with_one_multiline_indicator() {
+        let mut rl = Reedline::create().with_ansi_colors(false);
+        rl.painter = Painter::new(W::screen(40, 10));
+        rl.painter.handle_resize(40, 10);
+        rl.painter.force_prompt_anchored_for_test(0);
+        // After the painter is swapped in, which starts with the switch off.
+        let mut rl = rl.with_frame_painter(true);
+        rl.run_edit_commands(&[EditCommand::InsertString("ab\ncd".into())]);
+        rl.repaint(&short_prompt()).unwrap();
+        let rows = rl.painter.screen_rows_for_test();
+        assert!(rows[0].ends_with("ab"), "no first line: {rows:?}");
+        assert_eq!(rows[1], "::: cd");
     }
 
     fn vi_with_hint(hint: &'static str) -> Reedline {
@@ -9532,8 +10005,10 @@ mod tests {
     /// What one repaint writes to the terminal.
     fn repaint_output(rl: &mut Reedline) -> String {
         rl.painter = Painter::new(W::capture());
+        // Sized, as a terminal is: only the rows that fit on it are drawn.
+        rl.painter.handle_resize(80, 24);
         rl.painter.force_prompt_anchored_for_test(0);
-        rl.repaint(&DefaultPrompt::default()).unwrap();
+        rl.repaint(&short_prompt()).unwrap();
         String::from_utf8_lossy(rl.painter.captured_for_test()).into_owned()
     }
 
@@ -10604,5 +11079,47 @@ mod tests {
         assert!(!paint[..prompt_at].contains("\x1b[J"), "{paint:?}");
         assert!(paint.contains(STATUS_TEXT), "{paint:?}");
         assert_eq!(paint.contains("foot2"), !footer.is_empty(), "{paint:?}");
+    }
+
+    #[test]
+    fn the_editor_file_lives_for_one_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("buffer.nu");
+
+        let file = EditorFile::create(&path, "ls | length\n\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "mode {mode:o}");
+        }
+        assert_eq!(file.read().unwrap(), "ls | length");
+
+        drop(file);
+        assert!(!path.exists(), "the buffer outlived the edit");
+    }
+
+    #[test]
+    fn a_stale_editor_file_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("buffer.nu");
+        fs::write(&path, "left over from a crash").unwrap();
+
+        let file = EditorFile::create(&path, "fresh").unwrap();
+        assert_eq!(file.read().unwrap(), "fresh");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_editor_path_is_not_written_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        fs::write(&target, "untouched").unwrap();
+        let path = dir.path().join("buffer.nu");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        let _file = EditorFile::create(&path, "buffer").unwrap();
+        assert!(!fs::symlink_metadata(&path).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
     }
 }
