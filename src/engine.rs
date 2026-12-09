@@ -1239,27 +1239,34 @@ impl Reedline {
         self.edit_mode.edit_mode()
     }
 
-    /// Output the complete [`History`] chronologically with numbering to the terminal
+    /// Output the complete [`History`] chronologically, one line per entry:
+    /// the item ID `!n` recalls it by, a tab and the command. The ID column
+    /// is empty for an entry without one.
     pub fn print_history(&mut self) -> Result<()> {
-        let history: Vec<_> = self
+        let history = self
             .history
             .search(SearchQuery::everything(SearchDirection::Forward, None))?;
-
-        for (i, entry) in history.iter().enumerate() {
-            self.print_line(&format!("{}\t{}", i, entry.command_line))?;
-        }
-        Ok(())
+        self.print_history_entries(&history)
     }
 
-    /// Output the complete [`History`] for this session, chronologically with numbering to the terminal
+    /// Output the session's [`History`] chronologically, as
+    /// [`Reedline::print_history`] does all of it.
     pub fn print_history_session(&mut self) -> Result<()> {
-        let history: Vec<_> = self.history.search(SearchQuery::everything(
+        let history = self.history.search(SearchQuery::everything(
             SearchDirection::Forward,
             self.get_history_session_id(),
         ))?;
+        self.print_history_entries(&history)
+    }
 
-        for (i, entry) in history.iter().enumerate() {
-            self.print_line(&format!("{}\t{}", i, entry.command_line))?;
+    /// One line per entry: its item ID, a tab and the command. An entry
+    /// without an ID, which only a [`History`] from outside the crate
+    /// hands out, gets an empty column: its position would not recall it,
+    /// and could be the ID of another entry.
+    fn print_history_entries(&mut self, history: &[HistoryItem]) -> Result<()> {
+        for entry in history {
+            let id = entry.id.map(|id| id.0.to_string()).unwrap_or_default();
+            self.print_line(&format!("{id}\t{}", entry.command_line))?;
         }
         Ok(())
     }
@@ -3339,26 +3346,31 @@ impl Reedline {
                         history_search_by_session
                     }
                 }
-                ParseAction::ForwardSearch => self
-                    .history
-                    .search(SearchQuery {
-                        direction: SearchDirection::Forward,
-                        start_time: None,
-                        end_time: None,
-                        start_id: None,
-                        end_id: None,
-                        limit: Some((index + 1) as i64), // fetch the oldest n entries
-                        filter: SearchFilter::anything(self.get_history_session_id()),
-                    })
-                    .unwrap_or_else(|_| Vec::new())
-                    .get(index)
-                    .map(|history| {
-                        (
-                            parsed.remainder.len(),
-                            indicator.len(),
-                            history.command_line.clone(),
-                        )
-                    }),
+                ParseAction::ForwardSearch => {
+                    // An explicit ID is read off a listing, which shows every
+                    // session, so it is loaded from whichever session it is
+                    // in. The bare `!` has none and recalls the oldest entry
+                    // the session sees, as the relative forms keep to it.
+                    let entry = if indicator == "!" {
+                        self.history
+                            .search(SearchQuery {
+                                direction: SearchDirection::Forward,
+                                start_time: None,
+                                end_time: None,
+                                start_id: None,
+                                end_id: None,
+                                limit: Some(1),
+                                filter: SearchFilter::anything(self.get_history_session_id()),
+                            })
+                            .ok()?
+                            .into_iter()
+                            .next()?
+                    } else {
+                        let id = HistoryItemId::new(i64::try_from(index).ok()?);
+                        self.history.load(id).ok()?
+                    };
+                    Some((parsed.remainder.len(), indicator.len(), entry.command_line))
+                }
                 ParseAction::LastToken => self
                     .history
                     .search(SearchQuery::last_with_search(SearchFilter::anything(
@@ -7807,6 +7819,95 @@ mod tests {
             reedline.parse_bang_command().is_some(),
             "must expand when highlighter does not override should_expand_abbr"
         );
+    }
+
+    // An explicit ID recalls its entry whatever the session filter would
+    // hide; `!-n` counts back through what the session sees.
+    #[rstest]
+    #[case::shared(false, "echo other session")]
+    #[case::isolated(true, "echo previous")]
+    #[cfg(all(feature = "bashisms", feature = "_sqlite"))]
+    fn sqlite_numbered_bang_recall_uses_item_id(#[case] isolated: bool, #[case] three_back: &str) {
+        use crate::{HistoryTimestamp, SqliteBackedHistory};
+
+        let temp = tempfile::tempdir().unwrap();
+        let own_session = HistorySessionId::new(1);
+        let session = isolated.then_some(own_session);
+        let mut history = SqliteBackedHistory::with_file(
+            temp.path().join("history.sqlite3"),
+            session,
+            Some(HistoryTimestamp::from_millis(100)),
+        )
+        .unwrap();
+        let entries = [
+            ("echo imported", None, None),
+            ("echo deleted", Some(20), None),
+            ("echo previous", Some(30), None),
+            (
+                "echo other session",
+                Some(110),
+                Some(HistorySessionId::new(2)),
+            ),
+            ("echo selected", Some(120), Some(own_session)),
+            ("echo latest", Some(130), Some(own_session)),
+        ];
+        for (index, (line, time, item_session)) in entries.into_iter().enumerate() {
+            let mut item = HistoryItem::from_command_line(line);
+            item.start_timestamp = time.map(HistoryTimestamp::from_millis);
+            item.session_id = item_session;
+            assert_eq!(
+                history.save(item).unwrap().id,
+                Some(HistoryItemId::new(index as i64 + 1))
+            );
+        }
+        history.delete(HistoryItemId::new(2)).unwrap();
+        let mut reedline = Reedline::create()
+            .with_history(Box::new(history))
+            .with_history_session_id(session);
+
+        for (input, expected) in [
+            ("!5", "echo selected"),
+            ("!2", "!2"),
+            ("!1", "echo imported"),
+            ("!4", "echo other session"),
+            ("!-2", "echo selected"),
+            ("!-3", three_back),
+            ("!0", "!0"),
+            ("!7", "!7"),
+            ("!18446744073709551617", "!18446744073709551617"),
+        ] {
+            set_buffer_at_end(&mut reedline, input);
+            if let Some(ReedlineEvent::Edit(edits)) = reedline.parse_bang_command() {
+                reedline.run_edit_commands(&edits);
+            }
+            assert_eq!(reedline.editor.get_buffer(), expected, "{input}");
+        }
+    }
+
+    // The file-backed history takes the same query, with IDs that are
+    // positions and an `end_id` that is exclusive there.
+    #[test]
+    #[cfg(feature = "bashisms")]
+    fn file_backed_numbered_bang_recall_uses_item_id() {
+        let mut history = FileBackedHistory::default();
+        for line in ["echo zero", "echo one", "echo two"] {
+            history.save(HistoryItem::from_command_line(line)).unwrap();
+        }
+        let mut reedline = Reedline::create().with_history(Box::new(history));
+
+        for (input, expected) in [
+            ("!0", "echo zero"),
+            ("!1", "echo one"),
+            ("!2", "echo two"),
+            ("!3", "!3"),
+            ("!18446744073709551617", "!18446744073709551617"),
+        ] {
+            set_buffer_at_end(&mut reedline, input);
+            if let Some(ReedlineEvent::Edit(edits)) = reedline.parse_bang_command() {
+                reedline.run_edit_commands(&edits);
+            }
+            assert_eq!(reedline.editor.get_buffer(), expected, "{input}");
+        }
     }
 
     #[rstest]

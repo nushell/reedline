@@ -111,7 +111,9 @@ pub fn parse_selection_char(buffer: &str, marker: char) -> ParseResult<'_> {
                     };
                 }
                 Some(&x) if x.is_ascii_digit() || x == '-' => {
-                    let mut count: usize = 0;
+                    // `None` once the number no longer fits: no entry has
+                    // it, and a wrapped one would name another.
+                    let mut count: Option<usize> = Some(0);
                     let mut size: usize = marker.len_utf8();
                     let action = if x == '-' {
                         size += 1;
@@ -123,13 +125,14 @@ pub fn parse_selection_char(buffer: &str, marker: char) -> ParseResult<'_> {
                     while let Some(&c) = input.peek() {
                         if let Some(c) = c.to_digit(10) {
                             let _ = input.next();
-                            count *= 10;
-                            count += c as usize;
+                            count = count
+                                .and_then(|count| count.checked_mul(10))
+                                .and_then(|count| count.checked_add(c as usize));
                             size += 1;
                         } else {
                             return ParseResult {
                                 remainder: &buffer[0..index],
-                                index: Some(count),
+                                index: count,
                                 marker: Some(&buffer[index..index + size]),
                                 action,
                                 prefix: None,
@@ -138,7 +141,7 @@ pub fn parse_selection_char(buffer: &str, marker: char) -> ParseResult<'_> {
                     }
                     return ParseResult {
                         remainder: &buffer[0..index],
-                        index: Some(count),
+                        index: count,
                         marker: Some(&buffer[index..index + size]),
                         action,
                         prefix: None,
@@ -1406,6 +1409,20 @@ mod tests {
         assert_eq!(res.index, Some(2));
         assert_eq!(res.marker, Some("!-2"));
         assert!(matches!(res.action, ParseAction::BackwardSearch));
+    }
+
+    // A number past `usize` has no index, rather than one wrapped around to
+    // a small number that names something else.
+    #[rstest]
+    #[case::ending_the_input("!99999999999999999999", "!99999999999999999999")]
+    #[case::before_more_text("!18446744073709551617 x", "!18446744073709551617")]
+    #[case::counting_back("!-99999999999999999999", "!-99999999999999999999")]
+    fn parse_number_too_large_has_no_index(#[case] input: &str, #[case] marker: &str) {
+        let res = parse_selection_char(input, '!');
+
+        assert_eq!(res.remainder, "");
+        assert_eq!(res.index, None);
+        assert_eq!(res.marker, Some(marker));
     }
 
     #[rstest]
