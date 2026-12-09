@@ -13,7 +13,7 @@ use {
     crate::{
         menu::{Menu, ReedlineMenu},
         painting::PromptLines,
-        utils::environment::{term_is_dumb, var_os},
+        utils::environment::{term_is_dumb, term_reflows, var_os},
         Prompt,
     },
     crossterm::{
@@ -575,6 +575,16 @@ pub(crate) enum PromptStartRow {
     Resized { cursor_row: u16 },
     /// Row matches the terminal as of the last successful query or paint.
     Verified(u16),
+    /// The row is not known and was never asked for: the prompt starts on
+    /// the row the cursor was on when it began, and the cursor is this many
+    /// rows below that one now. Only the frame painter leaves it so. It
+    /// draws from the cursor and needs no more, and whatever does need the
+    /// screen row asks for the cursor then, see
+    /// `Painter::settle_floating_anchor`.
+    Floating(u16),
+    /// As [`PromptStartRow::Floating`], but something may have moved the
+    /// cursor since. The next paint asks the terminal where it is.
+    FloatingStale(u16),
 }
 
 impl PromptStartRow {
@@ -588,7 +598,10 @@ impl PromptStartRow {
             // Between a resize and the next paint only the cursor row is known.
             // The prompt starts on it or above it.
             PromptStartRow::Resized { cursor_row } => cursor_row,
-            PromptStartRow::Unverified => 0,
+            // A frame drawn from the cursor counts its rows from 0.
+            PromptStartRow::Unverified
+            | PromptStartRow::Floating(_)
+            | PromptStartRow::FloatingStale(_) => 0,
         }
     }
 
@@ -615,10 +628,21 @@ impl PromptStartRow {
         *self = PromptStartRow::Verified(row);
     }
 
+    /// How many rows below its first row a prompt drawn from the cursor
+    /// has the cursor, `None` for a prompt with a screen row or none yet.
+    pub(crate) fn rows_below_start(self) -> Option<u16> {
+        match self {
+            PromptStartRow::Floating(below) | PromptStartRow::FloatingStale(below) => Some(below),
+            _ => None,
+        }
+    }
+
     /// Demote to stale, preserving the last-known row if any. Idempotent.
     pub(crate) fn invalidate(&mut self) {
-        if let PromptStartRow::Verified(r) = *self {
-            *self = PromptStartRow::Stale(r);
+        match *self {
+            PromptStartRow::Verified(r) => *self = PromptStartRow::Stale(r),
+            PromptStartRow::Floating(below) => *self = PromptStartRow::FloatingStale(below),
+            _ => {}
         }
     }
 }
@@ -633,6 +657,9 @@ pub struct Painter {
     terminal_size: (u16, u16),
     /// Cached terminal policy, refreshed on resize.
     term_is_dumb: bool,
+    /// Whether the terminal reflows its lines on a resize, see
+    /// [`term_reflows`], read once: the environment does not change.
+    term_reflows: bool,
     last_required_lines: u16,
     large_buffer: bool,
     after_cursor_lines: Option<String>,
@@ -703,6 +730,7 @@ impl Painter {
             prompt_height: 0,
             terminal_size: (0, 0),
             term_is_dumb,
+            term_reflows: term_reflows(|key| var_os(key)),
             last_required_lines: 0,
             large_buffer: false,
             after_cursor_lines: None,
@@ -785,10 +813,15 @@ impl Painter {
     /// one row per keystroke at the bottom of the screen. Call
     /// [`Painter::remark_prompt`] where the prompt moved or the screen was
     /// cleared.
-    fn primary_prompt_marker(&self) -> Option<String> {
+    ///
+    /// `reflowed` picks [`SemanticPromptMarkers::reflowed_prompt_start`] as
+    /// the full prompt start, for the frame painter.
+    fn primary_prompt_marker(&self, reflowed: bool) -> Option<String> {
         let markers = self.semantic_markers.as_deref()?;
         let marker = if self.prompt_marked {
             markers.prompt_repaint()
+        } else if reflowed {
+            markers.reflowed_prompt_start(PromptKind::Primary)
         } else {
             markers.prompt_start(PromptKind::Primary)
         };
@@ -865,6 +898,9 @@ impl Painter {
             // paint scrolls for no reason -- the bug this all exists to remove.
             self.grow_screen_height_to_fit_row(anchor);
             self.prompt_start_row.mark_verified(anchor);
+        }
+        if matches!(self.prompt_start_row, PromptStartRow::FloatingStale(_)) {
+            self.settle_floating_anchor();
         }
     }
 
@@ -974,10 +1010,20 @@ impl Painter {
     ///
     /// If you want the number of empty lines below the prompt,
     /// use [`Painter::remaining_lines_real`] instead.
+    ///
+    /// For a frame paint the rows below the block above the menu once the
+    /// prompt is scrolled to the top, as
+    /// `Painter::remaining_lines_after_scroll` has them: the paint makes
+    /// that room, so a menu sized by this is the same wherever on the
+    /// screen the prompt is, and does not go by the prompt's row.
     pub fn remaining_lines(&self) -> u16 {
-        self.screen_height()
-            .saturating_sub(self.prompt_start_row.last_known_row())
-            .saturating_sub(self.reserved_status_rows())
+        let rows = match self.block_under_menu {
+            Some(_) => self.remaining_lines_after_scroll(),
+            None => self
+                .screen_height()
+                .saturating_sub(self.prompt_start_row.last_known_row()),
+        };
+        rows.saturating_sub(self.reserved_status_rows())
     }
 
     /// Computes layout values shared between rendering and snapshot creation.
@@ -1127,18 +1173,24 @@ impl Painter {
     ///
     /// This state will be used to re-initialize the painter to re-use last prompt if possible.
     pub fn state_before_suspension(&self) -> PainterSuspendedState {
-        let start_row = self.prompt_start_row.last_known_row();
-        let final_row = start_row + self.last_required_lines;
+        // One DSR round-trip per suspension is cheap next to whatever the host
+        // is about to run, and it turns "might have scrolled" into a fact.
+        let cursor = cursor_position_for_term(&self.stdout, self.term_is_dumb)
+            .ok()
+            .flatten();
+        // A prompt whose row was never asked for is that many rows above
+        // the cursor just read.
+        let start_row = match (self.prompt_start_row.rows_below_start(), cursor) {
+            (Some(below), Some((_, row))) => row.saturating_sub(below),
+            _ => self.prompt_start_row.last_known_row(),
+        };
+        let final_row = start_row.saturating_add(self.last_required_lines);
         PainterSuspendedState {
             previous_prompt_rows_range: start_row..=final_row,
             // `final_row` can overshoot the last visible row for a prompt at the very
             // bottom, so this is `>=` rather than an equality.
             was_flush_at_bottom: final_row >= self.screen_height().saturating_sub(1),
-            // One DSR round-trip per suspension is cheap next to whatever the host
-            // is about to run, and it turns "might have scrolled" into a fact.
-            cursor: cursor_position_for_term(&self.stdout, self.term_is_dumb)
-                .ok()
-                .flatten(),
+            cursor,
         }
     }
 
@@ -1186,6 +1238,9 @@ impl Painter {
     fn anchor_prompt(&mut self, suspended_state: Option<&PainterSuspendedState>) -> Result<()> {
         // A new prompt, wherever it lands.
         self.remark_prompt();
+        if self.paints_frames && suspended_state.is_none() && !self.term_is_dumb {
+            return self.start_prompt_at_the_cursor();
+        }
         // Hide before asking, not only before painting. The exit path leaves
         // the cursor shown at column 0 of the row the next prompt lands on,
         // and the wait for the query's reply is the longest stretch
@@ -1254,6 +1309,28 @@ impl Painter {
         // Reaching here means the cursor position was measured successfully;
         // the no-measurement path returned above with a stale bottom-row fallback.
         self.prompt_start_row.mark_verified(new_row);
+        Ok(())
+    }
+
+    /// Start a prompt on the row the cursor is on, or on the next one if
+    /// something is left on that row, without asking the terminal where
+    /// the cursor is. For the frame painter, which draws from the cursor.
+    ///
+    /// The row is filled with as many spaces as the screen has columns,
+    /// then the cursor is sent to the first column. From the first column
+    /// the spaces end on the last one, where a terminal waits with its
+    /// wrap, and the cursor comes back to the same row. From any other
+    /// column they wrap, and it ends up on the next row, below whatever
+    /// output did not end its line. zsh and fish find their row the same
+    /// way, with a mark for the first of the spaces.
+    ///
+    /// What it costs: an output line that did not end is one line with
+    /// the prompt's row to the terminal, for a copy and when it reflows.
+    fn start_prompt_at_the_cursor(&mut self) -> Result<()> {
+        self.hide_cursor()?;
+        let fill = " ".repeat(usize::from(self.screen_width()));
+        self.stdout.queue(Print(fill))?.queue(Print("\r"))?;
+        self.prompt_start_row = PromptStartRow::Floating(0);
         Ok(())
     }
 
@@ -1348,6 +1425,9 @@ impl Painter {
             );
         }
 
+        // This painter draws by screen rows, also where a frame paint
+        // before it never asked for one.
+        self.settle_floating_anchor();
         let screen_width = self.screen_width();
         let lines_before_cursor = lines.required_lines(screen_width, true, None);
         // In release, home to row 0 rather than draw over the content there.
@@ -1920,7 +2000,7 @@ impl Painter {
         use_ansi_coloring: bool,
         layout: &PromptLayout,
     ) -> Result<Option<u16>> {
-        if let Some(marker) = self.primary_prompt_marker() {
+        if let Some(marker) = self.primary_prompt_marker(false) {
             self.stdout.queue(Print(marker))?;
             self.prompt_marked = true;
         }
@@ -2048,7 +2128,7 @@ impl Painter {
 
         // Only while the start of the prompt is on screen.
         if extra_rows == 0 {
-            if let Some(marker) = self.primary_prompt_marker() {
+            if let Some(marker) = self.primary_prompt_marker(false) {
                 self.stdout.queue(Print(marker))?;
                 self.prompt_marked = true;
             }
@@ -2193,6 +2273,9 @@ impl Painter {
     /// behind above the prompt. So the size is the terminal's own where it
     /// gives one. A resize that comes while the cursor answers is caught
     /// by the paint, see [`Painter::catch_up_with_terminal`].
+    ///
+    /// A prompt the frame painter drew from the cursor is not asked for:
+    /// see `Painter::follow_reflow`.
     pub(crate) fn handle_resize(&mut self, width: u16, height: u16) {
         self.terminal_size = self.stdout.size().unwrap_or((width, height));
         // The terminal may have reflowed or cleared the marked row.
@@ -2200,6 +2283,11 @@ impl Painter {
         let term = var_os("TERM");
         self.term_is_dumb = term_is_dumb(term.as_deref());
 
+        // A prompt drawn from the cursor needs no screen row. Where the
+        // reflow left its first row, the frame on screen tells.
+        if self.follow_reflow() {
+            return;
+        }
         self.invalidate_prompt_start_row();
 
         // `cursor::position()` is blocking and can time out, but a
@@ -2324,6 +2412,25 @@ impl Painter {
     /// what was aborted (#1143).
     pub(crate) fn move_cursor_to_end(&mut self) -> Result<()> {
         self.stdout.queue(Clear(ClearType::FromCursorDown))?;
+        // Drawn from the cursor, the right prompt's row is counted from
+        // the prompt's first one, as the cursor's is: it is reached from
+        // here, before the text after the cursor moves the cursor on.
+        let floating = self.prompt_start_row.rows_below_start();
+        if let (Some(below), Some((text, rp))) = (floating, &self.exit_right_prompt) {
+            self.stdout.queue(SavePosition)?;
+            if rp.row > below {
+                self.stdout.queue(cursor::MoveDown(rp.row - below))?;
+            } else if rp.row < below {
+                self.stdout.queue(cursor::MoveUp(below - rp.row))?;
+            }
+            self.stdout
+                .queue(cursor::MoveToColumn(rp.start_col))?
+                .queue(Print(text))?
+                .queue(SetAttribute(Attribute::Reset))?
+                .queue(ResetColor)?
+                .queue(RestorePosition)?;
+            self.exit_right_prompt = None;
+        }
         if let Some(after_cursor) = &self.after_cursor_lines {
             self.stdout.queue(Print(after_cursor))?;
         }
@@ -2382,6 +2489,9 @@ impl Painter {
         // the way the repaint after this will, so the messages start where
         // that repaint draws the block, and before the frame opens.
         self.reconcile_stale_anchor();
+        if let PromptStartRow::Floating(below) = self.prompt_start_row {
+            return self.print_external_message_from_cursor(&messages, below);
+        }
         let start = self.prompt_start_row.last_known_row();
         let start_verified = matches!(self.prompt_start_row, PromptStartRow::Verified(_));
         // Invalidate before the first queued byte: a `?` early-return below
@@ -2470,6 +2580,49 @@ impl Painter {
         committed
     }
 
+    /// [`Painter::print_external_message`] for a prompt drawn from the
+    /// cursor, which is `below` rows under the prompt's first one.
+    ///
+    /// The block is erased from that row down and the messages printed in
+    /// its place. The cursor ends on the first column of the row after
+    /// them, wherever on the screen that is, and the prompt is drawn from
+    /// there: no row is counted and none asked for, so the commit and the
+    /// repaint are always one frame.
+    ///
+    /// The first row is cleared on its own and the rest from the second
+    /// column, see [`write_frame`](crate::painting::frame::write_frame).
+    fn print_external_message_from_cursor(
+        &mut self,
+        messages: &[String],
+        below: u16,
+    ) -> Result<()> {
+        // Until the last byte is queued the cursor is not where the state
+        // would say.
+        self.prompt_start_row = PromptStartRow::FloatingStale(0);
+        self.hide_cursor()?;
+        self.begin_frame()?;
+        let committed = (|| -> Result<()> {
+            if below > 0 {
+                self.stdout.queue(cursor::MoveUp(below))?;
+            }
+            self.stdout
+                .queue(Print("\r"))?
+                .queue(Clear(ClearType::UntilNewLine))?
+                .queue(cursor::MoveToColumn(1))?
+                .queue(Clear(ClearType::FromCursorDown))?
+                .queue(Print("\r"))?;
+            for line in messages.iter().flat_map(|message| message_lines(message)) {
+                self.stdout.queue(Print(line))?.queue(Print("\n"))?;
+            }
+            self.prompt_start_row = PromptStartRow::Floating(0);
+            Ok(())
+        })();
+        if committed.is_err() {
+            let _ = self.end_frame().and_then(|()| self.stdout.flush());
+        }
+        committed
+    }
+
     /// Queue scroll of `num` lines to `self.stdout`.
     ///
     /// On some platforms and terminals (e.g. windows terminal, alacritty on windows and linux)
@@ -2490,6 +2643,13 @@ impl Painter {
             self.stdout.queue(Print("\n"))?;
         }
         Ok(())
+    }
+
+    /// Pin whether the terminal reflows, which is otherwise read from the
+    /// environment of whoever runs the tests.
+    #[cfg(test)]
+    pub(crate) fn pin_reflow_for_test(&mut self, reflows: bool) {
+        self.term_reflows = reflows;
     }
 
     #[cfg(test)]

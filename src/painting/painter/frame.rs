@@ -9,8 +9,9 @@ use nu_ansi_term::Style;
 use std::{borrow::Cow, ops::Range};
 
 use crate::painting::frame::{
-    click_offset, layout, make_room, rows_drawn, rows_in, rows_of, write_frame, Frame, Hit,
-    LayoutInput, Marks, MenuSlot, OnScreen, Position, Source,
+    any_may_run_over, click_offset, layout, make_room, rows_above_cursor_after_reflow, rows_drawn,
+    rows_in, rows_of, write_frame, Frame, Hit, LayoutInput, Marks, MenuSlot, OnScreen, Place,
+    Position, Source,
 };
 
 use super::*;
@@ -53,8 +54,16 @@ pub(super) struct PaintedFrame {
     /// How many of the rows shown were drawn, which is all the screen had
     /// rows for.
     rows: u16,
+    /// The rows the screen is known to have from the first one drawn: the
+    /// most a paint made room for since the prompt was last drawn in full.
+    /// Rows below a frame that got shorter are still there.
+    room: u16,
     /// What `W::writes` said when the paint was flushed.
     writes: u64,
+    /// Whether the terminal was resized since and has laid the rows out
+    /// again on its own. The cells are then no longer where the paint put
+    /// them, even on a screen that is back to the size it was drawn on.
+    reflowed: bool,
     /// The semantic mark the paint sent last, which is what the terminal
     /// takes the cells of the next one for until it is sent another.
     pen: Option<String>,
@@ -199,6 +208,19 @@ impl PaintedFrame {
             col: column,
         })
     }
+
+    /// Where the paint left the terminal's cursor, the row counted from
+    /// the first one drawn: where the frame has it, as far as the screen
+    /// goes, since a terminal stops a move at its last row and column.
+    fn cursor(&self) -> Position {
+        let (width, height) = self.size;
+        let cursor = self.frame.cursor();
+        let last_row = height.saturating_sub(1).saturating_sub(self.anchor);
+        Position {
+            row: cursor.row.saturating_sub(self.shown.start).min(last_row),
+            col: cursor.col.min(width.saturating_sub(1)),
+        }
+    }
 }
 
 impl Painter {
@@ -292,12 +314,18 @@ impl Painter {
     /// choice, as in the streaming painter: the full prompt start for a
     /// prompt the terminal holds no mark of, the repaint marker after. So
     /// the answer changes when the prompt is found on another row.
+    ///
+    /// Prompt starts are the [reflowed](SemanticPromptMarkers::reflowed_prompt_start)
+    /// ones, since the frame draws over the prompt where a resize's reflow
+    /// left it.
     fn paint_marks(&self) -> Option<PaintMarks> {
         let markers = self.semantic_markers.as_deref()?;
         Some(PaintMarks {
-            prompt: self.primary_prompt_marker()?,
+            prompt: self.primary_prompt_marker(true)?,
             input: markers.command_input_start().into_owned(),
-            continuation: markers.prompt_start(PromptKind::Secondary).into_owned(),
+            continuation: markers
+                .reflowed_prompt_start(PromptKind::Secondary)
+                .into_owned(),
             right: markers.prompt_start(PromptKind::Right).into_owned(),
         })
     }
@@ -449,24 +477,71 @@ impl Painter {
 
         // No synchronized update of its own, as in `repaint_buffer` (#1302).
         // One `print_external_message` left open is still ended below.
+        //
+        // A row a terminal may run past the margin, where it draws a
+        // grapheme wider than the frame counts, takes the rows below it a
+        // row down, and moves counted from the cursor stay a row off from
+        // then on. Written by screen row, each row is reached on its own
+        // and the next one written over what ran onto it. A prompt drawn
+        // from the cursor asks for its row for that, once: it keeps it
+        // after. One the terminal does not answer for stays drawn from the
+        // cursor.
+        let runs_over = any_may_run_over(&frame, &shown, width);
+        if runs_over {
+            self.settle_floating_anchor();
+        }
         let previous = self.painted_frame.take();
+        // Drawn from the cursor, which is this many rows below the first
+        // row drawn. The rows count from 0 then, as on a screen where the
+        // prompt is on the first row.
+        let floating = match self.prompt_start_row {
+            PromptStartRow::Floating(below) => Some(below),
+            _ => None,
+        };
         let painted = (|| -> Result<()> {
             let room = make_room(self.prompt_start_row.last_known_row(), room_for, height);
-            if room.scroll > 0 {
-                self.queue_universal_scroll(room.scroll)?;
-            }
-            self.prompt_start_row.mark_verified(room.anchor);
-
             // The frame before this one is still what the screen shows
-            // where the prompt starts on its row and nothing was scrolled
-            // just now. A scroll would take its rows along, but only on a
-            // screen that has no more rows than the painter holds it to
-            // have: on a taller one the line feeds move the cursor and
-            // nothing else, and the rows are not where the anchor says.
-            // So after a scroll all rows are written. The marks a row
-            // written on its own may be told again are the one of the
-            // input and, once the terminal has the prompt's start, the one
-            // of a prompt drawn again.
+            // where the prompt starts on its row, moved up by what is
+            // scrolled now: a scroll takes its rows along and leaves blank
+            // ones below them.
+            let previous = previous
+                .filter(|painted| room.anchor.checked_add(room.scroll) == Some(painted.anchor));
+            let rows = room_for.min(height);
+            let cursor = match &previous {
+                // More rows than the prompt had room for so far. They are
+                // made from where the cursor is: a line feed for every row
+                // down to the last one takes it there, and scrolls the
+                // screen where it runs out of rows. That needs no count of
+                // the rows below, which is the anchor's, and scrolls by the
+                // same rows when the anchor is right.
+                Some(painted) if rows > painted.room => {
+                    Some(self.feed_down_to(painted.cursor().row, rows - 1)?)
+                }
+                Some(painted) => Some(painted.cursor()),
+                // A paint of all rows from the cursor: the rows are made
+                // the same way.
+                None => match floating {
+                    Some(below) => Some(self.feed_down_to(below, rows.saturating_sub(1))?),
+                    // Nothing is known of the cursor, so the screen is
+                    // scrolled by what the anchor says is missing.
+                    None => {
+                        if room.scroll > 0 {
+                            self.queue_universal_scroll(room.scroll)?;
+                        }
+                        None
+                    }
+                },
+            };
+            let room_made = previous
+                .as_ref()
+                .map_or(rows, |painted| painted.room.max(rows));
+            if floating.is_none() {
+                self.prompt_start_row.mark_verified(room.anchor);
+            }
+
+            // The marks a row written on its own may be told again are the
+            // one of the input and, once the terminal has the prompt's
+            // start, the one of a prompt drawn again.
             let resume: Vec<&str> = marks
                 .iter()
                 .flat_map(|marks| {
@@ -474,16 +549,13 @@ impl Painter {
                     prompt.into_iter().chain([marks.input.as_str()])
                 })
                 .collect();
-            let on_screen = previous
-                .as_ref()
-                .filter(|painted| room.scroll == 0 && room.anchor == painted.anchor)
-                .map(|painted| OnScreen {
-                    frame: &painted.frame,
-                    top: painted.shown.start,
-                    rows: painted.rows,
-                    resume: &resume,
-                    pen: painted.pen.as_deref(),
-                });
+            let on_screen = previous.as_ref().map(|painted| OnScreen {
+                frame: &painted.frame,
+                top: painted.shown.start,
+                rows: painted.rows,
+                resume: &resume,
+                pen: painted.pen.as_deref(),
+            });
 
             // A frame drawn from below the prompt skips the row that says
             // where the input starts. The rows it does draw are input, so
@@ -502,7 +574,10 @@ impl Painter {
             let pen = write_frame(
                 &frame,
                 shown.clone(),
-                room.anchor,
+                Place {
+                    anchor: room.anchor,
+                    cursor: cursor.filter(|_| !(runs_over && floating.is_none())),
+                },
                 on_screen.as_ref(),
                 width,
                 height,
@@ -515,8 +590,9 @@ impl Painter {
                 self.prompt_marked = true;
             }
             self.record_frame_exit(&frame, &shown, room.anchor, lines, height);
-            self.painted_frame = Some(PaintedFrame {
+            let painted = PaintedFrame {
                 rows: rows_drawn(&frame, &shown, room.anchor, height),
+                room: room_made,
                 frame,
                 shown,
                 anchor: room.anchor,
@@ -524,8 +600,13 @@ impl Painter {
                 reported: self.stdout.size(),
                 // Set once the paint is flushed, below.
                 writes: 0,
+                reflowed: false,
                 pen,
-            });
+            };
+            if floating.is_some() {
+                self.prompt_start_row = PromptStartRow::Floating(painted.cursor().row);
+            }
+            self.painted_frame = Some(painted);
 
             let shape = cursor_config
                 .as_ref()
@@ -542,9 +623,67 @@ impl Painter {
         // A paint that failed left the screen as nobody knows.
         match (&painted, &mut self.painted_frame) {
             (Ok(()), Some(frame)) => frame.writes = self.stdout.writes(),
-            _ => self.painted_frame = None,
+            _ => {
+                self.painted_frame = None;
+                // Nor is the cursor where the paint would have left it.
+                self.prompt_start_row.invalidate();
+            }
         }
         painted
+    }
+
+    /// Make the rows of a frame down to `last` from the cursor, which is
+    /// on row `from` of it, and say where that leaves the cursor: a line
+    /// feed for every row between them, which scrolls the screen where it
+    /// runs out of rows. Rows counted from the first one drawn.
+    fn feed_down_to(&mut self, from: u16, last: u16) -> Result<Position> {
+        self.stdout.queue(Print("\r"))?;
+        for _ in from..last {
+            self.stdout.queue(Print("\n"))?;
+        }
+        Ok(Position {
+            row: from.max(last),
+            col: 0,
+        })
+    }
+
+    /// Give a prompt drawn from the cursor its screen row, by asking the
+    /// terminal where the cursor is: the prompt starts as many rows above
+    /// as the last paint left the cursor below its first row.
+    ///
+    /// For what needs the screen row: a click, which comes with one, the
+    /// streaming painter, and a prompt whose cursor something else may have
+    /// moved, where the answer is taken for where it is drawn next. Does
+    /// nothing for a prompt that has its row. One the terminal does not
+    /// answer for stays drawn from the cursor, by the rows it had it below
+    /// its first one, since nothing better is known.
+    pub(crate) fn settle_floating_anchor(&mut self) {
+        let (below, trusted) = match self.prompt_start_row {
+            PromptStartRow::Floating(below) => (below, true),
+            PromptStartRow::FloatingStale(below) => (below, false),
+            _ => return,
+        };
+        match self.measure_cursor_position() {
+            Ok(Some((_, cursor_row))) => {
+                let row = cursor_row.saturating_sub(below);
+                self.prompt_start_row.mark_verified(row);
+                // The frame on screen was drawn from row 0 of its own count,
+                // and so was the right prompt the exit draws again.
+                match &mut self.painted_frame {
+                    Some(painted) if trusted => painted.anchor = row,
+                    _ => self.painted_frame = None,
+                }
+                if let Some((_, right)) = &mut self.exit_right_prompt {
+                    right.row = right.row.saturating_add(row);
+                }
+            }
+            Ok(None) | Err(_) => {
+                self.prompt_start_row = PromptStartRow::Floating(below);
+                if !trusted {
+                    self.painted_frame = None;
+                }
+            }
+        }
     }
 
     /// Whether the screen still shows the frame of the last paint, cell for
@@ -552,8 +691,9 @@ impl Painter {
     /// the rest.
     ///
     /// It does while nothing was written to the terminal since that paint
-    /// was flushed, the screen has the size it was drawn on, and the
-    /// prompt's row is verified and the one it was drawn from. An anchor
+    /// was flushed, the screen has the size it was drawn on and was not
+    /// resized in between, and the prompt's row is verified and the one it
+    /// was drawn from, or the prompt is drawn from the cursor. An anchor
     /// that is stale is not enough here, as it is for a click: stale says
     /// that something the painter does not know of may have drawn.
     ///
@@ -567,7 +707,13 @@ impl Painter {
     /// it writes in full too, though the size has not changed since.
     pub(super) fn frame_is_still_on_screen(&self) -> bool {
         self.painted_frame.as_ref().is_some_and(|painted| {
-            self.prompt_start_row == PromptStartRow::Verified(painted.anchor)
+            let anchored = match self.prompt_start_row {
+                PromptStartRow::Verified(row) => row == painted.anchor,
+                PromptStartRow::Floating(_) => true,
+                _ => false,
+            };
+            anchored
+                && !painted.reflowed
                 && self.terminal_size == painted.size
                 && self.stdout.size() == painted.reported
                 && painted
@@ -575,6 +721,53 @@ impl Painter {
                     .is_none_or(|(width, _)| width == painted.size.0)
                 && self.stdout.writes() == painted.writes
         })
+    }
+
+    /// Keep a prompt drawn from the cursor so through a resize, and say
+    /// whether it was kept: the terminal is not asked where the cursor is.
+    ///
+    /// A terminal lays its lines out again for the new width and takes the
+    /// cursor along. What the next paint needs is how many rows above the
+    /// cursor the prompt starts now, and the frame on screen says that, see
+    /// [`rows_above_cursor_after_reflow`]. The paint then draws all rows
+    /// from where the reflow left the first one, so the prompt moves once,
+    /// with the terminal, and not a second time. A terminal that does not
+    /// reflow, see [`term_reflows`](crate::utils::environment::term_reflows),
+    /// leaves the prompt's rows and the cursor where they were.
+    ///
+    /// Not kept without a frame the screen still shows as it was painted:
+    /// then nothing says where the cursor is, and it is asked for. Counted
+    /// from the frame as painted, so a second resize before the next paint
+    /// is counted from the same rows.
+    pub(super) fn follow_reflow(&mut self) -> bool {
+        if !matches!(self.prompt_start_row, PromptStartRow::Floating(_)) {
+            return false;
+        }
+        let (width, _) = self.terminal_size;
+        let writes = self.stdout.writes();
+        let Some(painted) = self
+            .painted_frame
+            .as_mut()
+            .filter(|painted| painted.writes == writes)
+        else {
+            return false;
+        };
+        // A terminal that does not reflow keeps every row, and the cursor
+        // on its own.
+        let below = match self.term_reflows {
+            true => rows_above_cursor_after_reflow(
+                &painted.frame,
+                &painted.shown,
+                painted.rows,
+                painted.cursor(),
+                painted.size.0,
+                width,
+            ),
+            false => painted.cursor().row,
+        };
+        painted.reflowed = true;
+        self.prompt_start_row = PromptStartRow::Floating(below);
+        true
     }
 
     /// The frame of the last paint, while the screen still shows it: the
@@ -591,7 +784,7 @@ impl Painter {
             self.prompt_start_row,
             PromptStartRow::Verified(row) | PromptStartRow::Stale(row) if row == painted.anchor
         );
-        (anchored && self.terminal_size == painted.size).then_some(painted)
+        (anchored && !painted.reflowed && self.terminal_size == painted.size).then_some(painted)
     }
 
     /// What the last frame paint drew on the screen cell `(column, row)`,
