@@ -539,31 +539,56 @@ impl Painter {
                     )
                 });
             if let Some((rows, anchor, cursor)) = unsent {
-                if marks.is_some() && rows.start == 0 {
-                    self.prompt_marked = true;
+                // A frame before that filled the screen and showed nothing
+                // scrollback has yet holds the rows to send on the screen's
+                // first rows, as a frame grown by a row does. Scrolled off,
+                // they reach scrollback, and what is left of it moves up with
+                // the screen and is still there to write over.
+                let on_top = previous.as_mut().filter(|painted| {
+                    painted.anchor == 0
+                        && painted.rows == height
+                        && painted.in_history == painted.shown.start
+                        && rows_in(&rows) <= painted.rows
+                });
+                if let Some(painted) = on_top {
+                    let by = rows_in(&rows);
+                    self.queue_universal_scroll(by)?;
+                    painted.shown.start += by;
+                    painted.rows -= by;
+                    scrolled_cursor = Some(Position {
+                        row: height.saturating_sub(1),
+                        col: 0,
+                    });
+                } else {
+                    if marks.is_some() && rows.start == 0 {
+                        self.prompt_marked = true;
+                    }
+                    let at = match floating {
+                        // The screen row of a frame drawn from the cursor is
+                        // not known, but line feeds down to a screenful below
+                        // its first row leave that row on the screen's first.
+                        Some(_) => Place {
+                            anchor: 0,
+                            cursor: Some(self.feed_down_to(cursor.row, height.saturating_sub(1))?),
+                        },
+                        None => Place {
+                            anchor,
+                            cursor: Some(cursor),
+                        },
+                    };
+                    scrolled_cursor =
+                        Some(self.scroll_into_history(&frame, rows, at, width, height)?);
+                    // The screen is blank now, and the rows shown start on
+                    // its first row.
+                    previous = None;
                 }
-                let at = match floating {
-                    // The screen row of a frame drawn from the cursor is not
-                    // known, but line feeds down to a screenful below its
-                    // first row leave that row on the screen's first.
-                    Some(_) => Place {
-                        anchor: 0,
-                        cursor: Some(self.feed_down_to(cursor.row, height.saturating_sub(1))?),
-                    },
-                    None => Place {
-                        anchor,
-                        cursor: Some(cursor),
-                    },
-                };
-                scrolled_cursor = Some(self.scroll_into_history(&frame, rows, at, width, height)?);
-                // The screen is blank now, and the rows shown start on its
-                // first row.
-                previous = None;
                 room = make_room(0, room_for, height);
             }
 
             let rows = room_for.min(height);
             let cursor = match &previous {
+                // Where a scroll above left it
+                _ if scrolled_cursor.is_some() => scrolled_cursor,
                 // More rows than the prompt had room for so far. They are
                 // made from where the cursor is: a line feed for every row
                 // down to the last one takes it there, and scrolls the
@@ -576,7 +601,6 @@ impl Painter {
                 Some(painted) => Some(painted.cursor()),
                 // A paint of all rows from the cursor: the rows are made
                 // the same way.
-                None if scrolled_cursor.is_some() => scrolled_cursor,
                 None => match floating {
                     Some(below) => Some(self.feed_down_to(below, rows.saturating_sub(1))?),
                     // Nothing is known of the cursor, so the screen is

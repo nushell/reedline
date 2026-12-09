@@ -1112,6 +1112,22 @@ fn a_tall_frame_leaves_its_top_in_scrollback(
     assert_eq!(session.history(), history);
 }
 
+/// A frame that fills the screen and grows by a row scrolls the rows it
+/// showed up with the screen, so only the new row is written.
+#[rstest::rstest]
+fn a_tall_frame_grown_by_a_row_writes_only_that_row(#[values(false, true)] anchored: bool) {
+    let mut session = short_screen_session(anchored);
+    let prompt = FixedPrompt::new("> ", "");
+    session.paint(&prompt, "aa\nbb\ncc", "");
+
+    let sent = sent_by(&mut session, |s| s.paint(&prompt, "aa\nbb\ncc\ndd", ""));
+
+    assert!(!sent.contains("bb") && !sent.contains("cc"), "{sent:?}");
+    assert_eq!(session.screen.rows(), ["bb", "cc", "dd"]);
+    assert_eq!(session.screen.cursor(), (2, 2));
+    assert_eq!(session.history(), ["out", "> aa", "bb", "cc", "dd"]);
+}
+
 /// The prompt is the last thing to go: while the cursor's row fits below the
 /// top of the frame, the rows that do not fit are cut from the bottom.
 #[test]
