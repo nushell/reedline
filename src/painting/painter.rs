@@ -36,7 +36,7 @@ use {
 /// screen or moved the cursor, as an interactive picker such as `fzf --height` does.
 ///
 /// Get one from [`Reedline::terminal_taken_signal`](crate::Reedline::terminal_taken_signal)
-/// and hand it to every completer the host supplies, the engine's and each menu's. Calling
+/// and hand it to every completer that can take the terminal, the engine's or a menu's. Calling
 /// [`took_terminal`](TerminalTakenSignal::took_terminal) when the completer gives the
 /// terminal away makes the next paint ask the terminal where the prompt is. Otherwise
 /// reedline trusts the row it drew the prompt at.
@@ -709,9 +709,9 @@ pub struct Painter {
     /// the whole block stays on the screen. Meaningless while neither has
     /// rows.
     menu_room: u16,
-    /// Present once the host asked for one: completers then say when they take the
-    /// terminal, and the anchor is trusted otherwise.
-    terminal_taken: Option<TerminalTakenSignal>,
+    /// Marked by a host completer that took the terminal. The anchor is trusted
+    /// otherwise.
+    terminal_taken: TerminalTakenSignal,
     /// Whether the terminal is still worth asking where the cursor is.
     query_strikes: QueryStrikes,
     /// How many times the terminal was asked where the cursor is.
@@ -879,7 +879,7 @@ impl Painter {
             status_rows: 0,
             footer_rows: 0,
             menu_room: 0,
-            terminal_taken: None,
+            terminal_taken: TerminalTakenSignal::default(),
             query_strikes: QueryStrikes::default(),
             #[cfg(test)]
             cursor_queries: 0,
@@ -889,17 +889,9 @@ impl Painter {
         }
     }
 
-    /// The signal completers mark when they take the terminal, created on the first call.
-    pub(crate) fn terminal_taken_signal(&mut self) -> TerminalTakenSignal {
-        self.terminal_taken
-            .get_or_insert_with(TerminalTakenSignal::default)
-            .clone()
-    }
-
-    /// Whether completers report taking the terminal through a [`TerminalTakenSignal`].
-    /// Without one, any host completer is assumed to take it whenever it runs.
-    pub(crate) fn completers_report_taking_the_terminal(&self) -> bool {
-        self.terminal_taken.is_some()
+    /// The signal completers mark when they take the terminal.
+    pub(crate) fn terminal_taken_signal(&self) -> TerminalTakenSignal {
+        self.terminal_taken.clone()
     }
 
     /// Whether paints go through the frame layout, which needs the buffer
@@ -1026,11 +1018,7 @@ impl Painter {
     /// this first, so they agree on where the block starts. It queries the
     /// cursor, so it has to run before a synchronized frame opens.
     fn reconcile_stale_anchor(&mut self) {
-        if self
-            .terminal_taken
-            .as_ref()
-            .is_some_and(TerminalTakenSignal::take)
-        {
+        if self.terminal_taken.take() {
             self.prompt_start_row.invalidate();
             // Whoever took the terminal may have drawn on it, wherever the
             // cursor is found below.
@@ -1383,9 +1371,7 @@ impl Painter {
         // was, wherever it lands.
         self.painted_frame = None;
         // The position measured here already reflects any earlier taking of the terminal.
-        if let Some(signal) = &self.terminal_taken {
-            signal.take();
-        }
+        self.terminal_taken.take();
         // Update the terminal size
         self.terminal_size = {
             // if reported size is 0, 0 -
