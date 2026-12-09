@@ -17,7 +17,8 @@ use std::{
 pub const HISTORY_SIZE: usize = 1000;
 pub const NEWLINE_ESCAPE: &str = "<\\n>";
 
-/// The id of the entry at `index`: its line number, from 1 as sqlite counts.
+/// The id of the entry at `index`: its position in the history, from 1 as
+/// sqlite counts.
 fn id_of(index: usize) -> HistoryItemId {
     HistoryItemId::new(i64::try_from(index).map_or(i64::MAX, |index| index + 1))
 }
@@ -33,12 +34,14 @@ fn index_of(id: HistoryItemId) -> Option<usize> {
 /// Similar to bash's behavior without HISTTIMEFORMAT.
 /// (See <https://www.gnu.org/software/bash/manual/html_node/Bash-History-Facilities.html>)
 /// If the history is associated to a file all new changes within a given history capacity will be written to disk when History is dropped.
-///
-/// An entry's id is its line number, from 1. Once the history holds `capacity` entries
-/// the oldest one goes for each new one, and the ids of the rest move down by one, as
-/// the line numbers of the file do once it is synced.
 /// Each write takes an exclusive lock on the file so concurrent sessions do not interleave.
 /// On a filesystem that cannot lock, such as NFS without a lock daemon, the write goes ahead unlocked.
+///
+/// An entry's id is its position in the history, from 1: with a file, its line among the
+/// newest `capacity` lines that were loaded. Once the history holds `capacity` entries the
+/// oldest one goes for each new one, and the ids of the rest move down by one, as the
+/// file's lines do once it is synced. A reader that opens the file afresh numbers it the
+/// same way.
 #[derive(Debug)]
 pub struct FileBackedHistory {
     capacity: usize,
@@ -177,8 +180,9 @@ impl History for FileBackedHistory {
                 },
             ));
         }
-        // Worked out as indices into `entries`, one below the ids.
-        let (min_id, max_id) = {
+        // The exclusive id bounds as indices into `entries`, one below the
+        // ids. Signed: the index below the first entry is -1.
+        let (min_index, max_index) = {
             let start = query.start_id.map(|e| e.0.saturating_sub(1));
             let end = query.end_id.map(|e| e.0.saturating_sub(1));
             if let SearchDirection::Backward = query.direction {
@@ -188,15 +192,15 @@ impl History for FileBackedHistory {
             }
         };
         // add one to make it inclusive
-        let min_id = min_id.map_or(0, |e| e.saturating_add(1).max(0));
+        let min_index = min_index.map_or(0, |e| e.saturating_add(1).max(0));
         // subtract one to make it inclusive
-        let max_id = max_id
+        let max_index = max_index
             .map(|e| e.saturating_sub(1))
             .unwrap_or(self.entries.len() as i64 - 1);
-        if max_id < 0 || min_id > self.entries.len() as i64 - 1 {
+        if max_index < min_index || max_index < 0 || min_index > self.entries.len() as i64 - 1 {
             return Ok(vec![]);
         }
-        let intrinsic_limit = max_id - min_id + 1;
+        let intrinsic_limit = max_index - min_index + 1;
         let limit = if let Some(given_limit) = query.limit {
             std::cmp::min(intrinsic_limit, given_limit) as usize
         } else {
@@ -226,7 +230,7 @@ impl History for FileBackedHistory {
             .entries
             .iter()
             .enumerate()
-            .skip(min_id as usize)
+            .skip(min_index as usize)
             .take(intrinsic_limit as usize);
         if let SearchDirection::Backward = query.direction {
             Ok(iter.rev().filter_map(filter).take(limit).collect())
@@ -512,7 +516,7 @@ mod tests {
         }
     }
 
-    /// Every entry by id, oldest first.
+    /// The id and command line of each search result, in the order found.
     fn listed(history: &FileBackedHistory, query: SearchQuery) -> Vec<(i64, String)> {
         history
             .search(query)
@@ -526,8 +530,8 @@ mod tests {
         SearchQuery::everything(SearchDirection::Forward, None)
     }
 
-    // Ids are line numbers from 1, as sqlite counts its rows, so `!n` names
-    // the same entry with either backend.
+    /// Ids are positions from 1, as sqlite counts its rows, so `!n` names
+    /// the same entry with either backend.
     #[test]
     fn ids_are_line_numbers_from_one() {
         let mut history = FileBackedHistory::default();
@@ -545,7 +549,7 @@ mod tests {
         assert!(history.load(HistoryItemId::new(4)).is_err());
     }
 
-    // `start_id` and `end_id` are ids as well, both exclusive.
+    /// `start_id` and `end_id` are ids as well, both exclusive.
     #[test]
     fn a_search_between_ids_counts_from_one() {
         let mut history = FileBackedHistory::default();
@@ -566,16 +570,41 @@ mod tests {
         );
     }
 
-    // A full file drops its oldest line for each new one, and every id moves
-    // down by one with it. A reader that opens the file afresh, as nushell's
-    // `history` does to list it, numbers it the same way after a sync.
+    /// Bounds with no id between them find nothing, rather than every entry
+    /// past the start.
+    #[rstest]
+    #[case::the_same_id(SearchDirection::Forward, 2, 2)]
+    #[case::adjacent_ids(SearchDirection::Forward, 2, 3)]
+    #[case::the_end_before_the_start(SearchDirection::Forward, 3, 1)]
+    #[case::backward_the_same_id(SearchDirection::Backward, 2, 2)]
+    #[case::backward_the_end_after_the_start(SearchDirection::Backward, 1, 3)]
+    fn a_search_between_ids_with_none_between_finds_nothing(
+        #[case] direction: SearchDirection,
+        #[case] start_id: i64,
+        #[case] end_id: i64,
+    ) {
+        let mut history = FileBackedHistory::default();
+        save_lines(&mut history, &["one", "two", "three", "four"]);
+
+        let query = SearchQuery {
+            start_id: Some(HistoryItemId::new(start_id)),
+            end_id: Some(HistoryItemId::new(end_id)),
+            ..SearchQuery::everything(direction, None)
+        };
+        assert_eq!(listed(&history, query), []);
+    }
+
+    /// A full file drops its oldest line for each new one, and every id moves
+    /// down by one with it. A reader that opens the file afresh, as nushell's
+    /// `history` does to list it, numbers it the same way after a sync.
     #[test]
     fn ids_match_a_fresh_reader_of_a_full_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history.txt");
         let mut live = FileBackedHistory::with_file(3, path.clone()).unwrap();
         for line in ["one", "two", "three", "four"] {
-            save_lines(&mut live, &[line]);
+            live.save(FileBackedHistory::construct_entry(None, line.into()))
+                .unwrap();
             live.sync().unwrap();
         }
         let fresh = FileBackedHistory::with_file(3, path).unwrap();
