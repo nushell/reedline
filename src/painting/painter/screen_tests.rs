@@ -520,7 +520,7 @@ fn a_multi_line_hint_gets_the_multiline_indicator() {
         .dimmed()
         .paint("\n  foo: S,\n}")
         .to_string();
-    let hint = crate::painting::continue_hint_lines(hint, &prompt, true, None);
+    let hint = crate::painting::continue_hint_lines(hint, &prompt, true, None, false);
     let mut session = Session::new(20, 6, 0);
 
     session.paint_with(&prompt, "struct E {", &hint, "", None);
@@ -2097,7 +2097,8 @@ fn a_click_on_the_right_prompt_lands_nowhere() {
 
 /// The markers each painter sends for `paint`, with the text between them:
 /// see [`crate::painting::semantic_marks`]. The frame has to draw the last
-/// paint itself.
+/// paint itself. The frame's `redraw=0` is checked and taken off, see
+/// [`crate::painting::without_redraw`].
 fn marks_through_both(
     markers: fn() -> Box<dyn SemanticPromptMarkers>,
     (width, height): (u16, u16),
@@ -2113,7 +2114,8 @@ fn marks_through_both(
             frames,
             "the frame painter did not draw the paint it was asked for"
         );
-        crate::painting::semantic_marks(session.painter.stdout.captured())
+        let marks = crate::painting::semantic_marks(session.painter.stdout.captured());
+        crate::painting::without_redraw(marks, frames)
     })
 }
 
@@ -2131,7 +2133,7 @@ fn marks(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect()
 }
 
-const PROMPT_START: &str = "133;A;k=i;redraw=0";
+const PROMPT_START: &str = "133;A;k=i";
 const PROMPT_AGAIN: &str = "133;P;k=i";
 const RIGHT_START: &str = "133;P;k=r";
 const INPUT_START: &str = "133;B";
@@ -2429,7 +2431,7 @@ fn the_markers_are_cells_of_the_frame_before_what_they_mark() {
     assert_eq!(
         crate::painting::semantic_marks(session.painter.stdout.captured()),
         marks(&[
-            (PROMPT_START, "~ > "),
+            ("133;A;k=i;redraw=0", "~ > "),
             (RIGHT_START, "RIGHT"),
             (INPUT_START, "hi")
         ])

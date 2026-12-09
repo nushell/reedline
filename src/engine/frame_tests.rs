@@ -650,7 +650,9 @@ fn a_paint_with_hints_hidden_draws_no_status_line_or_footer() {
 // text after each.
 
 /// The markers each painter sends while `run` paints with OSC 133 on,
-/// colored or not: see [`crate::painting::semantic_marks`].
+/// colored or not: see [`crate::painting::semantic_marks`]. The frame's
+/// `redraw=0` is checked and taken off, see
+/// [`crate::painting::without_redraw`].
 fn marks_through_both(colors: bool, run: impl Fn(&mut Reedline)) -> [Vec<(String, String)>; 2] {
     both_painters((20, 6), |rl| {
         rl.use_ansi_coloring = colors;
@@ -658,7 +660,8 @@ fn marks_through_both(colors: bool, run: impl Fn(&mut Reedline)) -> [Vec<(String
             .set_semantic_markers(Some(crate::Osc133Markers::boxed()));
         run(rl);
         assert_eq!(painted_a_frame(rl), rl.painter.paints_frames());
-        crate::painting::semantic_marks(rl.painter.captured_for_test())
+        let marks = crate::painting::semantic_marks(rl.painter.captured_for_test());
+        crate::painting::without_redraw(marks, rl.painter.paints_frames())
     })
 }
 
@@ -689,11 +692,11 @@ fn every_line_after_the_first_starts_with_a_continuation_marker(#[case] cursor: 
     assert_eq!(
         frame,
         marks(&[
-            ("133;A;k=i;redraw=0", "> "),
+            ("133;A;k=i", "> "),
             ("133;B", "ab"),
-            ("133;A;k=s;redraw=0", ": "),
+            ("133;A;k=s", ": "),
             ("133;B", "cd"),
-            ("133;A;k=s;redraw=0", ": "),
+            ("133;A;k=s", ": "),
             ("133;B", "ef"),
         ])
     );
@@ -712,9 +715,9 @@ fn a_continuation_is_marked_also_when_it_draws_nothing() {
     assert_eq!(
         frame,
         marks(&[
-            ("133;A;k=i;redraw=0", "> "),
+            ("133;A;k=i", "> "),
             ("133;B", "ab"),
-            ("133;A;k=s;redraw=0", ""),
+            ("133;A;k=s", ""),
             ("133;B", "cd"),
         ])
     );
@@ -761,14 +764,14 @@ fn only_the_frame_marks_a_continuation_without_coloring() {
 
     assert_eq!(
         streaming,
-        marks(&[("133;A;k=i;redraw=0", "> "), ("133;B", "ab: cd")])
+        marks(&[("133;A;k=i", "> "), ("133;B", "ab: cd")])
     );
     assert_eq!(
         frame,
         marks(&[
-            ("133;A;k=i;redraw=0", "> "),
+            ("133;A;k=i", "> "),
             ("133;B", "ab"),
-            ("133;A;k=s;redraw=0", ": "),
+            ("133;A;k=s", ": "),
             ("133;B", "cd"),
         ])
     );
@@ -788,12 +791,56 @@ fn a_hint_of_several_lines_carries_its_markers_through_both_painters() {
     assert_eq!(
         frame,
         marks(&[
-            ("133;A;k=i;redraw=0", "> "),
+            ("133;A;k=i", "> "),
             ("133;B", "abc"),
-            ("133;A;k=s;redraw=0", ": "),
+            ("133;A;k=s", ": "),
             ("133;B", "d"),
         ])
     );
+}
+
+/// Only the frame painter asks OSC 133 terminals with `redraw=0` to reflow
+/// a prompt on a resize, on every prompt start it sends: the primary, a
+/// continuation of the buffer and one of a hint. The streaming painter
+/// sends no `redraw=0` at all, so a host that turns the frame painter off
+/// sends what it did before there was one.
+#[rstest]
+fn only_the_frame_painter_asks_for_no_redraw(
+    #[values(crate::Osc133Markers::boxed, Osc133ClickEventsMarkers::boxed)] markers: fn() -> Box<
+        dyn SemanticPromptMarkers,
+    >,
+) {
+    let [streaming, frame] = both_painters((20, 6), |rl| {
+        rl.use_ansi_coloring = true;
+        rl.painter.set_semantic_markers(Some(markers()));
+        rl.hinter = Some(Box::new(FixedHint("e\nf")));
+        insert(rl, "ab\ncd");
+        paint(rl, &CONTINUED);
+        rl.painter.captured_for_test().to_vec()
+    });
+    let prompt_starts = |bytes: &[u8]| -> Vec<String> {
+        crate::painting::semantic_marks(bytes)
+            .into_iter()
+            .map(|(mark, _)| mark)
+            .filter(|mark| mark.starts_with("133;A"))
+            .collect()
+    };
+
+    assert!(!String::from_utf8_lossy(&streaming).contains("redraw=0"));
+    let streaming = prompt_starts(&streaming);
+    assert_eq!(streaming.len(), 3, "{streaming:?}");
+    assert!(streaming[0].starts_with("133;A;k=i"), "{streaming:?}");
+    assert!(
+        streaming[1..]
+            .iter()
+            .all(|mark| mark.starts_with("133;A;k=s")),
+        "{streaming:?}"
+    );
+    let reflowed: Vec<String> = streaming
+        .iter()
+        .map(|mark| format!("{mark};redraw=0"))
+        .collect();
+    assert_eq!(prompt_starts(&frame), reflowed);
 }
 
 /// History search draws its match as it is: the prompt's markers, and none
@@ -811,10 +858,7 @@ fn a_history_match_brings_no_continuation_marker_through_both_painters() {
     });
 
     assert_eq!(frame, streaming);
-    assert_eq!(
-        frame,
-        marks(&[("133;A;k=i;redraw=0", "> ? "), ("133;B", "abcd")])
-    );
+    assert_eq!(frame, marks(&[("133;A;k=i", "> ? "), ("133;B", "abcd")]));
 }
 
 /// What a shell like nushell paints on every keystroke: a right prompt,
@@ -874,11 +918,14 @@ fn a_paint_with_a_right_prompt_and_osc_133_is_a_frame_paint() {
             ("133;P;k=i", "> "),
             ("133;P;k=r", "R"),
             ("133;B", "ab"),
-            ("133;A;k=s;click_events=1;redraw=0", ""),
+            ("133;A;k=s;click_events=1", ""),
             ("133;B", "cd"),
         ])
     );
-    assert_eq!(streaming.2[..2], frame.2[..2]);
+    assert_eq!(
+        streaming.2[..2],
+        crate::painting::without_redraw(frame.2[..2].to_vec(), true)
+    );
     assert_eq!(
         frame.2,
         marks(&[
@@ -1696,7 +1743,8 @@ fn a_menu_below_a_right_prompt_and_markers_draws_the_same_through_both_painters(
         insert(rl, "wx");
         open(rl, kind, 6);
         let screen = paint_styled(rl, &WITH_RIGHT);
-        let marks: Vec<String> = crate::painting::semantic_marks(rl.painter.captured_for_test())
+        let marks = crate::painting::semantic_marks(rl.painter.captured_for_test());
+        let marks: Vec<String> = crate::painting::without_redraw(marks, rl.painter.paints_frames())
             .into_iter()
             .map(|(mark, _)| mark)
             .collect();
@@ -1705,7 +1753,7 @@ fn a_menu_below_a_right_prompt_and_markers_draws_the_same_through_both_painters(
 
     assert_eq!(frame, streaming);
     assert!(frame.0 .0[0].ends_with("{purple}R"));
-    assert_eq!(frame.1, ["133;A;k=i;redraw=0", "133;P;k=r", "133;B"]);
+    assert_eq!(frame.1, ["133;A;k=i", "133;P;k=r", "133;B"]);
 }
 
 /// Enter with a menu open takes the selected entry into the buffer and

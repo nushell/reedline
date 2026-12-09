@@ -314,12 +314,18 @@ impl Painter {
     /// choice, as in the streaming painter: the full prompt start for a
     /// prompt the terminal holds no mark of, the repaint marker after. So
     /// the answer changes when the prompt is found on another row.
+    ///
+    /// Prompt starts are the [reflowed](SemanticPromptMarkers::reflowed_prompt_start)
+    /// ones, since the frame draws over the prompt where a resize's reflow
+    /// left it.
     fn paint_marks(&self) -> Option<PaintMarks> {
         let markers = self.semantic_markers.as_deref()?;
         Some(PaintMarks {
-            prompt: self.primary_prompt_marker()?,
+            prompt: self.primary_prompt_marker(true)?,
             input: markers.command_input_start().into_owned(),
-            continuation: markers.prompt_start(PromptKind::Secondary).into_owned(),
+            continuation: markers
+                .reflowed_prompt_start(PromptKind::Secondary)
+                .into_owned(),
             right: markers.prompt_start(PromptKind::Right).into_owned(),
         })
     }

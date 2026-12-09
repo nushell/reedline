@@ -813,10 +813,15 @@ impl Painter {
     /// one row per keystroke at the bottom of the screen. Call
     /// [`Painter::remark_prompt`] where the prompt moved or the screen was
     /// cleared.
-    fn primary_prompt_marker(&self) -> Option<String> {
+    ///
+    /// `reflowed` picks [`SemanticPromptMarkers::reflowed_prompt_start`] as
+    /// the full prompt start, for the frame painter.
+    fn primary_prompt_marker(&self, reflowed: bool) -> Option<String> {
         let markers = self.semantic_markers.as_deref()?;
         let marker = if self.prompt_marked {
             markers.prompt_repaint()
+        } else if reflowed {
+            markers.reflowed_prompt_start(PromptKind::Primary)
         } else {
             markers.prompt_start(PromptKind::Primary)
         };
@@ -1995,7 +2000,7 @@ impl Painter {
         use_ansi_coloring: bool,
         layout: &PromptLayout,
     ) -> Result<Option<u16>> {
-        if let Some(marker) = self.primary_prompt_marker() {
+        if let Some(marker) = self.primary_prompt_marker(false) {
             self.stdout.queue(Print(marker))?;
             self.prompt_marked = true;
         }
@@ -2123,7 +2128,7 @@ impl Painter {
 
         // Only while the start of the prompt is on screen.
         if extra_rows == 0 {
-            if let Some(marker) = self.primary_prompt_marker() {
+            if let Some(marker) = self.primary_prompt_marker(false) {
                 self.stdout.queue(Print(marker))?;
                 self.prompt_marked = true;
             }
