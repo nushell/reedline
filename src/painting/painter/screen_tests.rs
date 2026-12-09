@@ -1075,8 +1075,13 @@ fn short_screen_session(anchored: bool) -> Session {
     &["3", "4", "5x"],
     &["out", "> 1", "2", "3", "4", "5x"],
 )]
-// A frame that gets shorter shows rows that are in scrollback already. Grown
-// past them again, it sends only the rows below them.
+// A frame that gets shorter shows none of the rows in scrollback again: it
+// starts below them, with blank rows under it.
+#[case::shrunk(&["x", "1\n2\n3\n4\n5", "1\n2\n3\n4"], &["3", "4", ""], &["out", "> 1", "2", "3", "4"])]
+// Short enough to fit the screen, it still starts below them.
+#[case::shrunk_to_fit(&["x", "1\n2\n3\n4\n5", "1\n2\n3"], &["3", "", ""], &["out", "> 1", "2", "3"])]
+// Shrunk until its cursor is among the rows in scrollback, it has to show
+// them. Grown past them again, it sends only the rows below them.
 #[case::shrunk_and_grown_again(
     &["x", "1\n2\n3\n4\n5", "1\n2", "1\n2\n3\n4\n5\n6"],
     &["4", "5", "6"],
@@ -1103,8 +1108,8 @@ fn a_tall_frame_leaves_its_top_in_scrollback(
     }
 
     assert_eq!(session.screen.rows(), rows);
-    // At the end of the buffer, on the last row
-    let last = rows.len() - 1;
+    // At the end of the buffer, on the last row the frame has
+    let last = rows.iter().rposition(|row| !row.is_empty()).unwrap();
     assert_eq!(
         session.screen.cursor(),
         (rows[last].len() as u16, last as u16)

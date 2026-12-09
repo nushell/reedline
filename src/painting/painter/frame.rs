@@ -38,7 +38,7 @@ use super::*;
 /// to the terminal since, see [`Painter::frame_is_still_on_screen`].
 pub(super) struct PaintedFrame {
     frame: Frame,
-    /// The frame rows shown, as [`Frame::viewport`] chose them. A row the
+    /// The frame rows shown, as [`rows_to_show`] chose them. A row the
     /// frame holds and did not show, as a status line without room, is not
     /// on screen to be clicked.
     shown: Range<u16>,
@@ -196,6 +196,25 @@ fn reserved_rows_text(text: &str, rows: u16, use_ansi_coloring: bool) -> Cow<'_,
         (true, false) => Cow::Borrowed(text),
         (true, true) => Cow::Owned(format!("{text}\x1b[0m")),
     }
+}
+
+/// The rows of `frame` to show on a screen `height` rows tall, given that
+/// scrollback holds its rows above `in_history` already.
+///
+/// [`Frame::viewport`] puts the cursor's row on the screen's last row. A
+/// frame that got shorter would then move the rows shown up into the ones
+/// in scrollback, and draw them a second time below their first copy. A
+/// terminal has no way to take a row out of scrollback, so they are not
+/// shown again: the frame starts on its first row not sent there, and the
+/// screen rows below it are left blank, as a terminal leaves them below
+/// text it scrolled. Only the cursor's row comes first, so a cursor moved
+/// up among them shows them, and the next paint below draws over them.
+fn rows_to_show(frame: &Frame, height: u16, in_history: u16) -> Range<u16> {
+    let shown = frame.viewport(height);
+    if frame.cursor().row < in_history {
+        return shown;
+    }
+    shown.start.max(in_history)..shown.end
 }
 
 impl PaintedFrame {
@@ -445,7 +464,8 @@ impl Painter {
         // first bytes out. Everything that asks the terminal runs in there,
         // before anything is drawn. Its reconcile can grow the height, which
         // changes the rows shown, so they are worked out again after.
-        let shown = frame.viewport(height_before);
+        let sent = |painted: &Option<PaintedFrame>| painted.as_ref().map_or(0, |p| p.in_history);
+        let shown = rows_to_show(&frame, height_before, sent(&self.painted_frame));
         self.begin_paint(
             frame.prompt_rows(),
             frame
@@ -466,7 +486,7 @@ impl Painter {
             frame = lay_out(&marks, height);
         }
 
-        let shown = frame.viewport(height);
+        let shown = rows_to_show(&frame, height, sent(&self.painted_frame));
         let visible = rows_in(&shown);
         // A menu covers the rows below the cursor's, and they are drawn
         // again when it closes. Room is made for them now, with the menu
