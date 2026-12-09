@@ -386,11 +386,16 @@ impl Menu for ListMenu {
     fn update_values(&mut self, editor: &mut Editor, completer: &mut dyn Completer) {
         let (input, pos) = resolve_completer_input(editor, &mut self.input, &self.settings);
         let parsed = parse_selection_char(&input, SELECTION_CHAR);
-        self.update_row_pos(parsed.index);
+        // A marker picks a row by its place. One that says no place (`!!`, `!$`, `!git`) picks
+        // none.
+        let row = parsed
+            .marked
+            .and_then(|(_, pick)| pick.place()?.index_in(self.total_values()));
+        self.update_row_pos(row);
 
         // If there are no row selector and the menu has an Edit event, this clears
         // the position together with the pages vector
-        if parsed.index.is_none() && matches!(self.event, Some(MenuEvent::Edit(_))) {
+        if parsed.marked.is_none() && matches!(self.event, Some(MenuEvent::Edit(_))) {
             self.reset_position();
         }
 

@@ -12,7 +12,7 @@ use crate::{enums::ReedlineRawEvent, external_printer::ExternalOutput, CursorCon
 #[cfg(feature = "bashisms")]
 use crate::{
     history::SearchFilter,
-    utils::selection::{parse_selection_char, ParseAction},
+    utils::selection::{parse_selection_char, Pick, Place},
 };
 use {
     crate::{
@@ -3268,164 +3268,85 @@ impl Reedline {
     }
 
     #[cfg(feature = "bashisms")]
-    /// Parses the ! command to replace entries from the history
+    /// The edit that puts in place of a `!` designator at the end of the line what it picks
+    /// from the history: `!!`, `!$`, `!3`, `!-2`, `!git`.
     fn parse_bang_command(&mut self) -> Option<ReedlineEvent> {
         let buffer = self.editor.get_buffer();
         let parsed = parse_selection_char(buffer, '!');
-        let parsed_prefix = parsed.prefix.unwrap_or_default().to_string();
-        let parsed_marker = parsed.marker.unwrap_or_default().to_string();
-
-        if let Some(last) = parsed.remainder.chars().last() {
-            if last != ' ' {
-                return None;
-            }
-        }
-
-        if !self.highlighter.should_expand_abbr(
-            buffer,
-            parsed.remainder.len(),
-            AbbrExpandContext::BangExpansion,
-        ) {
+        let (marker, pick) = parsed.marked?;
+        // A designator is a word of its own.
+        if parsed
+            .remainder
+            .chars()
+            .last()
+            .is_some_and(|last| last != ' ')
+            || !self.highlighter.should_expand_abbr(
+                buffer,
+                parsed.remainder.len(),
+                AbbrExpandContext::BangExpansion,
+            )
+        {
             return None;
         }
 
-        let history_result = parsed
-            .index
-            .zip(parsed.marker)
-            .and_then(|(index, indicator)| match parsed.action {
-                ParseAction::LastCommand => self
-                    .history
-                    .search(SearchQuery {
-                        direction: SearchDirection::Backward,
-                        start_time: None,
-                        end_time: None,
-                        start_id: None,
-                        end_id: None,
-                        limit: Some(1), // fetch the latest one entries
-                        filter: SearchFilter::anything(self.get_history_session_id()),
-                    })
-                    .unwrap_or_else(|_| Vec::new())
-                    .get(index.saturating_sub(1))
-                    .map(|history| {
-                        (
-                            parsed.remainder.len(),
-                            indicator.len(),
-                            history.command_line.clone(),
-                        )
-                    }),
-                ParseAction::BackwardSearch => self
-                    .history
-                    .search(SearchQuery {
-                        direction: SearchDirection::Backward,
-                        start_time: None,
-                        end_time: None,
-                        start_id: None,
-                        end_id: None,
-                        limit: Some(index as i64), // fetch the latest n entries
-                        filter: SearchFilter::anything(self.get_history_session_id()),
-                    })
-                    .unwrap_or_else(|_| Vec::new())
-                    .get(index.saturating_sub(1))
-                    .map(|history| {
-                        (
-                            parsed.remainder.len(),
-                            indicator.len(),
-                            history.command_line.clone(),
-                        )
-                    }),
-                ParseAction::BackwardPrefixSearch => {
-                    let history_search_by_session = self
-                        .history
-                        .search(SearchQuery::last_with_prefix_and_cwd(
-                            parsed.prefix.unwrap_or_default().to_string(),
-                            self.cwd.clone().unwrap_or_else(|| {
-                                std::env::current_dir()
-                                    .unwrap_or_default()
-                                    .to_string_lossy()
-                                    .to_string()
-                            }),
-                            self.get_history_session_id(),
-                        ))
-                        .unwrap_or_else(|_| Vec::new())
-                        .get(index.saturating_sub(1))
-                        .map(|history| {
-                            (
-                                parsed.remainder.len(),
-                                parsed_prefix.len() + parsed_marker.len(),
-                                history.command_line.clone(),
-                            )
-                        });
-                    // If we don't find any history searching by session id, then let's
-                    // search everything, otherwise use the result from the session search
-                    if history_search_by_session.is_none() {
-                        self.history
-                            .search(SearchQuery::last_with_prefix(
-                                parsed_prefix.clone(),
-                                self.get_history_session_id(),
-                            ))
-                            .unwrap_or_else(|_| Vec::new())
-                            .get(index.saturating_sub(1))
-                            .map(|history| {
-                                (
-                                    parsed.remainder.len(),
-                                    parsed_prefix.len() + parsed_marker.len(),
-                                    history.command_line.clone(),
-                                )
-                            })
-                    } else {
-                        history_search_by_session
-                    }
-                }
-                ParseAction::ForwardSearch => {
-                    // An explicit ID is read off a listing, which shows every
-                    // session, so it is loaded from whichever session it is
-                    // in. The bare `!` has none and recalls the oldest entry
-                    // the session sees, as the relative forms keep to it.
-                    let entry = if indicator == "!" {
-                        self.history
-                            .search(SearchQuery {
-                                direction: SearchDirection::Forward,
-                                start_time: None,
-                                end_time: None,
-                                start_id: None,
-                                end_id: None,
-                                limit: Some(1),
-                                filter: SearchFilter::anything(self.get_history_session_id()),
-                            })
-                            .ok()?
-                            .into_iter()
-                            .next()?
-                    } else {
-                        let id = HistoryItemId::new(i64::try_from(index).ok()?);
-                        self.history.load(id).ok()?
-                    };
-                    Some((parsed.remainder.len(), indicator.len(), entry.command_line))
-                }
-                ParseAction::LastToken => self
-                    .history
-                    .search(SearchQuery::last_with_search(SearchFilter::anything(
-                        self.get_history_session_id(),
-                    )))
-                    .unwrap_or_else(|_| Vec::new())
-                    .first()
-                    //BUGBUG: This returns the wrong results with paths with spaces in them
-                    .and_then(|history| history.command_line.split_whitespace().next_back())
-                    .map(|token| (parsed.remainder.len(), indicator.len(), token.to_string())),
-            });
-
-        if let Some((start, size, history)) = history_result {
-            let edits = vec![
-                EditCommand::MoveToPosition {
-                    position: start,
-                    select: false,
-                },
-                EditCommand::ReplaceChars(size, history),
-            ];
-
-            Some(ReedlineEvent::Edit(edits))
-        } else {
-            None
-        }
+        let session = self.get_history_session_id();
+        let search = |query| self.history.search(query).unwrap_or_default();
+        // A place past any a history has picks nothing.
+        let counted = |direction, count: usize| {
+            Some(SearchQuery {
+                limit: Some(i64::try_from(count).ok()?),
+                ..SearchQuery::everything(direction, session)
+            })
+        };
+        let line = |item: HistoryItem| item.command_line;
+        let picked = match pick {
+            Pick::Last => search(counted(SearchDirection::Backward, 1)?)
+                .into_iter()
+                .next()
+                .map(line),
+            Pick::At(Place::FromLast(count)) => search(counted(SearchDirection::Backward, count)?)
+                .into_iter()
+                .nth(count.checked_sub(1)?)
+                .map(line),
+            // An item ID is read off a listing, which shows every session, so it is loaded
+            // from whichever session holds it.
+            Pick::At(Place::Numbered(id)) => {
+                let id = HistoryItemId::new(i64::try_from(id).ok()?);
+                self.history.load(id).ok().map(line)
+            }
+            // The bare marker has no ID, and recalls the oldest entry the session sees, as the
+            // relative forms keep to it.
+            Pick::First => search(counted(SearchDirection::Forward, 1)?)
+                .into_iter()
+                .next()
+                .map(line),
+            //BUGBUG: This returns the wrong results with paths with spaces in them
+            Pick::LastWord => search(SearchQuery::last_with_search(SearchFilter::anything(
+                session,
+            )))
+            .first()
+            .and_then(|item| item.command_line.split_whitespace().next_back())
+            .map(str::to_owned),
+            // What was run here comes first, and then what was run anywhere.
+            Pick::Prefixed(prefix) => {
+                let cwd = self.cwd.clone().unwrap_or_else(|| {
+                    let cwd = std::env::current_dir().unwrap_or_default();
+                    cwd.to_string_lossy().to_string()
+                });
+                let here = SearchQuery::last_with_prefix_and_cwd(prefix.to_owned(), cwd, session);
+                let anywhere = SearchQuery::last_with_prefix(prefix.to_owned(), session);
+                (search(here).into_iter().next())
+                    .or_else(|| search(anywhere).into_iter().next())
+                    .map(line)
+            }
+        }?;
+        Some(ReedlineEvent::Edit(vec![
+            EditCommand::MoveToPosition {
+                position: parsed.remainder.len(),
+                select: false,
+            },
+            EditCommand::ReplaceChars(marker.len(), picked),
+        ]))
     }
 
     fn open_editor(&mut self) -> Result<()> {
@@ -7958,6 +7879,34 @@ mod tests {
             }
             assert_eq!(reedline.editor.get_buffer(), expected, "{input}");
         }
+    }
+
+    /// The entry a designator picks by its number, which counts from `1`, or counted back from
+    /// the last, and none for one the history does not have, however large.
+    #[rstest]
+    #[case::the_first("!1", Some("first"))]
+    #[case::the_last_from_the_first("!3", Some("third"))]
+    #[case::before_the_first_number("!0", None)]
+    #[case::past_the_last("!4", None)]
+    #[case::past_any_place("!99999999999999999999999", None)]
+    #[case::the_last_from_the_last("!-1", Some("third"))]
+    #[case::the_first_from_the_last("!-3", Some("first"))]
+    #[case::before_the_first("!-4", None)]
+    #[case::the_last("!!", Some("third"))]
+    #[cfg(feature = "bashisms")]
+    fn a_designator_picks_by_its_place(#[case] buffer: &str, #[case] picked: Option<&str>) {
+        let mut reedline = reedline_with_history_default(&["first", "second", "third"]);
+        set_buffer_at_end(&mut reedline, buffer);
+        let replaced = match reedline.parse_bang_command() {
+            Some(ReedlineEvent::Edit(commands)) => {
+                commands.into_iter().find_map(|command| match command {
+                    EditCommand::ReplaceChars(_, text) => Some(text),
+                    _ => None,
+                })
+            }
+            _ => None,
+        };
+        assert_eq!(replaced.as_deref(), picked);
     }
 
     #[rstest]

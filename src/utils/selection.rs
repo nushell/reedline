@@ -1,169 +1,133 @@
-//! Markers that pick from a list or from the history by index, as in `!3`,
-//! `!-2`, `!!` and `!$`.
+//! Markers that pick from a list or from the history, as in `!3`, `!-2`, `!!`, `!$` and
+//! `!git`.
 //!
-//! The editor reads bash-style history designators with these, and the list
-//! menu picks a row with them; neither owns the parser.
+//! The editor reads bash-style history designators with these, and the list menu picks a row
+//! with them; neither owns the parser.
 
-/// Index result obtained from parsing a string with an index marker
-/// For example, the next string:
-///     "this is an example :10"
-///
-/// Contains an index marker :10. This marker indicates that the user
-/// may want to select the 10th element from a list
-#[derive(Debug, PartialEq, Eq)]
-pub struct ParseResult<'buffer> {
-    /// Text before the marker
+/// Where an entry is, by the number a listing shows for it or counted back from the last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// The entry a listing numbers so (`!3`): a list's row, counted from `0`, or a
+    /// history's item ID.
+    Numbered(usize),
+    /// The entry this many from the last, which is `1` (`!-2`).
+    FromLast(usize),
+}
+
+impl Place {
+    /// The index of this place in a list of `len` entries, if the list has it.
+    pub fn index_in(self, len: usize) -> Option<usize> {
+        match self {
+            Place::Numbered(index) => Some(index),
+            Place::FromLast(count) => len.checked_sub(count),
+        }
+        .filter(|&index| index < len)
+    }
+}
+
+/// What a marker picks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pick<'buffer> {
+    /// The first entry: a marker that ends the text (`!`).
+    First,
+    /// The entry at a place (`!3`, `!-2`). A number past any there is picks nothing.
+    At(Place),
+    /// The last entry (`!!`).
+    Last,
+    /// The last word of the last entry (`!$`).
+    LastWord,
+    /// The latest entry that begins with this text (`!git`).
+    Prefixed(&'buffer str),
+}
+
+/// A text, and the marker in it that picks something.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Selection<'buffer> {
+    /// The text before the marker, which is all of it where there is no marker.
     pub remainder: &'buffer str,
-    /// Parsed value from the marker
-    pub index: Option<usize>,
-    /// Marker representation as string
-    pub marker: Option<&'buffer str>,
-    /// Direction of the search based on the marker
-    pub action: ParseAction,
-    /// Prefix to search for
-    pub prefix: Option<&'buffer str>,
+    /// The marker as it is written, and what it picks.
+    pub marked: Option<(&'buffer str, Pick<'buffer>)>,
 }
 
-/// Direction of the index found in the string
-#[derive(Debug, PartialEq, Eq)]
-pub enum ParseAction {
-    /// Forward index search
-    ForwardSearch,
-    /// Backward index search
-    BackwardSearch,
-    /// Last token
-    LastToken,
-    /// Last executed command.
-    LastCommand,
-    /// Backward search for a prefix
-    BackwardPrefixSearch,
+impl<'buffer> Selection<'buffer> {
+    /// The marker as it is written.
+    pub fn marker(&self) -> Option<&'buffer str> {
+        self.marked.map(|(marker, _)| marker)
+    }
 }
 
-/// Splits a string that contains a marker character
+impl Pick<'_> {
+    /// Where the pick is in a list: the first row for a bare marker, and none for one that says
+    /// no place (`!!`, `!$`, `!git`).
+    pub fn place(self) -> Option<Place> {
+        match self {
+            Pick::First => Some(Place::Numbered(0)),
+            Pick::At(place) => Some(place),
+            Pick::Last | Pick::LastWord | Pick::Prefixed(_) => None,
+        }
+    }
+}
+
+/// Finds the first `marker` in `buffer` that picks something: one followed by a place (`3`,
+/// `-2`), by nothing, or with the `bashisms` feature by another marker, a `$` or a word.
 ///
-/// ## Example usage
 /// ```
-/// use reedline::menu_functions::{parse_selection_char, ParseAction, ParseResult};
-///
-/// let parsed = parse_selection_char("this is an example!10", '!');
+/// use reedline::menu_functions::{parse_selection_char, Pick, Place, Selection};
 ///
 /// assert_eq!(
-///     parsed,
-///     ParseResult {
+///     parse_selection_char("this is an example!10", '!'),
+///     Selection {
 ///         remainder: "this is an example",
-///         index: Some(10),
-///         marker: Some("!10"),
-///         action: ParseAction::ForwardSearch,
-///         prefix: None,
+///         marked: Some(("!10", Pick::At(Place::Numbered(10)))),
 ///     }
-/// )
-///
+/// );
 /// ```
-pub fn parse_selection_char(buffer: &str, marker: char) -> ParseResult<'_> {
-    if buffer.is_empty() {
-        return ParseResult {
+pub fn parse_selection_char(buffer: &str, marker: char) -> Selection<'_> {
+    buffer
+        .match_indices(marker)
+        .find_map(|(at, _)| {
+            let after = at + marker.len_utf8();
+            let (len, pick) = pick_after(&buffer[after..], marker)?;
+            Some(Selection {
+                remainder: &buffer[..at],
+                marked: Some((&buffer[at..after + len], pick)),
+            })
+        })
+        .unwrap_or(Selection {
             remainder: buffer,
-            index: None,
-            marker: None,
-            action: ParseAction::ForwardSearch,
-            prefix: None,
-        };
-    }
+            marked: None,
+        })
+}
 
-    let mut input = buffer.chars().peekable();
-
-    let mut index = 0;
-    while let Some(char) = input.next() {
-        if char == marker {
-            match input.peek() {
-                #[cfg(feature = "bashisms")]
-                Some(&x) if x == marker => {
-                    return ParseResult {
-                        remainder: &buffer[0..index],
-                        index: Some(0),
-                        marker: Some(&buffer[index..index + 2 * marker.len_utf8()]),
-                        action: ParseAction::LastCommand,
-                        prefix: None,
-                    };
-                }
-                #[cfg(feature = "bashisms")]
-                Some(&x) if x == '$' => {
-                    return ParseResult {
-                        remainder: &buffer[0..index],
-                        index: Some(0),
-                        marker: Some(&buffer[index..index + 2]),
-                        action: ParseAction::LastToken,
-                        prefix: None,
-                    };
-                }
-                Some(&x) if x.is_ascii_digit() || x == '-' => {
-                    // `None` once the number no longer fits: no entry has
-                    // it, and a wrapped one would name another.
-                    let mut count: Option<usize> = Some(0);
-                    let mut size: usize = marker.len_utf8();
-                    let action = if x == '-' {
-                        size += 1;
-                        let _ = input.next();
-                        ParseAction::BackwardSearch
-                    } else {
-                        ParseAction::ForwardSearch
-                    };
-                    while let Some(&c) = input.peek() {
-                        if let Some(c) = c.to_digit(10) {
-                            let _ = input.next();
-                            count = count
-                                .and_then(|count| count.checked_mul(10))
-                                .and_then(|count| count.checked_add(c as usize));
-                            size += 1;
-                        } else {
-                            return ParseResult {
-                                remainder: &buffer[0..index],
-                                index: count,
-                                marker: Some(&buffer[index..index + size]),
-                                action,
-                                prefix: None,
-                            };
-                        }
-                    }
-                    return ParseResult {
-                        remainder: &buffer[0..index],
-                        index: count,
-                        marker: Some(&buffer[index..index + size]),
-                        action,
-                        prefix: None,
-                    };
-                }
-                #[cfg(feature = "bashisms")]
-                Some(&x) if x.is_ascii_alphabetic() => {
-                    return ParseResult {
-                        remainder: &buffer[0..index],
-                        index: Some(0),
-                        marker: Some(&buffer[index..index + marker.len_utf8()]),
-                        action: ParseAction::BackwardPrefixSearch,
-                        prefix: Some(&buffer[index + marker.len_utf8()..buffer.len()]),
-                    };
-                }
-                None => {
-                    return ParseResult {
-                        remainder: &buffer[0..index],
-                        index: Some(0),
-                        marker: Some(&buffer[index..buffer.len()]),
-                        action: ParseAction::ForwardSearch,
-                        prefix: Some(&buffer[index..buffer.len()]),
-                    };
-                }
-                _ => {}
-            }
+/// What a `marker` followed by `after` picks, and how many bytes of `after` say so: none for a
+/// marker that ends the text. `None` where the marker picks nothing.
+#[cfg_attr(not(feature = "bashisms"), allow(unused_variables))]
+pub(crate) fn pick_after(after: &str, marker: char) -> Option<(usize, Pick<'_>)> {
+    match after.chars().next() {
+        None => Some((0, Pick::First)),
+        #[cfg(feature = "bashisms")]
+        Some(next) if next == marker => Some((next.len_utf8(), Pick::Last)),
+        #[cfg(feature = "bashisms")]
+        Some('$') => Some((1, Pick::LastWord)),
+        #[cfg(feature = "bashisms")]
+        Some(next) if next.is_ascii_alphabetic() => Some((after.len(), Pick::Prefixed(after))),
+        Some(next) if next.is_ascii_digit() || next == '-' => {
+            let backward = usize::from(next == '-');
+            let digits = &after[backward..];
+            let digits = &digits[..digits.bytes().take_while(u8::is_ascii_digit).count()];
+            // A place past any there is picks nothing, however it is written.
+            let place = digits.bytes().fold(0usize, |place, digit| {
+                place
+                    .saturating_mul(10)
+                    .saturating_add(usize::from(digit - b'0'))
+            });
+            let place = match backward {
+                1 => Place::FromLast(place),
+                _ => Place::Numbered(place),
+            };
+            Some((backward + digits.len(), Pick::At(place)))
         }
-        index += char.len_utf8();
-    }
-
-    ParseResult {
-        remainder: buffer,
-        index: None,
-        marker: None,
-        action: ParseAction::ForwardSearch,
-        prefix: None,
+        Some(_) => None,
     }
 }
 
@@ -172,157 +136,51 @@ mod tests {
     use super::*;
     use rstest::rstest;
 
-    #[test]
-    fn parse_row_test() {
-        let input = "search:6";
-        let res = parse_selection_char(input, ':');
-
-        assert_eq!(res.remainder, "search");
-        assert_eq!(res.index, Some(6));
-        assert_eq!(res.marker, Some(":6"));
+    const fn numbered(number: usize) -> Pick<'static> {
+        Pick::At(Place::Numbered(number))
     }
 
-    #[cfg(feature = "bashisms")]
-    #[test]
-    fn handles_multi_byte_char_as_marker_and_number() {
-        let buffer = "searchは6";
-        let parse_result = parse_selection_char(buffer, 'は');
-
-        assert_eq!(parse_result.remainder, "search");
-        assert_eq!(parse_result.index, Some(6));
-        assert_eq!(parse_result.marker, Some("は6"));
-    }
-
-    #[cfg(feature = "bashisms")]
-    #[test]
-    fn handles_multi_byte_char_as_double_marker() {
-        let buffer = "Testはは";
-        let parse_result = parse_selection_char(buffer, 'は');
-
-        assert_eq!(parse_result.remainder, "Test");
-        assert_eq!(parse_result.index, Some(0));
-        assert_eq!(parse_result.marker, Some("はは"));
-        assert!(matches!(parse_result.action, ParseAction::LastCommand));
-    }
-
-    #[cfg(feature = "bashisms")]
-    #[test]
-    fn handles_multi_byte_char_as_remainder() {
-        let buffer = "Testは!!";
-        let parse_result = parse_selection_char(buffer, '!');
-
-        assert_eq!(parse_result.remainder, "Testは");
-        assert_eq!(parse_result.index, Some(0));
-        assert_eq!(parse_result.marker, Some("!!"));
-        assert!(matches!(parse_result.action, ParseAction::LastCommand));
-    }
-
-    #[cfg(feature = "bashisms")]
-    #[test]
-    fn parse_double_char() {
-        let input = "search!!";
-        let res = parse_selection_char(input, '!');
-
-        assert_eq!(res.remainder, "search");
-        assert_eq!(res.index, Some(0));
-        assert_eq!(res.marker, Some("!!"));
-        assert!(matches!(res.action, ParseAction::LastCommand));
-    }
-
-    #[cfg(feature = "bashisms")]
-    #[test]
-    fn parse_last_token() {
-        let input = "!$";
-        let res = parse_selection_char(input, '!');
-
-        assert_eq!(res.remainder, "");
-        assert_eq!(res.index, Some(0));
-        assert_eq!(res.marker, Some("!$"));
-        assert!(matches!(res.action, ParseAction::LastToken));
-    }
-
-    #[test]
-    fn parse_row_other_marker_test() {
-        let input = "search?9";
-        let res = parse_selection_char(input, '?');
-
-        assert_eq!(res.remainder, "search");
-        assert_eq!(res.index, Some(9));
-        assert_eq!(res.marker, Some("?9"));
-    }
-
-    #[test]
-    fn parse_row_double_test() {
-        let input = "ls | where:16";
-        let res = parse_selection_char(input, ':');
-
-        assert_eq!(res.remainder, "ls | where");
-        assert_eq!(res.index, Some(16));
-        assert_eq!(res.marker, Some(":16"));
-    }
-
-    #[test]
-    fn parse_row_empty_test() {
-        let input = ":10";
-        let res = parse_selection_char(input, ':');
-
-        assert_eq!(res.remainder, "");
-        assert_eq!(res.index, Some(10));
-        assert_eq!(res.marker, Some(":10"));
-    }
-
-    #[test]
-    fn parse_row_fake_indicator_test() {
-        let input = "let a: another :10";
-        let res = parse_selection_char(input, ':');
-
-        assert_eq!(res.remainder, "let a: another ");
-        assert_eq!(res.index, Some(10));
-        assert_eq!(res.marker, Some(":10"));
-    }
-
-    #[test]
-    fn parse_row_no_number_test() {
-        let input = "let a: another:";
-        let res = parse_selection_char(input, ':');
-
-        assert_eq!(res.remainder, "let a: another");
-        assert_eq!(res.index, Some(0));
-        assert_eq!(res.marker, Some(":"));
-    }
-
-    #[test]
-    fn parse_empty_buffer_test() {
-        let input = "";
-        let res = parse_selection_char(input, ':');
-
-        assert_eq!(res.remainder, "");
-        assert_eq!(res.index, None);
-        assert_eq!(res.marker, None);
-    }
-
-    #[test]
-    fn parse_negative_direction() {
-        let input = "!-2";
-        let res = parse_selection_char(input, '!');
-
-        assert_eq!(res.remainder, "");
-        assert_eq!(res.index, Some(2));
-        assert_eq!(res.marker, Some("!-2"));
-        assert!(matches!(res.action, ParseAction::BackwardSearch));
-    }
-
-    // A number past `usize` has no index, rather than one wrapped around to
-    // a small number that names something else.
     #[rstest]
-    #[case::ending_the_input("!99999999999999999999", "!99999999999999999999")]
-    #[case::before_more_text("!18446744073709551617 x", "!18446744073709551617")]
-    #[case::counting_back("!-99999999999999999999", "!-99999999999999999999")]
-    fn parse_number_too_large_has_no_index(#[case] input: &str, #[case] marker: &str) {
-        let res = parse_selection_char(input, '!');
+    #[case::a_row("search:6", ':', "search", Some((":6", numbered(6))))]
+    #[case::another_marker("search?9", '?', "search", Some(("?9", numbered(9))))]
+    #[case::after_a_pipe("ls | where:16", ':', "ls | where", Some((":16", numbered(16))))]
+    #[case::alone(":10", ':', "", Some((":10", numbered(10))))]
+    #[case::after_one_that_picks_nothing("let a: another :10", ':', "let a: another ", Some((":10", numbered(10))))]
+    #[case::at_the_end("let a: another:", ':', "let a: another", Some((":", Pick::First)))]
+    #[case::from_the_last("!-2", '!', "", Some(("!-2", Pick::At(Place::FromLast(2)))))]
+    #[case::past_any_place("!99999999999999999999999999", '!', "", Some(("!99999999999999999999999999", numbered(usize::MAX))))]
+    #[case::past_any_place_from_the_last("!-99999999999999999999", '!', "", Some(("!-99999999999999999999", Pick::At(Place::FromLast(usize::MAX)))))]
+    #[case::nothing("", ':', "", None)]
+    #[case::no_marker("search", ':', "search", None)]
+    #[cfg_attr(feature = "bashisms", case::the_last("search!!", '!', "search", Some(("!!", Pick::Last))))]
+    #[cfg_attr(feature = "bashisms", case::the_last_word("!$", '!', "", Some(("!$", Pick::LastWord))))]
+    #[cfg_attr(feature = "bashisms", case::by_its_start("ls !git st", '!', "ls ", Some(("!git st", Pick::Prefixed("git st")))))]
+    #[cfg_attr(feature = "bashisms", case::a_marker_of_several_bytes("searchは6", 'は', "search", Some(("は6", numbered(6)))))]
+    #[cfg_attr(feature = "bashisms", case::a_double_marker_of_several_bytes("Testはは", 'は', "Test", Some(("はは", Pick::Last))))]
+    #[cfg_attr(feature = "bashisms", case::the_last_word_after_a_marker_of_several_bytes("Testは$", 'は', "Test", Some(("は$", Pick::LastWord))))]
+    #[cfg_attr(feature = "bashisms", case::after_text_of_several_bytes("Testは!!", '!', "Testは", Some(("!!", Pick::Last))))]
+    #[rustfmt::skip]
+    fn a_marker_picks(
+        #[case] buffer: &str,
+        #[case] marker: char,
+        #[case] remainder: &str,
+        #[case] marked: Option<(&str, Pick)>,
+    ) {
+        assert_eq!(parse_selection_char(buffer, marker), Selection { remainder, marked });
+    }
 
-        assert_eq!(res.remainder, "");
-        assert_eq!(res.index, None);
-        assert_eq!(res.marker, Some(marker));
+    #[rstest]
+    #[case::the_first(Place::Numbered(0), Some(0))]
+    #[case::the_last_by_its_number(Place::Numbered(2), Some(2))]
+    #[case::past_the_last(Place::Numbered(3), None)]
+    #[case::the_last(Place::FromLast(1), Some(2))]
+    #[case::the_first_from_the_last(Place::FromLast(3), Some(0))]
+    #[case::before_the_first(Place::FromLast(4), None)]
+    #[case::after_the_last(Place::FromLast(0), None)]
+    fn a_place_is_an_index_in_a_list_that_has_it(
+        #[case] place: Place,
+        #[case] index: Option<usize>,
+    ) {
+        assert_eq!(place.index_in(3), index);
     }
 }
