@@ -8,11 +8,11 @@ use std::{
 
 use nu_ansi_term::{Color, Style};
 
-use crate::{enums::ReedlineRawEvent, external_printer::ExternalOutput, CursorConfig};
+use crate::{enums::ReedlineRawEvent, external_printer::ExternalOutput, CursorConfig, Wake};
 #[cfg(feature = "bashisms")]
 use crate::{
     history::SearchFilter,
-    menu_functions::{parse_selection_char, ParseAction},
+    utils::selection::{parse_selection_char, Pick, Place},
 };
 use {
     crate::{
@@ -34,6 +34,7 @@ use {
         result::{ReedlineError, ReedlineErrorVariants},
         terminal_extensions::{
             bracketed_paste::BracketedPasteGuard,
+            input,
             kitty::KittyProtocolGuard,
             raw_mode,
             semantic_prompt::{Osc133ClickEventsMarkers, SemanticPromptMarkers},
@@ -47,7 +48,6 @@ use {
     },
     crossterm::{
         cursor::SetCursorStyle,
-        event,
         event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
         terminal, QueueableCommand,
     },
@@ -278,9 +278,12 @@ pub struct Reedline {
     // `Signal::ExternalBreak` with the current buffer contents.
     break_signal: Option<Arc<AtomicBool>>,
 
-    // External repaint signal: when triggered, the prompt is re-evaluated
-    // and repainted in place while `read_line()` is running.
-    repaint_signal: Option<RepaintSignal>,
+    // Set by a `RepaintSignal`: the prompt is re-evaluated and repainted in
+    // place while `read_line()` is running.
+    repaint_requested: Arc<AtomicBool>,
+
+    // The handle other threads wake a waiting `read_line()` with.
+    wake: Wake,
 
     // Maximum time to block on input before yielding control for features that
     // require periodic processing (external printer, idle callback).
@@ -498,18 +501,28 @@ impl DeferredMenuCompletion {
 #[derive(Clone, Debug, Default)]
 pub struct RepaintSignal {
     flag: Arc<AtomicBool>,
+    wake: Wake,
 }
 
 impl RepaintSignal {
     /// Request that the prompt is re-evaluated and repainted in place.
+    ///
+    /// Wakes a `read_line` that waits for input, so the repaint happens now
+    /// rather than on the next key press.
     pub fn request_repaint(&self) {
         self.flag.store(true, Ordering::Relaxed);
+        self.wake.wake();
     }
+}
 
-    /// Consume a pending repaint request.
-    fn take(&self) -> bool {
-        self.flag.swap(false, Ordering::Relaxed)
-    }
+/// What the completers' background work asks of one pass of the input loop.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct BackgroundCompletions {
+    /// A completion finished: its results are to be shown.
+    ready: bool,
+    /// A completion is running that wakes nothing, so it is asked about again
+    /// after a poll interval.
+    polled: bool,
 }
 
 impl Drop for Reedline {
@@ -526,6 +539,20 @@ impl Drop for Reedline {
         // Calling `disable_raw_mode()` twice is fine with Linux
         let _ignore = terminal::disable_raw_mode();
     }
+}
+
+/// Whether `events` are many enough to be an unbracketed paste, which the
+/// streaming painter then reads on to its end. Resize and mouse events do not
+/// count: a flick of the wheel is no paste, nor are the resizes of a window
+/// being dragged, which wait on their own. A resize during a paste still
+/// leaves the paste's own events to count.
+fn looks_like_paste(events: &[Event]) -> bool {
+    events
+        .iter()
+        .filter(|event| !matches!(event, Event::Resize(_, _) | Event::Mouse(_)))
+        .take(EVENTS_THRESHOLD + 1)
+        .count()
+        > EVENTS_THRESHOLD
 }
 
 /// The char a key event contributes to a paste burst: a char press under the
@@ -631,7 +658,8 @@ impl Reedline {
             kitty_protocol: KittyProtocolGuard::default(),
             immediately_accept: false,
             break_signal: None,
-            repaint_signal: None,
+            repaint_requested: Arc::default(),
+            wake: Wake::default(),
             poll_interval: DEFAULT_POLL_INTERVAL,
             external_printer: None,
             idle_callback: None,
@@ -1213,10 +1241,23 @@ impl Reedline {
     /// the prompt from another thread while [`Reedline::read_line()`] is
     /// running, avoiding interfering with current line edit.
     pub fn repaint_signal(&mut self) -> RepaintSignal {
-        // The handle is created lazily on the first call; subsequent calls return clones
-        self.repaint_signal
-            .get_or_insert_with(RepaintSignal::default)
-            .clone()
+        RepaintSignal {
+            flag: Arc::clone(&self.repaint_requested),
+            wake: self.wake.clone(),
+        }
+    }
+
+    /// Returns a [`Wake`] handle that wakes a [`Reedline::read_line`] waiting for
+    /// input from another thread.
+    ///
+    /// Whatever works in the background for the editor takes a clone when it is
+    /// made, as a completer that answers [`CompletionStatus::WillWake`] and an
+    /// [`ExternalPrinter`](crate::ExternalPrinter) made
+    /// [`with_wake`](crate::ExternalPrinter::with_wake) do, and wakes the
+    /// editor when it has something for it. The editor then sleeps while it
+    /// waits instead of checking on a timer.
+    pub fn wake(&self) -> Wake {
+        self.wake.clone()
     }
 
     /// Get a [`TerminalTakenSignal`] for the host's completers to mark when they take the
@@ -1376,8 +1417,13 @@ impl Reedline {
 
         self.bracketed_paste.exit();
         self.kitty_protocol.exit();
-        terminal::disable_raw_mode()?;
-        result
+        // The read's own error is the one to report. On a terminal that went
+        // away the mode cannot be put back either, and that failure would
+        // replace the reason.
+        let restored = terminal::disable_raw_mode();
+        let signal = result?;
+        restored?;
+        Ok(signal)
     }
 
     /// Returns the current insertion point of the input buffer.
@@ -1417,20 +1463,18 @@ impl Reedline {
     /// Consume a pending external repaint request, returning whether one was
     /// pending. Any number of requests since the last check collapse into one.
     fn take_repaint_request(&self) -> bool {
-        self.repaint_signal
-            .as_ref()
-            .is_some_and(RepaintSignal::take)
+        self.repaint_requested.swap(false, Ordering::Relaxed)
     }
 
-    /// Whether the input loop must poll with a timeout instead of blocking
-    /// indefinitely, so external triggers (break signal, repaint signal,
-    /// external printer, idle callback) are noticed while waiting for input.
+    /// Whether the input loop must poll with a timeout instead of sleeping
+    /// until something wakes it. Only the triggers that cannot wake it need
+    /// that: an idle callback, which is periodic by definition, a break flag,
+    /// and an external output that does not wake the editor, for as long as it
+    /// says text can still arrive. A [`Wake`] handle given out, as a repaint
+    /// handle holds, needs it only where nothing can wake the wait.
     fn input_needs_polling(&self) -> bool {
         self.break_signal.is_some()
-            || self
-                .repaint_signal
-                .as_ref()
-                .is_some_and(|sig| Arc::strong_count(&sig.flag) > 1)
+            || (self.wake.is_shared() && !input::wakes())
             || self
                 .external_printer
                 .as_ref()
@@ -1466,6 +1510,7 @@ impl Reedline {
     /// Helper implementing the logic for [`Reedline::read_line()`] to be wrapped
     /// in a `raw_mode` context.
     fn read_line_helper(&mut self, prompt: &dyn Prompt) -> Result<Signal> {
+        input::ensure_tty_alive()?;
         let suspended_state = self.begin_read();
         self.painter
             .initialize_prompt_position(suspended_state.as_ref())?;
@@ -1492,12 +1537,12 @@ impl Reedline {
                 }
             }
 
-            // Decide whether to poll before taking the repaint request. Nothing
-            // wakes a blocked read, so a request must not land between the take
-            // and the block. A handle count of 1 means every outside handle was
-            // dropped before this read, so none can request after the take. A
-            // higher count makes the loop poll and catch a later request on the
-            // next pass.
+            // Decide whether to poll before taking the repaint request. A
+            // request that lands after the take wakes the wait below, where a
+            // wake can end it. Where none can, the read blocks only once every
+            // outside handle was dropped before this read, so none can request
+            // after the take; while one is alive the loop polls and catches a
+            // later request on the next pass.
             let needs_polling = self.input_needs_polling();
             // `Arc::strong_count` is a relaxed load and dropping an `Arc` is a
             // release decrement, so this fence makes a dropped handle's
@@ -1516,33 +1561,36 @@ impl Reedline {
                 }
             }
 
-            // A completion still in flight also forces polling, on top of
-            // `needs_polling`, so its result is picked up without a key press.
-            let status = self.completer.poll_completion();
-            // Anything BUT idle means work is in flight. We need to keep polling.
-            let completer_pending = status != CompletionStatus::Idle;
+            // A completion still in flight forces polling only when its
+            // completer (engine or active `WithCompleter` menu) does not wake
+            // the editor itself.
+            let completions = self.poll_completers();
 
-            if status == CompletionStatus::Ready {
+            if completions.ready {
                 self.settle_completions(prompt)?;
             }
 
             let mut events: Vec<Event> = vec![];
 
             if !self.immediately_accept {
-                if needs_polling || completer_pending {
-                    if event::poll(self.poll_interval)? {
-                        events.push(crossterm::event::read()?);
+                if needs_polling || completions.polled {
+                    if input::poll(self.poll_interval)? {
+                        events.push(input::read()?);
                     }
                 } else {
-                    // Block until we receive an event
-                    events.push(crossterm::event::read()?);
+                    // Sleep until the terminal has an event or something woke
+                    // the editor, which the top of the loop then looks at.
+                    match input::wait(&self.wake)? {
+                        Some(event) => events.push(event),
+                        None => continue,
+                    }
                 }
 
                 // Receive all events in the queue without blocking. Will stop when
                 // a line of input is completed.
-                while !Self::line_input_completed(&events) && event::poll(Duration::from_millis(0))?
+                while !Self::line_input_completed(&events) && input::poll(Duration::from_millis(0))?
                 {
-                    events.push(crossterm::event::read()?);
+                    events.push(input::read()?);
                 }
 
                 // Wait for the rest of a paste or resize before painting. The
@@ -1551,11 +1599,11 @@ impl Reedline {
                 // resize still waits for both painters, since a resize can
                 // query the cursor (always for the streaming painter, for the
                 // frame painter when no painted frame is left to follow).
-                let paste_wait = !self.painter.paints_frames() && events.len() > EVENTS_THRESHOLD;
+                let paste_wait = !self.painter.paints_frames() && looks_like_paste(&events);
                 let resize_wait = events.iter().any(|e| matches!(e, Event::Resize(_, _)));
                 if paste_wait || resize_wait {
-                    while !Self::line_input_completed(&events) && event::poll(POLL_WAIT)? {
-                        events.push(crossterm::event::read()?);
+                    while !Self::line_input_completed(&events) && input::poll(POLL_WAIT)? {
+                        events.push(input::read()?);
                     }
                 }
 
@@ -1572,8 +1620,8 @@ impl Reedline {
                     }
                     if hook.is_burst_active() {
                         loop {
-                            if event::poll(hook.poll_timeout())? {
-                                let event = crossterm::event::read()?;
+                            if input::poll(hook.poll_timeout())? {
+                                let event = input::read()?;
                                 if let Some(c) = burst_char(&event) {
                                     hook.on_char(c);
                                 }
@@ -1700,6 +1748,23 @@ impl Reedline {
         self.repaint(prompt)
     }
 
+    /// Poll the engine completer and the completer of every
+    /// [`ReedlineMenu::WithCompleter`] menu.
+    fn poll_completers(&mut self) -> BackgroundCompletions {
+        let menu_completers = self.menus.iter_mut().filter_map(|menu| match menu {
+            ReedlineMenu::WithCompleter { completer, .. } => Some(completer.poll_completion()),
+            _ => None,
+        });
+        std::iter::once(self.completer.poll_completion())
+            .chain(menu_completers)
+            .fold(BackgroundCompletions::default(), |all, status| {
+                BackgroundCompletions {
+                    ready: all.ready || status == CompletionStatus::Ready,
+                    polled: all.polled || status == CompletionStatus::Pending,
+                }
+            })
+    }
+
     /// The completion an opening menu applies to the line: a lone suggestion is accepted
     /// outright, otherwise the prefix the suggestions share is spliced in. Returns whether
     /// the caller should accept that lone suggestion.
@@ -1746,7 +1811,9 @@ impl Reedline {
     ) -> Result<ControlFlow<Signal>> {
         // Convert `Event` into `ReedlineEvent`. Also, fuse consecutive
         // `ReedlineEvent::EditCommand` into one. Also, if there're multiple
-        // `ReedlineEvent::Resize`, only keep the last one.
+        // `ReedlineEvent::Resize`, only keep one, at the place of the first and with the size of
+        // the last: events after it see the screen as resized, and none is judged by a layout
+        // that is gone.
         let mut reedline_events: Vec<ReedlineEvent> = vec![];
         // A detected paste burst is handled as ONE unit, bypassing the per-event
         // parse below. Routing each pasted char through `parse_event` is fragile:
@@ -1767,7 +1834,8 @@ impl Reedline {
             .is_some_and(|h| h.is_burst_active());
         // A resize is kept whichever arm parses the batch: the burst drain
         // pushes every event it reads, so a resize arriving mid-paste lands in
-        // the burst batch too and must not be swallowed there.
+        // the burst batch too and must not be swallowed there. A burst only
+        // inserts text, so its resize follows the insert.
         let mut resize = None;
         if burst_batch {
             let mut coalesced = String::new();
@@ -1816,6 +1884,8 @@ impl Reedline {
             }
         } else {
             let mut edits = vec![];
+            // Where the batch's resize is among `reedline_events`, once there is one.
+            let mut resize_at: Option<usize> = None;
             for event in events {
                 // Reclassify a newline key (bare `Enter`, or `Ctrl-J` for a raw
                 // LF) that the oracle judges paste-embedded into a newline even
@@ -1834,7 +1904,18 @@ impl Reedline {
                 if let Ok(event) = ReedlineRawEvent::try_from(event) {
                     match self.edit_mode.parse_event(event) {
                         ReedlineEvent::Edit(edit) => edits.extend(edit),
-                        ReedlineEvent::Resize(x, y) => resize = Some((x, y)),
+                        ReedlineEvent::Resize(x, y) => match resize_at {
+                            // Later sizes replace the first, which keeps its place.
+                            Some(at) => reedline_events[at] = ReedlineEvent::Resize(x, y),
+                            None => {
+                                if !edits.is_empty() {
+                                    reedline_events
+                                        .push(ReedlineEvent::Edit(std::mem::take(&mut edits)));
+                                }
+                                resize_at = Some(reedline_events.len());
+                                reedline_events.push(ReedlineEvent::Resize(x, y));
+                            }
+                        },
                         event => {
                             if !edits.is_empty() {
                                 reedline_events
@@ -3238,164 +3319,85 @@ impl Reedline {
     }
 
     #[cfg(feature = "bashisms")]
-    /// Parses the ! command to replace entries from the history
+    /// The edit that puts in place of a `!` designator at the end of the line what it picks
+    /// from the history: `!!`, `!$`, `!3`, `!-2`, `!git`.
     fn parse_bang_command(&mut self) -> Option<ReedlineEvent> {
         let buffer = self.editor.get_buffer();
         let parsed = parse_selection_char(buffer, '!');
-        let parsed_prefix = parsed.prefix.unwrap_or_default().to_string();
-        let parsed_marker = parsed.marker.unwrap_or_default().to_string();
-
-        if let Some(last) = parsed.remainder.chars().last() {
-            if last != ' ' {
-                return None;
-            }
-        }
-
-        if !self.highlighter.should_expand_abbr(
-            buffer,
-            parsed.remainder.len(),
-            AbbrExpandContext::BangExpansion,
-        ) {
+        let (marker, pick) = parsed.marked?;
+        // A designator is a word of its own.
+        if parsed
+            .remainder
+            .chars()
+            .last()
+            .is_some_and(|last| last != ' ')
+            || !self.highlighter.should_expand_abbr(
+                buffer,
+                parsed.remainder.len(),
+                AbbrExpandContext::BangExpansion,
+            )
+        {
             return None;
         }
 
-        let history_result = parsed
-            .index
-            .zip(parsed.marker)
-            .and_then(|(index, indicator)| match parsed.action {
-                ParseAction::LastCommand => self
-                    .history
-                    .search(SearchQuery {
-                        direction: SearchDirection::Backward,
-                        start_time: None,
-                        end_time: None,
-                        start_id: None,
-                        end_id: None,
-                        limit: Some(1), // fetch the latest one entries
-                        filter: SearchFilter::anything(self.get_history_session_id()),
-                    })
-                    .unwrap_or_else(|_| Vec::new())
-                    .get(index.saturating_sub(1))
-                    .map(|history| {
-                        (
-                            parsed.remainder.len(),
-                            indicator.len(),
-                            history.command_line.clone(),
-                        )
-                    }),
-                ParseAction::BackwardSearch => self
-                    .history
-                    .search(SearchQuery {
-                        direction: SearchDirection::Backward,
-                        start_time: None,
-                        end_time: None,
-                        start_id: None,
-                        end_id: None,
-                        limit: Some(index as i64), // fetch the latest n entries
-                        filter: SearchFilter::anything(self.get_history_session_id()),
-                    })
-                    .unwrap_or_else(|_| Vec::new())
-                    .get(index.saturating_sub(1))
-                    .map(|history| {
-                        (
-                            parsed.remainder.len(),
-                            indicator.len(),
-                            history.command_line.clone(),
-                        )
-                    }),
-                ParseAction::BackwardPrefixSearch => {
-                    let history_search_by_session = self
-                        .history
-                        .search(SearchQuery::last_with_prefix_and_cwd(
-                            parsed.prefix.unwrap_or_default().to_string(),
-                            self.cwd.clone().unwrap_or_else(|| {
-                                std::env::current_dir()
-                                    .unwrap_or_default()
-                                    .to_string_lossy()
-                                    .to_string()
-                            }),
-                            self.get_history_session_id(),
-                        ))
-                        .unwrap_or_else(|_| Vec::new())
-                        .get(index.saturating_sub(1))
-                        .map(|history| {
-                            (
-                                parsed.remainder.len(),
-                                parsed_prefix.len() + parsed_marker.len(),
-                                history.command_line.clone(),
-                            )
-                        });
-                    // If we don't find any history searching by session id, then let's
-                    // search everything, otherwise use the result from the session search
-                    if history_search_by_session.is_none() {
-                        self.history
-                            .search(SearchQuery::last_with_prefix(
-                                parsed_prefix.clone(),
-                                self.get_history_session_id(),
-                            ))
-                            .unwrap_or_else(|_| Vec::new())
-                            .get(index.saturating_sub(1))
-                            .map(|history| {
-                                (
-                                    parsed.remainder.len(),
-                                    parsed_prefix.len() + parsed_marker.len(),
-                                    history.command_line.clone(),
-                                )
-                            })
-                    } else {
-                        history_search_by_session
-                    }
-                }
-                ParseAction::ForwardSearch => {
-                    // An explicit ID is read off a listing, which shows every
-                    // session, so it is loaded from whichever session it is
-                    // in. The bare `!` has none and recalls the oldest entry
-                    // the session sees, as the relative forms keep to it.
-                    let entry = if indicator == "!" {
-                        self.history
-                            .search(SearchQuery {
-                                direction: SearchDirection::Forward,
-                                start_time: None,
-                                end_time: None,
-                                start_id: None,
-                                end_id: None,
-                                limit: Some(1),
-                                filter: SearchFilter::anything(self.get_history_session_id()),
-                            })
-                            .ok()?
-                            .into_iter()
-                            .next()?
-                    } else {
-                        let id = HistoryItemId::new(i64::try_from(index).ok()?);
-                        self.history.load(id).ok()?
-                    };
-                    Some((parsed.remainder.len(), indicator.len(), entry.command_line))
-                }
-                ParseAction::LastToken => self
-                    .history
-                    .search(SearchQuery::last_with_search(SearchFilter::anything(
-                        self.get_history_session_id(),
-                    )))
-                    .unwrap_or_else(|_| Vec::new())
-                    .first()
-                    //BUGBUG: This returns the wrong results with paths with spaces in them
-                    .and_then(|history| history.command_line.split_whitespace().next_back())
-                    .map(|token| (parsed.remainder.len(), indicator.len(), token.to_string())),
-            });
-
-        if let Some((start, size, history)) = history_result {
-            let edits = vec![
-                EditCommand::MoveToPosition {
-                    position: start,
-                    select: false,
-                },
-                EditCommand::ReplaceChars(size, history),
-            ];
-
-            Some(ReedlineEvent::Edit(edits))
-        } else {
-            None
-        }
+        let session = self.get_history_session_id();
+        let search = |query| self.history.search(query).unwrap_or_default();
+        // A place past any a history has picks nothing.
+        let counted = |direction, count: usize| {
+            Some(SearchQuery {
+                limit: Some(i64::try_from(count).ok()?),
+                ..SearchQuery::everything(direction, session)
+            })
+        };
+        let line = |item: HistoryItem| item.command_line;
+        let picked = match pick {
+            Pick::Last => search(counted(SearchDirection::Backward, 1)?)
+                .into_iter()
+                .next()
+                .map(line),
+            Pick::At(Place::FromLast(count)) => search(counted(SearchDirection::Backward, count)?)
+                .into_iter()
+                .nth(count.checked_sub(1)?)
+                .map(line),
+            // An item ID is read off a listing, which shows every session, so it is loaded
+            // from whichever session holds it.
+            Pick::At(Place::Numbered(id)) => {
+                let id = HistoryItemId::new(i64::try_from(id).ok()?);
+                self.history.load(id).ok().map(line)
+            }
+            // The bare marker has no ID, and recalls the oldest entry the session sees, as the
+            // relative forms keep to it.
+            Pick::First => search(counted(SearchDirection::Forward, 1)?)
+                .into_iter()
+                .next()
+                .map(line),
+            //BUGBUG: This returns the wrong results with paths with spaces in them
+            Pick::LastWord => search(SearchQuery::last_with_search(SearchFilter::anything(
+                session,
+            )))
+            .first()
+            .and_then(|item| item.command_line.split_whitespace().next_back())
+            .map(str::to_owned),
+            // What was run here comes first, and then what was run anywhere.
+            Pick::Prefixed(prefix) => {
+                let cwd = self.cwd.clone().unwrap_or_else(|| {
+                    let cwd = std::env::current_dir().unwrap_or_default();
+                    cwd.to_string_lossy().to_string()
+                });
+                let here = SearchQuery::last_with_prefix_and_cwd(prefix.to_owned(), cwd, session);
+                let anywhere = SearchQuery::last_with_prefix(prefix.to_owned(), session);
+                (search(here).into_iter().next())
+                    .or_else(|| search(anywhere).into_iter().next())
+                    .map(line)
+            }
+        }?;
+        Some(ReedlineEvent::Edit(vec![
+            EditCommand::MoveToPosition {
+                position: parsed.remainder.len(),
+                select: false,
+            },
+            EditCommand::ReplaceChars(marker.len(), picked),
+        ]))
     }
 
     fn open_editor(&mut self) -> Result<()> {
@@ -3817,7 +3819,10 @@ impl Reedline {
 
     /// Adds an external printer
     ///
-    /// While [`read_line`](Self::read_line) waits for input it checks the
+    /// A printer that wakes the editor, as an [`ExternalPrinter`](crate::ExternalPrinter)
+    /// made [`with_wake`](crate::ExternalPrinter::with_wake) does, has its text printed
+    /// as soon as it arrives. While
+    /// [`read_line`](Self::read_line) waits for input it checks any other
     /// printer for text every [poll interval](Self::with_poll_interval), for as
     /// long as [`ExternalOutput::needs_polling`] returns `true`.
     pub fn with_external_printer(mut self, printer: impl ExternalOutput + 'static) -> Self {
@@ -4103,7 +4108,10 @@ mod tests {
     }
 
     fn drive(rl: &mut Reedline, keys: &[KeyEvent]) {
-        let prompt = DefaultPrompt::default();
+        let prompt = DefaultPrompt::new(
+            crate::DefaultPromptSegment::Basic("prompt".into()),
+            crate::DefaultPromptSegment::Empty,
+        );
         let events = keys.iter().copied().map(Event::Key).collect();
         let _ = rl.process_input_batch(&prompt, events).expect("batch ok");
     }
@@ -7336,18 +7344,23 @@ mod tests {
     }
 
     #[test]
-    fn repaint_signal_switches_input_loop_to_polling() {
+    fn a_repaint_request_wakes_the_loop_which_polls_only_where_nothing_can() {
         let mut reedline = Reedline::create();
         assert!(
             !reedline.input_needs_polling(),
             "without external triggers the loop should block on input"
         );
 
-        let _signal = reedline.repaint_signal();
-        assert!(
+        let signal = reedline.repaint_signal();
+        assert_eq!(
             reedline.input_needs_polling(),
-            "a repaint handle must switch the loop to polling so requests are noticed"
+            !input::wakes(),
+            "a repaint handle wakes the loop, which can then still sleep on input"
         );
+        assert!(!reedline.wake.take_woken());
+        signal.request_repaint();
+        assert!(reedline.wake.take_woken());
+        assert!(reedline.take_repaint_request());
     }
 
     /// An external printer whose `needs_polling` answer the test sets.
@@ -7380,23 +7393,70 @@ mod tests {
         );
     }
 
+    /// A completer that answers `status` while its work runs.
+    struct Background(CompletionStatus);
+
+    impl Completer for Background {
+        fn complete(&mut self, _line: &str, _pos: usize) -> crate::CompletionResult {
+            crate::CompletionResult::Pending
+        }
+        fn poll_completion(&mut self) -> CompletionStatus {
+            self.0
+        }
+    }
+
+    /// Only a completion that wakes nothing has the loop ask again on a timer.
+    #[rstest]
+    #[case::wakes_the_editor(CompletionStatus::WillWake, false)]
+    #[case::wakes_nothing(CompletionStatus::Pending, true)]
+    #[case::idle(CompletionStatus::Idle, false)]
+    fn a_running_completion_is_polled_unless_it_wakes_the_editor(
+        #[case] status: CompletionStatus,
+        #[case] polled: bool,
+    ) {
+        let mut engine = Reedline::create().with_completer(Box::new(Background(status)));
+        let menu_only = Reedline::create().with_menu(ReedlineMenu::WithCompleter {
+            menu: Box::new(ColumnarMenu::default().with_name("m")),
+            completer: Box::new(Background(status)),
+        });
+        for mut reedline in [
+            std::mem::replace(&mut engine, Reedline::create()),
+            menu_only,
+        ] {
+            assert_eq!(
+                reedline.poll_completers(),
+                BackgroundCompletions {
+                    ready: false,
+                    polled
+                }
+            );
+        }
+    }
+
+    /// A printer with the editor's wake has the loop sleep where a wake ends the sleep; one
+    /// without is polled.
     #[test]
-    fn channel_printer_keeps_polling() {
-        let reedline =
+    fn a_printer_is_polled_unless_it_wakes_the_editor() {
+        let reedline = Reedline::create();
+        let printer = crate::ExternalPrinter::<String>::default().with_wake(reedline.wake());
+        let sender = printer.sender();
+        let reedline = reedline.with_external_printer(printer);
+        assert_eq!(reedline.input_needs_polling(), !input::wakes());
+        sender.send("line".into()).unwrap();
+        assert!(reedline.wake.take_woken());
+
+        let polled =
             Reedline::create().with_external_printer(crate::ExternalPrinter::<String>::default());
-        assert!(
-            reedline.input_needs_polling(),
-            "a printer without its own answer must keep the loop polling"
-        );
+        assert!(polled.input_needs_polling());
     }
 
     #[test]
     fn request_survives_the_last_handle_being_dropped() {
         // The input loop reads the handle count, then takes the request, then
-        // blocks if the count was 1. This checks the state that order relies
-        // on: once the last handle has requested a repaint and dropped, the
-        // loop chooses to block and the request is still there to take. It
-        // does not drive the loop or exercise the race itself.
+        // sleeps or blocks if the count was 1. This checks the state that order
+        // relies on: once the last handle has requested a repaint and dropped,
+        // the loop chooses to wait and the request, and its wake, are still
+        // there to take. It does not drive the loop or exercise the race itself.
         let mut reedline = Reedline::create();
         let signal = reedline.repaint_signal();
 
@@ -7407,6 +7467,7 @@ mod tests {
         assert!(!reedline.input_needs_polling());
         assert!(reedline.take_repaint_request());
         assert!(!reedline.take_repaint_request());
+        assert!(reedline.wake.take_woken());
     }
 
     #[test]
@@ -7925,6 +7986,34 @@ mod tests {
             }
             assert_eq!(reedline.editor.get_buffer(), expected, "{input}");
         }
+    }
+
+    /// The entry a designator picks by its number, which counts from `1`, or counted back from
+    /// the last, and none for one the history does not have, however large.
+    #[rstest]
+    #[case::the_first("!1", Some("first"))]
+    #[case::the_last_from_the_first("!3", Some("third"))]
+    #[case::before_the_first_number("!0", None)]
+    #[case::past_the_last("!4", None)]
+    #[case::past_any_place("!99999999999999999999999", None)]
+    #[case::the_last_from_the_last("!-1", Some("third"))]
+    #[case::the_first_from_the_last("!-3", Some("first"))]
+    #[case::before_the_first("!-4", None)]
+    #[case::the_last("!!", Some("third"))]
+    #[cfg(feature = "bashisms")]
+    fn a_designator_picks_by_its_place(#[case] buffer: &str, #[case] picked: Option<&str>) {
+        let mut reedline = reedline_with_history_default(&["first", "second", "third"]);
+        set_buffer_at_end(&mut reedline, buffer);
+        let replaced = match reedline.parse_bang_command() {
+            Some(ReedlineEvent::Edit(commands)) => {
+                commands.into_iter().find_map(|command| match command {
+                    EditCommand::ReplaceChars(_, text) => Some(text),
+                    _ => None,
+                })
+            }
+            _ => None,
+        };
+        assert_eq!(replaced.as_deref(), picked);
     }
 
     #[rstest]
@@ -10676,9 +10765,17 @@ mod tests {
         (rl, asked)
     }
 
+    /// Fixed short prompt so status-line row budgets do not depend on `$PWD`.
+    fn status_prompt() -> DefaultPrompt {
+        DefaultPrompt::new(
+            crate::DefaultPromptSegment::Basic("prompt".into()),
+            crate::DefaultPromptSegment::Empty,
+        )
+    }
+
     /// What one repaint writes to an 80-column terminal `height` rows tall.
     fn repaint_output_on(rl: &mut Reedline, height: u16) -> String {
-        repaint_output_with(rl, &DefaultPrompt::default(), height)
+        repaint_output_with(rl, &status_prompt(), height)
     }
 
     /// [`repaint_output_on`] with `prompt` in place of the default one.
@@ -10750,7 +10847,7 @@ mod tests {
                 ColumnarMenu::default().with_name("completion_menu"),
             )));
         rl.handle_event(
-            &DefaultPrompt::default(),
+            &status_prompt(),
             ReedlineEvent::Menu("completion_menu".to_string()),
         )
         .expect("menu opens");
@@ -10777,7 +10874,7 @@ mod tests {
                 ColumnarMenu::default().with_name("completion_menu"),
             )));
         rl.handle_event(
-            &DefaultPrompt::default(),
+            &status_prompt(),
             ReedlineEvent::Menu("completion_menu".to_string()),
         )
         .expect("menu opens");
@@ -11063,7 +11160,7 @@ mod tests {
 
     /// A [`FooterPrompt`] with [`FOOTER_TEXT`] as its footer.
     fn footer_prompt() -> FooterPrompt {
-        FooterPrompt(DefaultPrompt::default(), FOOTER_TEXT)
+        FooterPrompt(status_prompt(), FOOTER_TEXT)
     }
 
     /// Whether the status line, the last menu entry and the footer's last
@@ -11080,7 +11177,7 @@ mod tests {
             .with_ansi_colors(false)
             .with_completer(Box::new(DefaultCompleter::new(words)))
             .with_menu(menu);
-        let prompt = FooterPrompt(DefaultPrompt::default(), footer);
+        let prompt = FooterPrompt(status_prompt(), footer);
         rl.handle_event(&prompt, ReedlineEvent::Menu("completion_menu".to_string()))
             .expect("menu opens");
 
@@ -11146,7 +11243,7 @@ mod tests {
     #[test]
     fn footer_is_asked_with_the_screen_width() {
         let (mut rl, _) = engine_with_status_line();
-        let prompt = FooterPrompt(DefaultPrompt::default(), "width={width}");
+        let prompt = FooterPrompt(status_prompt(), "width={width}");
 
         let output = repaint_output_with(&mut rl, &prompt, 10);
 
@@ -11217,7 +11314,7 @@ mod tests {
     #[case::with_a_footer("foot1\nfoot2")]
     fn typing_under_a_status_line_draws_in_place(#[case] footer: &'static str) {
         let (mut rl, _) = engine_with_status_line();
-        let prompt = FooterPrompt(DefaultPrompt::default(), footer);
+        let prompt = FooterPrompt(status_prompt(), footer);
         repaint_output_with(&mut rl, &prompt, 10);
         let start = rl.painter.captured_for_test().len();
 
@@ -11271,5 +11368,125 @@ mod tests {
         let _file = EditorFile::create(&path, "buffer").unwrap();
         assert!(!fs::symlink_metadata(&path).unwrap().is_symlink());
         assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
+    }
+
+    /// Only a batch of many input events reads on for the rest of a paste. A
+    /// resize used to count as one by itself, which held every redraw it asked
+    /// for back by the paste wait.
+    #[rstest]
+    #[case::a_resize_alone(vec![Event::Resize(80, 24)], false)]
+    #[case::resizes_only(vec![Event::Resize(80, 24); EVENTS_THRESHOLD + 5], false)]
+    #[case::a_few_keys_and_a_resize(
+        vec![Event::Key(ch('a')), Event::Resize(80, 24), Event::Key(ch('b'))],
+        false
+    )]
+    #[case::a_paste(vec![Event::Key(ch('a')); EVENTS_THRESHOLD + 1], true)]
+    #[case::just_short_of_a_paste(vec![Event::Key(ch('a')); EVENTS_THRESHOLD], false)]
+    fn only_many_input_events_look_like_a_paste(#[case] events: Vec<Event>, #[case] paste: bool) {
+        assert_eq!(looks_like_paste(&events), paste);
+    }
+
+    #[test]
+    fn a_resize_during_a_paste_still_reads_on() {
+        let mut events = vec![Event::Key(ch('a')); EVENTS_THRESHOLD + 1];
+        events.insert(3, Event::Resize(100, 30));
+        assert!(looks_like_paste(&events));
+    }
+
+    /// A click that comes after a resize in the same batch was made on the
+    /// resized screen. It used to be handled before the resize, against the
+    /// layout of the last paint, and moved the cursor to wherever that layout
+    /// had put the clicked cell. Handled in order, the resize drops that layout
+    /// first and the click is not trusted.
+    #[test]
+    fn a_click_after_a_resize_in_the_same_batch_is_not_mapped_by_the_old_layout() {
+        let mut reedline = Reedline::create().with_mouse_click(MouseClickMode::Enabled);
+        reedline.painter.force_prompt_anchored_for_test(0);
+        reedline
+            .editor
+            .set_buffer("hello".to_string(), UndoBehavior::CreateUndoPoint);
+        reedline.last_render_snapshot = Some(RenderSnapshot {
+            screen_width: 20,
+            screen_height: 10,
+            prompt_start_row: 0,
+            prompt_height: 1,
+            large_buffer: false,
+            prompt_str_left: "".to_string(),
+            prompt_indicator: "".to_string(),
+            before_cursor: "hello".to_string(),
+            after_cursor: "".to_string(),
+            first_buffer_col: 0,
+            menu_active: false,
+            menu_start_row: None,
+            status_start_row: None,
+            large_buffer_extra_rows_after_prompt: None,
+            large_buffer_offset: None,
+            right_prompt: None,
+        });
+        let click = Event::Mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 1,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+
+        let _ = reedline
+            .process_input_batch(
+                &DefaultPrompt::default(),
+                vec![Event::Resize(30, 10), click, Event::Resize(40, 10)],
+            )
+            .unwrap();
+
+        assert_eq!(reedline.current_insertion_point(), 5);
+        assert_eq!(reedline.painter.screen_width(), 40);
+    }
+
+    /// A menu's own completer is polled as the engine's is, and what it finished is settled
+    /// into the menu.
+    #[test]
+    fn a_menu_completer_that_finished_in_the_background_settles_into_its_menu() {
+        struct SecondAnswer(usize);
+        impl Completer for SecondAnswer {
+            fn complete(&mut self, _line: &str, pos: usize) -> CompletionResult {
+                self.0 += 1;
+                if self.0 == 1 {
+                    return CompletionResult::Pending;
+                }
+                CompletionResult::fresh(vec![Suggestion {
+                    value: "settled-item".into(),
+                    span: Span::new(0, pos),
+                    ..Suggestion::default()
+                }])
+            }
+            fn poll_completion(&mut self) -> CompletionStatus {
+                if self.0 == 1 {
+                    CompletionStatus::Ready
+                } else {
+                    CompletionStatus::Idle
+                }
+            }
+        }
+
+        let prompt = status_prompt();
+        let mut rl = Reedline::create()
+            .with_ansi_colors(false)
+            .with_quick_completions(true)
+            .with_partial_completions(false)
+            .with_menu(ReedlineMenu::WithCompleter {
+                menu: Box::new(ColumnarMenu::default().with_name("custom_menu")),
+                completer: Box::new(SecondAnswer(0)),
+            });
+        rl.painter = Painter::new(W::screen(50, 12));
+        rl.painter.handle_resize(50, 12);
+        rl.painter.force_prompt_anchored_for_test(0);
+        rl.run_edit_commands(&[EditCommand::InsertString("se".into())]);
+
+        rl.handle_event(&prompt, ReedlineEvent::Menu("custom_menu".into()))
+            .unwrap();
+        assert_eq!(rl.current_buffer_contents(), "se");
+
+        assert!(rl.poll_completers().ready);
+        rl.settle_completions(&prompt).unwrap();
+        assert_eq!(rl.current_buffer_contents(), "settled-item");
     }
 }

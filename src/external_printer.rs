@@ -5,10 +5,14 @@
 //! ``` shell
 //! cargo run --example external_printer
 //! ```
+use crate::Wake;
 use std::{
     fmt::Display,
     io,
-    sync::mpsc::{sync_channel, Receiver, SendError, SyncSender},
+    sync::{
+        mpsc::{sync_channel, Receiver, SendError, SyncSender, TrySendError},
+        Arc, OnceLock,
+    },
 };
 
 pub const EXTERNAL_PRINTER_DEFAULT_CAPACITY: usize = 20;
@@ -21,8 +25,52 @@ pub struct ExternalPrinter<T>
 where
     T: Display,
 {
-    sender: SyncSender<T>,
+    sender: PrinterSender<T>,
     receiver: Receiver<T>,
+}
+
+/// Sends lines to an [`ExternalPrinter`] from any thread.
+///
+/// The sender of a printer made [`with_wake`](ExternalPrinter::with_wake)
+/// wakes the editor for each line, which prints it at once instead of at its
+/// next check.
+#[derive(Debug)]
+pub struct PrinterSender<T> {
+    sender: SyncSender<T>,
+    /// The editor's wake, one for every sender of the printer: a sender handed out before the
+    /// printer was given it wakes the editor as well.
+    wake: Arc<OnceLock<Wake>>,
+}
+
+impl<T> Clone for PrinterSender<T> {
+    fn clone(&self) -> Self {
+        Self {
+            sender: self.sender.clone(),
+            wake: Arc::clone(&self.wake),
+        }
+    }
+}
+
+impl<T> PrinterSender<T> {
+    /// Queues `line`, blocking while the printer's queue is full.
+    pub fn send(&self, line: T) -> Result<(), SendError<T>> {
+        self.sender.send(line)?;
+        self.wake();
+        Ok(())
+    }
+
+    /// Queues `line` unless the printer's queue is full.
+    pub fn try_send(&self, line: T) -> Result<(), TrySendError<T>> {
+        self.sender.try_send(line)?;
+        self.wake();
+        Ok(())
+    }
+
+    fn wake(&self) {
+        if let Some(wake) = self.wake.get() {
+            wake.wake();
+        }
+    }
 }
 
 impl<T> ExternalPrinter<T>
@@ -30,14 +78,37 @@ where
     T: Display,
 {
     /// Creates an ExternalPrinter to store lines with a max_cap
+    ///
+    /// Nothing wakes the editor for its lines: the editor checks for them
+    /// every [poll interval](crate::Reedline::with_poll_interval) while it
+    /// waits for input. See [`with_wake`](Self::with_wake).
     pub fn new(max_cap: usize) -> Self {
         let (sender, receiver) = sync_channel::<T>(max_cap);
-        Self { sender, receiver }
+        Self {
+            sender: PrinterSender {
+                sender,
+                wake: Arc::default(),
+            },
+            receiver,
+        }
     }
-    /// Gets a `SyncSender` to use the printer externally by sending lines to it
-    pub fn sender(&self) -> SyncSender<T> {
+
+    /// Has every line wake the editor, which prints it as it arrives and
+    /// otherwise sleeps. `wake` is the editor's, from
+    /// [`Reedline::wake`](crate::Reedline::wake). Every sender of the printer
+    /// wakes it, those handed out before this as well. A printer keeps the
+    /// first wake it is given.
+    #[must_use]
+    pub fn with_wake(self, wake: Wake) -> Self {
+        let _ = self.sender.wake.set(wake);
+        self
+    }
+
+    /// A handle to send lines to the printer from another thread.
+    pub fn sender(&self) -> PrinterSender<T> {
         self.sender.clone()
     }
+
     /// Receiver to get messages if any
     pub fn receiver(&self) -> &Receiver<T> {
         &self.receiver
@@ -73,7 +144,9 @@ pub trait ExternalOutput: Send {
     fn drain(&mut self) -> io::Result<Vec<String>>;
 
     /// Whether text can still arrive, so the editor must keep checking for it
-    /// while it waits for input.
+    /// while it waits for input. A source that wakes the editor for its text,
+    /// through a [`Wake`], answers `false`: the editor drains it whenever it
+    /// is woken.
     ///
     /// The editor asks on every pass of its input loop. While this returns
     /// `false` it blocks on input instead of waking every
@@ -105,6 +178,10 @@ impl<T: Display + Send> ExternalOutput for ExternalPrinter<T> {
         }
         Ok(messages)
     }
+
+    fn needs_polling(&self) -> bool {
+        self.sender.wake.get().is_none()
+    }
 }
 
 #[cfg(test)]
@@ -127,6 +204,34 @@ mod tests {
         let printer = ExternalPrinter::<String>::new(1);
         printer.print("via print".to_string()).unwrap();
         assert_eq!(printer.get_line().as_deref(), Some("via print"));
+    }
+
+    #[test]
+    fn a_line_wakes_the_editor_of_a_printer_with_a_wake() {
+        let wake = Wake::default();
+        let printer = ExternalPrinter::<String>::new(2).with_wake(wake.clone());
+        let sender = printer.sender();
+        std::thread::spawn(move || sender.send("hello".to_string()).unwrap())
+            .join()
+            .unwrap();
+        assert!(wake.take_woken());
+        printer.print("via print".to_string()).unwrap();
+        assert!(wake.take_woken());
+        assert!(!printer.needs_polling());
+    }
+
+    #[test]
+    fn a_sender_handed_out_before_the_wake_wakes_the_editor() {
+        let (wake, printer) = (Wake::default(), ExternalPrinter::<String>::new(2));
+        let early = printer.sender();
+        let printer = printer.with_wake(wake.clone());
+        early.send("early".to_string()).unwrap();
+        assert!(wake.take_woken() && !printer.needs_polling());
+    }
+
+    #[test]
+    fn a_printer_without_a_wake_is_polled() {
+        assert!(ExternalPrinter::<String>::new(1).needs_polling());
     }
 
     #[test]
