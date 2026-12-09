@@ -335,6 +335,12 @@ impl MotionTarget {
     }
 }
 
+/// What [`EditCommand::PasteAtSelectionEdge`] did before it could be told not
+/// to select the pasted text.
+fn select_pasted_default() -> bool {
+    true
+}
+
 /// Editing actions which can be mapped to key bindings.
 ///
 /// Executed by `Reedline::run_edit_commands()`
@@ -652,13 +658,26 @@ pub enum EditCommand {
     /// Paste the cut buffer after the insertion point (vi `p`)
     PasteCutBufferAfter,
 
-    /// Paste the cut buffer at the selection edge in the given `direction` and
-    /// select the pasted text (helix `p`/`P`). Selecting the result means the
-    /// command cannot simply be issued twice for a count, so it carries `count`
-    /// explicitly.
+    /// Paste the cut buffer at the selection edge in the given `direction`
+    /// (helix `p`/`P`). Selecting the result means the command cannot simply
+    /// be issued twice for a count, so it carries `count` explicitly.
     PasteAtSelectionEdge {
         /// Whether to paste on the forward or backward edge of the selection
         direction: Direction,
+        /// Number of times the cut buffer content is placed
+        count: usize,
+        /// Whether the pasted text becomes the selection, as in helix normal
+        /// mode. Otherwise the selection stays on the text it covered, as in
+        /// helix select mode. A command serialised before the field existed
+        /// reads as `true`, which is what the paste did then.
+        #[serde(default = "select_pasted_default")]
+        select_pasted: bool,
+    },
+
+    /// Replace the selection with `count` copies of the cut buffer and select
+    /// the result (helix `R`). Does nothing without a selection or with an
+    /// empty cut buffer.
+    ReplaceSelection {
         /// Number of times the cut buffer content is placed
         count: usize,
     },
@@ -855,6 +874,30 @@ pub enum EditCommand {
     #[cfg(feature = "system_clipboard")]
     PasteSystem,
 
+    /// Run the wrapped edit command against the system clipboard in place of
+    /// the cut buffer (vi `"+`/`"*`, helix `Space`).
+    ///
+    /// A command that pastes reads the system clipboard, taking `\r\n` and a
+    /// lone `\r` as `\n`. A command that cuts
+    /// or copies fills the system clipboard and the cut buffer alike, which is
+    /// vim's rule that the unnamed register follows whichever register was
+    /// written. Any other command runs unchanged.
+    #[cfg(feature = "system_clipboard")]
+    OnSystemClipboard(Box<EditCommand>),
+
+    /// Run the wrapped edit command `count` times as one cut (a vi count).
+    ///
+    /// The text the runs cut is gathered into a single cut buffer entry, in
+    /// the order it had in the line, where the same commands run one by one
+    /// leave only the last piece. A command that copies keeps its last copy,
+    /// and a paste reads the same cut buffer on every run.
+    Repeat {
+        /// How often to run the command
+        count: usize,
+        /// The command to run
+        command: Box<EditCommand>,
+    },
+
     /// Cut the specified text object
     CutTextObject {
         /// The text object to operate on
@@ -886,6 +929,50 @@ pub enum EditCommand {
 }
 
 impl EditCommand {
+    /// Whether the command pastes from the cut buffer.
+    ///
+    /// [`OnSystemClipboard`](EditCommand::OnSystemClipboard) hands these the
+    /// system clipboard to read. A paste command missing here would run
+    /// against an empty buffer instead and paste nothing. The same goes for
+    /// [`Repeat`](EditCommand::Repeat), which reads through to its command.
+    pub(crate) fn reads_cut_buffer(&self) -> bool {
+        match self {
+            EditCommand::Repeat { command, .. } => command.reads_cut_buffer(),
+            _ => matches!(
+                self,
+                EditCommand::Paste
+                    | EditCommand::PasteCutBufferBefore
+                    | EditCommand::PasteCutBufferAfter
+                    | EditCommand::PasteAtSelectionEdge { .. }
+                    | EditCommand::ReplaceSelection { .. }
+            ),
+        }
+    }
+
+    /// Whether the command cuts text that lies before the cursor.
+    ///
+    /// Each run of such a command under [`Repeat`](EditCommand::Repeat)
+    /// reaches further back, thus its piece goes in front of the earlier
+    /// ones.
+    pub(crate) fn cuts_backward(&self) -> bool {
+        match self {
+            EditCommand::Cut { target, .. } | EditCommand::Change { target, .. } => {
+                target.direction() == Some(Direction::Backward)
+            }
+            _ => matches!(
+                self,
+                EditCommand::CutCharLeft
+                    | EditCommand::CutWordLeft
+                    | EditCommand::CutBigWordLeft
+                    | EditCommand::CutFromStart
+                    | EditCommand::CutFromLineStart
+                    | EditCommand::CutFromLineNonBlankStart
+                    | EditCommand::CutLeftUntil(_)
+                    | EditCommand::CutLeftBefore(_)
+            ),
+        }
+    }
+
     /// Determine if a certain operation should be undoable
     /// or if the operations should be coalesced for undoing
     pub fn edit_type(&self) -> EditType {
@@ -972,10 +1059,14 @@ impl EditCommand {
             | EditCommand::SwitchcaseSelection
             | EditCommand::Paste
             | EditCommand::CutTextObject { .. }
-            | EditCommand::PasteAtSelectionEdge { .. } => EditType::EditText,
+            | EditCommand::PasteAtSelectionEdge { .. }
+            | EditCommand::ReplaceSelection { .. } => EditType::EditText,
 
             #[cfg(feature = "system_clipboard")] // Sadly cfg attributes in patterns don't work
             EditCommand::CutSelectionSystem | EditCommand::PasteSystem => EditType::EditText,
+            #[cfg(feature = "system_clipboard")]
+            EditCommand::OnSystemClipboard(command) => command.edit_type(),
+            EditCommand::Repeat { command, .. } => command.edit_type(),
 
             EditCommand::Undo | EditCommand::Redo => EditType::UndoRedo,
 
@@ -1341,5 +1432,29 @@ impl TryFrom<Event> for ReedlineRawEvent {
 impl From<ReedlineRawEvent> for Event {
     fn from(event: ReedlineRawEvent) -> Self {
         event.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Direction;
+
+    /// A host may keep bindings serialised. One written before
+    /// `select_pasted` existed must still read, and mean what it did.
+    #[test]
+    fn a_paste_serialised_without_select_pasted_still_selects_the_text() {
+        let command: EditCommand =
+            serde_json::from_str(r#"{"PasteAtSelectionEdge":{"direction":"Forward","count":2}}"#)
+                .unwrap();
+
+        assert_eq!(
+            command,
+            EditCommand::PasteAtSelectionEdge {
+                direction: Direction::Forward,
+                count: 2,
+                select_pasted: true,
+            }
+        );
     }
 }

@@ -37,9 +37,31 @@ impl<T> ParseResult<T> {
     }
 }
 
+/// The register a `"x` prefix names for the command after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Register {
+    /// No prefix: the cut buffer, vim's unnamed register.
+    Unnamed,
+    /// `"+` or `"*`: the system clipboard.
+    ///
+    /// Vim tells the two apart on X11 only, where `"*` is the primary
+    /// selection. Reedline's clipboard backend has the clipboard alone, so
+    /// both name it, as they do in vim everywhere else.
+    #[cfg(feature = "system_clipboard")]
+    System,
+    /// Any other name: a register reedline does not have.
+    ///
+    /// The command it prefixes is parsed to its end and then dropped. Running
+    /// it on the cut buffer instead would do what the prefix was typed to
+    /// prevent: `"_dd` exists to delete without touching the cut buffer.
+    #[cfg(feature = "system_clipboard")]
+    Unsupported,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct ParsedViSequence {
     multiplier: Option<usize>,
+    register: ParseResult<Register>,
     command: Option<Command>,
     count: Option<usize>,
     motion: ParseResult<Motion>,
@@ -47,11 +69,14 @@ pub struct ParsedViSequence {
 
 impl ParsedViSequence {
     pub fn is_valid(&self) -> bool {
-        !self.motion.is_invalid()
+        !self.motion.is_invalid() && !self.register.is_invalid()
     }
 
     pub fn is_complete(&self, mode: ViMode) -> bool {
         assert!(mode == ViMode::Normal || mode == ViMode::Visual);
+        if self.register == ParseResult::Incomplete {
+            return false;
+        }
         match (&self.command, &self.motion) {
             (None, ParseResult::Valid(_)) => true,
             (Some(Command::Incomplete), _) => false,
@@ -95,7 +120,23 @@ impl ParsedViSequence {
         }
     }
 
+    /// Whether the sequence named a register reedline does not have, and is
+    /// dropped once complete.
+    fn is_dropped(&self) -> bool {
+        #[cfg(feature = "system_clipboard")]
+        {
+            self.register == ParseResult::Valid(Register::Unsupported)
+        }
+        #[cfg(not(feature = "system_clipboard"))]
+        {
+            false
+        }
+    }
+
     pub fn changes_mode(&self, mode: ViMode) -> Option<ViMode> {
+        if self.is_dropped() {
+            return None;
+        }
         match (&self.command, &self.motion) {
             (Some(Command::EnterViInsert), ParseResult::Incomplete)
             | (Some(Command::EnterViAppend), ParseResult::Incomplete)
@@ -150,20 +191,76 @@ impl ParsedViSequence {
         }
     }
 
+    /// Send `events` through the register the sequence named.
+    ///
+    /// Applied before `record_previous`, so `.` repeats into the same
+    /// register, as it does in vim.
+    fn apply_register(&self, events: ReedlineEvent) -> ReedlineEvent {
+        match self.register {
+            #[cfg(feature = "system_clipboard")]
+            ParseResult::Valid(Register::System) => on_system_clipboard(events),
+            _ => events,
+        }
+    }
+
+    /// Lower the raw events of a command with its count and its register.
+    ///
+    /// The cut buffer gets the events repeated, the system clipboard gets
+    /// each edit command once, carrying the count in an
+    /// [`EditCommand::Repeat`]: `"+3x` is one cut of three characters in vim,
+    /// and three wrapped cuts would each replace the clipboard with their own
+    /// character. A sequence without an edit command, such as `.`, has nothing
+    /// to carry the count and is repeated as it is for the cut buffer.
+    fn apply_count_and_register(&self, raw_events: Option<Vec<ReedlineOption>>) -> ReedlineEvent {
+        #[cfg(feature = "system_clipboard")]
+        if let (ParseResult::Valid(Register::System), Some(raw_events)) =
+            (&self.register, &raw_events)
+        {
+            let count = self.total_multiplier();
+            let has_edit = |events: &[ReedlineOption]| {
+                events
+                    .iter()
+                    .any(|event| matches!(event, ReedlineOption::Edit(_)))
+            };
+            if count > 1 && has_edit(raw_events) {
+                let events = raw_events
+                    .iter()
+                    .cloned()
+                    .filter_map(|event| match event {
+                        ReedlineOption::Edit(command) => {
+                            Some(ReedlineEvent::Edit(vec![EditCommand::Repeat {
+                                count,
+                                command: Box::new(command),
+                            }]))
+                        }
+                        other => other.into_reedline_event(),
+                    })
+                    .collect();
+                return on_system_clipboard(ReedlineEvent::Multiple(events));
+            }
+        }
+        self.apply_register(self.apply_multiplier(raw_events))
+    }
+
     pub fn to_reedline_event(&self, vi_state: &mut Vi) -> ReedlineEvent {
+        if self.is_dropped() {
+            return ReedlineEvent::None;
+        }
         match (&self.multiplier, &self.command, &self.count, &self.motion) {
             (_, Some(command), None, ParseResult::Incomplete) => {
-                let events = self.apply_multiplier(Some(command.to_reedline(vi_state)));
+                let events = self.apply_count_and_register(Some(command.to_reedline(vi_state)));
                 Self::record_previous(vi_state, command, &events);
                 events
             }
             // This case handles all combinations of commands and motions that could exist
             (_, Some(command), _, ParseResult::Valid(motion)) => {
-                let events =
-                    self.apply_multiplier(command.to_reedline_with_motion(motion, vi_state));
+                let events = self
+                    .apply_count_and_register(command.to_reedline_with_motion(motion, vi_state));
                 Self::record_previous(vi_state, command, &events);
                 events
             }
+            // A bare motion has nothing to do with a register, and vim ignores
+            // the prefix there too.
             (_, None, _, ParseResult::Valid(motion)) => {
                 self.apply_multiplier(Some(motion.to_reedline(vi_state)))
             }
@@ -197,17 +294,72 @@ where
     }
 }
 
+/// Parse a `"x` register prefix.
+///
+/// Only the system clipboard registers exist, so without `system_clipboard`
+/// the `"` is left for the rest of the parse to reject, rather than held as a
+/// prefix that could only swallow the next key. Any other register name
+/// takes its command with it, see [`Register::Unsupported`].
+fn parse_register<'iter, I>(input: &mut Peekable<I>) -> ParseResult<Register>
+where
+    I: Iterator<Item = &'iter char>,
+{
+    #[cfg(feature = "system_clipboard")]
+    if input.next_if(|c| **c == '"').is_some() {
+        return match input.next() {
+            Some('+' | '*') => ParseResult::Valid(Register::System),
+            Some(_) => ParseResult::Valid(Register::Unsupported),
+            None => ParseResult::Incomplete,
+        };
+    }
+    #[cfg(not(feature = "system_clipboard"))]
+    let _ = input;
+    ParseResult::Valid(Register::Unnamed)
+}
+
+/// Wrap every edit command in `event` in [`EditCommand::OnSystemClipboard`].
+///
+/// A command that is wrapped already stays as it is: `".` replays a
+/// sequence that named the register itself.
+#[cfg(feature = "system_clipboard")]
+fn on_system_clipboard(event: ReedlineEvent) -> ReedlineEvent {
+    match event {
+        ReedlineEvent::Edit(commands) => ReedlineEvent::Edit(
+            commands
+                .into_iter()
+                .map(|command| match command {
+                    EditCommand::OnSystemClipboard(_) => command,
+                    command => EditCommand::OnSystemClipboard(Box::new(command)),
+                })
+                .collect(),
+        ),
+        ReedlineEvent::Multiple(events) => {
+            ReedlineEvent::Multiple(events.into_iter().map(on_system_clipboard).collect())
+        }
+        other => other,
+    }
+}
+
 pub fn parse<'iter, I>(mode: ViMode, input: &mut Peekable<I>) -> ParsedViSequence
 where
     I: Iterator<Item = &'iter char>,
 {
-    let multiplier = parse_number(input);
+    let before_register = parse_number(input);
+    let register = parse_register(input);
+    // Vim takes a count on either side of the register and multiplies them
+    // (`nv_regname` keeps the first as `opcount`). Without a register the
+    // second parse finds no digits left.
+    let multiplier = match (before_register, parse_number(input)) {
+        (None, None) => None,
+        (before, after) => Some(before.unwrap_or(1).saturating_mul(after.unwrap_or(1))),
+    };
     let command = parse_command(mode, input);
     let count = parse_number(input);
     let motion = parse_motion(input, command.as_ref().and_then(Command::whole_line_char));
 
     ParsedViSequence {
         multiplier,
+        register,
         command,
         count,
         motion,
@@ -264,6 +416,7 @@ mod tests {
             output,
             ParsedViSequence {
                 multiplier: None,
+                register: ParseResult::Valid(Register::Unnamed),
                 command: Some(Command::DeleteCharBackward),
                 count: None,
                 motion: ParseResult::Incomplete,
@@ -279,6 +432,7 @@ mod tests {
             output,
             ParsedViSequence {
                 multiplier: Some(2),
+                register: ParseResult::Valid(Register::Unnamed),
                 command: Some(Command::DeleteCharBackward),
                 count: None,
                 motion: ParseResult::Incomplete,
@@ -305,6 +459,7 @@ mod tests {
             output,
             ParsedViSequence {
                 multiplier: None,
+                register: ParseResult::Valid(Register::Unnamed),
                 command: Some(Command::Delete),
                 count: None,
                 motion: ParseResult::Incomplete,
@@ -335,6 +490,7 @@ mod tests {
             output,
             ParsedViSequence {
                 multiplier: None,
+                register: ParseResult::Valid(Register::Unnamed),
                 command: Some(Command::Delete),
                 count: None,
                 motion: ParseResult::Valid(Motion::NextWord),
@@ -354,6 +510,7 @@ mod tests {
             output,
             ParsedViSequence {
                 multiplier: Some(2),
+                register: ParseResult::Valid(Register::Unnamed),
                 command: Some(Command::Delete),
                 count: None,
                 motion: ParseResult::Incomplete,
@@ -375,6 +532,7 @@ mod tests {
             output,
             ParsedViSequence {
                 multiplier: Some(2),
+                register: ParseResult::Valid(Register::Unnamed),
                 command: Some(Command::Delete),
                 count: None,
                 motion: ParseResult::Valid(Motion::NextWord),
@@ -394,6 +552,7 @@ mod tests {
             output,
             ParsedViSequence {
                 multiplier: Some(2),
+                register: ParseResult::Valid(Register::Unnamed),
                 command: Some(Command::Delete),
                 count: Some(2),
                 motion: ParseResult::Valid(Motion::NextWord),
@@ -413,6 +572,7 @@ mod tests {
             output,
             ParsedViSequence {
                 multiplier: Some(2),
+                register: ParseResult::Valid(Register::Unnamed),
                 command: Some(Command::Delete),
                 count: Some(20),
                 motion: ParseResult::Valid(Motion::NextWord),
@@ -432,6 +592,7 @@ mod tests {
             output,
             ParsedViSequence {
                 multiplier: Some(2),
+                register: ParseResult::Valid(Register::Unnamed),
                 command: Some(Command::Delete),
                 count: None,
                 motion: ParseResult::Valid(Motion::Line),
@@ -451,6 +612,7 @@ mod tests {
             output,
             ParsedViSequence {
                 multiplier: None,
+                register: ParseResult::Valid(Register::Unnamed),
                 command: Some(Command::Delete),
                 count: None,
                 motion: ParseResult::Valid(Motion::RightBefore('d')),
@@ -470,6 +632,7 @@ mod tests {
             output,
             ParsedViSequence {
                 multiplier: Some(2),
+                register: ParseResult::Valid(Register::Unnamed),
                 command: Some(Command::Delete),
                 count: None,
                 motion: ParseResult::Invalid,
@@ -504,6 +667,7 @@ mod tests {
             output,
             ParsedViSequence {
                 multiplier: None,
+                register: ParseResult::Valid(Register::Unnamed),
                 command: Some(Command::Incomplete),
                 count: None,
                 motion: ParseResult::Incomplete,
@@ -524,6 +688,7 @@ mod tests {
             output,
             ParsedViSequence {
                 multiplier: None,
+                register: ParseResult::Valid(Register::Unnamed),
                 command: None,
                 count: None,
                 motion: ParseResult::Incomplete,
@@ -543,6 +708,7 @@ mod tests {
             output,
             ParsedViSequence {
                 multiplier: None,
+                register: ParseResult::Valid(Register::Unnamed),
                 command: Some(Command::ReplaceChar('k')),
                 count: None,
                 motion: ParseResult::Incomplete,
@@ -563,6 +729,7 @@ mod tests {
             output,
             ParsedViSequence {
                 multiplier: Some(2),
+                register: ParseResult::Valid(Register::Unnamed),
                 command: None,
                 count: None,
                 motion: ParseResult::Valid(Motion::RightUntil('f')),
@@ -582,6 +749,7 @@ mod tests {
             output,
             ParsedViSequence {
                 multiplier: Some(2),
+                register: ParseResult::Valid(Register::Unnamed),
                 command: None,
                 count: None,
                 motion: ParseResult::Valid(Motion::Up),
@@ -811,5 +979,161 @@ mod tests {
         let output = res.to_reedline_event(&mut vi);
 
         assert_eq!(output, expected);
+    }
+
+    /// The `"+`/`"*` register prefix.
+    #[cfg(feature = "system_clipboard")]
+    mod system_register {
+        use super::*;
+        use pretty_assertions::assert_eq;
+
+        /// One edit event running `command` against the system clipboard.
+        fn on_system(command: EditCommand) -> ReedlineEvent {
+            ReedlineEvent::Edit(vec![EditCommand::OnSystemClipboard(Box::new(command))])
+        }
+
+        fn yank_line() -> EditCommand {
+            EditCommand::Copy {
+                target: MotionTarget::LineEdge(Direction::Forward),
+                granularity: Granularity::LineWise,
+            }
+        }
+
+        /// `count` cuts of one character gathered into a single cut.
+        fn cut_chars(count: usize) -> EditCommand {
+            EditCommand::Repeat {
+                count,
+                command: Box::new(EditCommand::CutChar),
+            }
+        }
+
+        #[rstest]
+        #[case::yank_line(&['"', '+', 'y', 'y'], vec![on_system(yank_line())])]
+        #[case::star_is_the_clipboard_too(&['"', '*', 'y', 'y'], vec![on_system(yank_line())])]
+        #[case::paste_after(&['"', '+', 'p'], vec![on_system(EditCommand::PasteCutBufferAfter)])]
+        #[case::paste_before(&['"', '+', 'P'], vec![on_system(EditCommand::PasteCutBufferBefore)])]
+        #[case::delete_char(&['"', '+', 'x'], vec![on_system(EditCommand::CutChar)])]
+        // One command carries the count, so the clipboard gets one cut.
+        #[case::count_after(&['"', '+', '2', 'x'], vec![on_system(cut_chars(2))])]
+        #[case::count_before(&['2', '"', '+', 'x'], vec![on_system(cut_chars(2))])]
+        // `nv_regname` keeps the first count and multiplies it with the second.
+        #[case::counts_multiply(&['2', '"', '+', '3', 'x'], vec![on_system(cut_chars(6))])]
+        // The count on the motion is part of the product.
+        #[case::count_on_the_motion(
+            &['"', '+', 'd', '2', 'l'],
+            vec![on_system(EditCommand::Repeat { count: 2, command: Box::new(EditCommand::Delete) })]
+        )]
+        // The repaint of a change is not a command to repeat.
+        #[case::change(
+            &['"', '+', '2', 'c', 'l'],
+            vec![
+                on_system(EditCommand::Repeat { count: 2, command: Box::new(EditCommand::Delete) }),
+                ReedlineEvent::Repaint,
+            ]
+        )]
+        fn register_prefix_redirects_the_command(
+            #[case] input: &[char],
+            #[case] expected: Vec<ReedlineEvent>,
+        ) {
+            let res = vi_parse(input);
+            assert!(res.is_complete(ViMode::Normal));
+            assert_eq!(
+                res.to_reedline_event(&mut Vi::default()),
+                ReedlineEvent::Multiple(expected)
+            );
+        }
+
+        #[rstest]
+        #[case::quote_alone(&['"'])]
+        #[case::register_alone(&['"', '+'])]
+        #[case::count_after_register(&['"', '+', '2'])]
+        #[case::pending_operator(&['"', '+', 'd'])]
+        fn register_prefix_waits_for_its_command(#[case] input: &[char]) {
+            let res = vi_parse(input);
+            assert!(res.is_valid());
+            assert!(!res.is_complete(ViMode::Normal));
+        }
+
+        /// Vim cancels a pending operator on `"`, the register goes first.
+        #[test]
+        fn a_register_after_the_operator_drops_the_sequence() {
+            assert!(!vi_parse(&['d', '"', '+', 'w']).is_valid());
+        }
+
+        /// A register reedline does not have waits for its command like any
+        /// other, so the command's keys are not left over to run on their own.
+        #[rstest]
+        #[case::black_hole(&['"', '_'])]
+        #[case::named(&['"', 'a'])]
+        #[case::unnamed(&['"', '"'])]
+        #[case::pending_operator(&['"', '_', 'd'])]
+        fn an_unsupported_register_waits_for_its_command(#[case] input: &[char]) {
+            let res = vi_parse(input);
+            assert!(res.is_valid());
+            assert!(!res.is_complete(ViMode::Normal));
+        }
+
+        /// `"_dd` deletes without touching the cut buffer in vim. Running the
+        /// `dd` as a plain cut would overwrite it, so the command is dropped.
+        #[rstest]
+        #[case::black_hole_delete(&['"', '_', 'd', 'd'])]
+        #[case::named_delete(&['"', 'a', 'd', 'w'])]
+        #[case::named_paste(&['"', 'a', 'p'])]
+        #[case::counted(&['2', '"', 'a', '3', 'x'])]
+        #[case::change(&['"', '_', 'c', 'w'])]
+        #[case::bare_motion(&['"', 'a', 'w'])]
+        fn an_unsupported_register_drops_its_command(#[case] input: &[char]) {
+            let mut vi = Vi::default();
+            let res = vi_parse(input);
+            assert!(res.is_complete(ViMode::Normal));
+            assert_eq!(res.to_reedline_event(&mut vi), ReedlineEvent::None);
+            assert_eq!(res.changes_mode(ViMode::Normal), None, "`c` stays normal");
+            assert_eq!(vi.previous, None, "nothing for `.` to repeat");
+        }
+
+        #[test]
+        fn a_bare_motion_ignores_the_register() {
+            assert_eq!(
+                vi_parse(&['"', '+', 'w']).to_reedline_event(&mut Vi::default()),
+                vi_parse(&['w']).to_reedline_event(&mut Vi::default())
+            );
+        }
+
+        #[test]
+        fn dot_repeats_into_the_same_register() {
+            let mut vi = Vi::default();
+            let first = vi_parse(&['"', '+', 'x']).to_reedline_event(&mut vi);
+            assert_eq!(
+                vi_parse(&['.']).to_reedline_event(&mut vi),
+                ReedlineEvent::Multiple(vec![first.clone()])
+            );
+            // Naming the register again must not wrap the replay twice.
+            assert_eq!(
+                vi_parse(&['"', '+', '.']).to_reedline_event(&mut vi),
+                ReedlineEvent::Multiple(vec![first])
+            );
+        }
+
+        #[test]
+        fn visual_yank_goes_to_the_register() {
+            let mut vi = Vi {
+                mode: ViMode::Visual,
+                ..Default::default()
+            };
+            let res = parse(ViMode::Visual, &mut ['"', '+', 'y'].iter().peekable());
+            assert!(res.is_complete(ViMode::Visual));
+            assert_eq!(
+                res.to_reedline_event(&mut vi),
+                ReedlineEvent::Multiple(vec![on_system(EditCommand::CopySelection)])
+            );
+        }
+    }
+
+    /// Without the feature there is no register to name, and `"` must not
+    /// linger as a prefix.
+    #[cfg(not(feature = "system_clipboard"))]
+    #[test]
+    fn quote_is_rejected_without_the_system_clipboard() {
+        assert!(!vi_parse(&['"']).is_valid());
     }
 }

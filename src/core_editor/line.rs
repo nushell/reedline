@@ -52,6 +52,14 @@ pub(crate) fn start_of_next_line(buf: &str, pos: usize) -> Option<usize> {
     buf[pos..].find('\n').map(|i| pos + i + 1)
 }
 
+/// `text` with every `\r\n` and lone `\r` turned into the `\n` a buffer holds.
+///
+/// Pasted text comes from outside and carries whatever line ending its source
+/// used. Helix rewrites those to the document's line ending on paste.
+pub(crate) fn normalize_line_endings(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
