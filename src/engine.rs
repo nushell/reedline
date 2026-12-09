@@ -1539,9 +1539,17 @@ impl Reedline {
 
                 // If we believe there's text pasting or resizing going on, batch
                 // more events at the cost of a slight delay.
-                if events.len() > EVENTS_THRESHOLD
-                    || events.iter().any(|e| matches!(e, Event::Resize(_, _)))
-                {
+                //
+                // The wait for more of a paste is the streaming painter's: it
+                // clears and reprints the prompt, so it paints a paste once,
+                // and every paste pays POLL_WAIT after its last key (#907),
+                // which is every paste over a few characters without bracketed
+                // paste, as on Windows. The frame painter writes only the cells
+                // that changed, so it paints what has arrived right away and
+                // the rest of the paste as it comes. A resize still waits: each
+                // one queries the cursor.
+                let paste_wait = !self.painter.paints_frames() && events.len() > EVENTS_THRESHOLD;
+                if paste_wait || events.iter().any(|e| matches!(e, Event::Resize(_, _))) {
                     while !Self::line_input_completed(&events) && event::poll(POLL_WAIT)? {
                         events.push(crossterm::event::read()?);
                     }

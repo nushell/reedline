@@ -53,6 +53,7 @@ rustix = { version = "1.1.4", default-features = false, features = [
     "std",
     "termios",
     "pty",
+    "process",
 ] }
 
 [features]
