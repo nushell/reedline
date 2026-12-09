@@ -12,7 +12,7 @@ use crate::{enums::ReedlineRawEvent, external_printer::ExternalOutput, CursorCon
 #[cfg(feature = "bashisms")]
 use crate::{
     history::SearchFilter,
-    menu_functions::{parse_selection_char, ParseAction},
+    utils::selection::{parse_selection_char, Pick, Place},
 };
 use {
     crate::{
@@ -526,6 +526,20 @@ impl Drop for Reedline {
         // Calling `disable_raw_mode()` twice is fine with Linux
         let _ignore = terminal::disable_raw_mode();
     }
+}
+
+/// Whether `events` are many enough to be an unbracketed paste, which the
+/// streaming painter then reads on to its end. Resize and mouse events do not
+/// count: a flick of the wheel is no paste, nor are the resizes of a window
+/// being dragged, which wait on their own. A resize during a paste still
+/// leaves the paste's own events to count.
+fn looks_like_paste(events: &[Event]) -> bool {
+    events
+        .iter()
+        .filter(|event| !matches!(event, Event::Resize(_, _) | Event::Mouse(_)))
+        .take(EVENTS_THRESHOLD + 1)
+        .count()
+        > EVENTS_THRESHOLD
 }
 
 /// The char a key event contributes to a paste burst: a char press under the
@@ -1551,7 +1565,7 @@ impl Reedline {
                 // resize still waits for both painters, since a resize can
                 // query the cursor (always for the streaming painter, for the
                 // frame painter when no painted frame is left to follow).
-                let paste_wait = !self.painter.paints_frames() && events.len() > EVENTS_THRESHOLD;
+                let paste_wait = !self.painter.paints_frames() && looks_like_paste(&events);
                 let resize_wait = events.iter().any(|e| matches!(e, Event::Resize(_, _)));
                 if paste_wait || resize_wait {
                     while !Self::line_input_completed(&events) && event::poll(POLL_WAIT)? {
@@ -1746,7 +1760,9 @@ impl Reedline {
     ) -> Result<ControlFlow<Signal>> {
         // Convert `Event` into `ReedlineEvent`. Also, fuse consecutive
         // `ReedlineEvent::EditCommand` into one. Also, if there're multiple
-        // `ReedlineEvent::Resize`, only keep the last one.
+        // `ReedlineEvent::Resize`, only keep one, at the place of the first and with the size of
+        // the last: events after it see the screen as resized, and none is judged by a layout
+        // that is gone.
         let mut reedline_events: Vec<ReedlineEvent> = vec![];
         // A detected paste burst is handled as ONE unit, bypassing the per-event
         // parse below. Routing each pasted char through `parse_event` is fragile:
@@ -1767,7 +1783,8 @@ impl Reedline {
             .is_some_and(|h| h.is_burst_active());
         // A resize is kept whichever arm parses the batch: the burst drain
         // pushes every event it reads, so a resize arriving mid-paste lands in
-        // the burst batch too and must not be swallowed there.
+        // the burst batch too and must not be swallowed there. A burst only
+        // inserts text, so its resize follows the insert.
         let mut resize = None;
         if burst_batch {
             let mut coalesced = String::new();
@@ -1816,6 +1833,8 @@ impl Reedline {
             }
         } else {
             let mut edits = vec![];
+            // Where the batch's resize is among `reedline_events`, once there is one.
+            let mut resize_at: Option<usize> = None;
             for event in events {
                 // Reclassify a newline key (bare `Enter`, or `Ctrl-J` for a raw
                 // LF) that the oracle judges paste-embedded into a newline even
@@ -1834,7 +1853,18 @@ impl Reedline {
                 if let Ok(event) = ReedlineRawEvent::try_from(event) {
                     match self.edit_mode.parse_event(event) {
                         ReedlineEvent::Edit(edit) => edits.extend(edit),
-                        ReedlineEvent::Resize(x, y) => resize = Some((x, y)),
+                        ReedlineEvent::Resize(x, y) => match resize_at {
+                            // Later sizes replace the first, which keeps its place.
+                            Some(at) => reedline_events[at] = ReedlineEvent::Resize(x, y),
+                            None => {
+                                if !edits.is_empty() {
+                                    reedline_events
+                                        .push(ReedlineEvent::Edit(std::mem::take(&mut edits)));
+                                }
+                                resize_at = Some(reedline_events.len());
+                                reedline_events.push(ReedlineEvent::Resize(x, y));
+                            }
+                        },
                         event => {
                             if !edits.is_empty() {
                                 reedline_events
@@ -3238,164 +3268,85 @@ impl Reedline {
     }
 
     #[cfg(feature = "bashisms")]
-    /// Parses the ! command to replace entries from the history
+    /// The edit that puts in place of a `!` designator at the end of the line what it picks
+    /// from the history: `!!`, `!$`, `!3`, `!-2`, `!git`.
     fn parse_bang_command(&mut self) -> Option<ReedlineEvent> {
         let buffer = self.editor.get_buffer();
         let parsed = parse_selection_char(buffer, '!');
-        let parsed_prefix = parsed.prefix.unwrap_or_default().to_string();
-        let parsed_marker = parsed.marker.unwrap_or_default().to_string();
-
-        if let Some(last) = parsed.remainder.chars().last() {
-            if last != ' ' {
-                return None;
-            }
-        }
-
-        if !self.highlighter.should_expand_abbr(
-            buffer,
-            parsed.remainder.len(),
-            AbbrExpandContext::BangExpansion,
-        ) {
+        let (marker, pick) = parsed.marked?;
+        // A designator is a word of its own.
+        if parsed
+            .remainder
+            .chars()
+            .last()
+            .is_some_and(|last| last != ' ')
+            || !self.highlighter.should_expand_abbr(
+                buffer,
+                parsed.remainder.len(),
+                AbbrExpandContext::BangExpansion,
+            )
+        {
             return None;
         }
 
-        let history_result = parsed
-            .index
-            .zip(parsed.marker)
-            .and_then(|(index, indicator)| match parsed.action {
-                ParseAction::LastCommand => self
-                    .history
-                    .search(SearchQuery {
-                        direction: SearchDirection::Backward,
-                        start_time: None,
-                        end_time: None,
-                        start_id: None,
-                        end_id: None,
-                        limit: Some(1), // fetch the latest one entries
-                        filter: SearchFilter::anything(self.get_history_session_id()),
-                    })
-                    .unwrap_or_else(|_| Vec::new())
-                    .get(index.saturating_sub(1))
-                    .map(|history| {
-                        (
-                            parsed.remainder.len(),
-                            indicator.len(),
-                            history.command_line.clone(),
-                        )
-                    }),
-                ParseAction::BackwardSearch => self
-                    .history
-                    .search(SearchQuery {
-                        direction: SearchDirection::Backward,
-                        start_time: None,
-                        end_time: None,
-                        start_id: None,
-                        end_id: None,
-                        limit: Some(index as i64), // fetch the latest n entries
-                        filter: SearchFilter::anything(self.get_history_session_id()),
-                    })
-                    .unwrap_or_else(|_| Vec::new())
-                    .get(index.saturating_sub(1))
-                    .map(|history| {
-                        (
-                            parsed.remainder.len(),
-                            indicator.len(),
-                            history.command_line.clone(),
-                        )
-                    }),
-                ParseAction::BackwardPrefixSearch => {
-                    let history_search_by_session = self
-                        .history
-                        .search(SearchQuery::last_with_prefix_and_cwd(
-                            parsed.prefix.unwrap_or_default().to_string(),
-                            self.cwd.clone().unwrap_or_else(|| {
-                                std::env::current_dir()
-                                    .unwrap_or_default()
-                                    .to_string_lossy()
-                                    .to_string()
-                            }),
-                            self.get_history_session_id(),
-                        ))
-                        .unwrap_or_else(|_| Vec::new())
-                        .get(index.saturating_sub(1))
-                        .map(|history| {
-                            (
-                                parsed.remainder.len(),
-                                parsed_prefix.len() + parsed_marker.len(),
-                                history.command_line.clone(),
-                            )
-                        });
-                    // If we don't find any history searching by session id, then let's
-                    // search everything, otherwise use the result from the session search
-                    if history_search_by_session.is_none() {
-                        self.history
-                            .search(SearchQuery::last_with_prefix(
-                                parsed_prefix.clone(),
-                                self.get_history_session_id(),
-                            ))
-                            .unwrap_or_else(|_| Vec::new())
-                            .get(index.saturating_sub(1))
-                            .map(|history| {
-                                (
-                                    parsed.remainder.len(),
-                                    parsed_prefix.len() + parsed_marker.len(),
-                                    history.command_line.clone(),
-                                )
-                            })
-                    } else {
-                        history_search_by_session
-                    }
-                }
-                ParseAction::ForwardSearch => {
-                    // An explicit ID is read off a listing, which shows every
-                    // session, so it is loaded from whichever session it is
-                    // in. The bare `!` has none and recalls the oldest entry
-                    // the session sees, as the relative forms keep to it.
-                    let entry = if indicator == "!" {
-                        self.history
-                            .search(SearchQuery {
-                                direction: SearchDirection::Forward,
-                                start_time: None,
-                                end_time: None,
-                                start_id: None,
-                                end_id: None,
-                                limit: Some(1),
-                                filter: SearchFilter::anything(self.get_history_session_id()),
-                            })
-                            .ok()?
-                            .into_iter()
-                            .next()?
-                    } else {
-                        let id = HistoryItemId::new(i64::try_from(index).ok()?);
-                        self.history.load(id).ok()?
-                    };
-                    Some((parsed.remainder.len(), indicator.len(), entry.command_line))
-                }
-                ParseAction::LastToken => self
-                    .history
-                    .search(SearchQuery::last_with_search(SearchFilter::anything(
-                        self.get_history_session_id(),
-                    )))
-                    .unwrap_or_else(|_| Vec::new())
-                    .first()
-                    //BUGBUG: This returns the wrong results with paths with spaces in them
-                    .and_then(|history| history.command_line.split_whitespace().next_back())
-                    .map(|token| (parsed.remainder.len(), indicator.len(), token.to_string())),
-            });
-
-        if let Some((start, size, history)) = history_result {
-            let edits = vec![
-                EditCommand::MoveToPosition {
-                    position: start,
-                    select: false,
-                },
-                EditCommand::ReplaceChars(size, history),
-            ];
-
-            Some(ReedlineEvent::Edit(edits))
-        } else {
-            None
-        }
+        let session = self.get_history_session_id();
+        let search = |query| self.history.search(query).unwrap_or_default();
+        // A place past any a history has picks nothing.
+        let counted = |direction, count: usize| {
+            Some(SearchQuery {
+                limit: Some(i64::try_from(count).ok()?),
+                ..SearchQuery::everything(direction, session)
+            })
+        };
+        let line = |item: HistoryItem| item.command_line;
+        let picked = match pick {
+            Pick::Last => search(counted(SearchDirection::Backward, 1)?)
+                .into_iter()
+                .next()
+                .map(line),
+            Pick::At(Place::FromLast(count)) => search(counted(SearchDirection::Backward, count)?)
+                .into_iter()
+                .nth(count.checked_sub(1)?)
+                .map(line),
+            // An item ID is read off a listing, which shows every session, so it is loaded
+            // from whichever session holds it.
+            Pick::At(Place::Numbered(id)) => {
+                let id = HistoryItemId::new(i64::try_from(id).ok()?);
+                self.history.load(id).ok().map(line)
+            }
+            // The bare marker has no ID, and recalls the oldest entry the session sees, as the
+            // relative forms keep to it.
+            Pick::First => search(counted(SearchDirection::Forward, 1)?)
+                .into_iter()
+                .next()
+                .map(line),
+            //BUGBUG: This returns the wrong results with paths with spaces in them
+            Pick::LastWord => search(SearchQuery::last_with_search(SearchFilter::anything(
+                session,
+            )))
+            .first()
+            .and_then(|item| item.command_line.split_whitespace().next_back())
+            .map(str::to_owned),
+            // What was run here comes first, and then what was run anywhere.
+            Pick::Prefixed(prefix) => {
+                let cwd = self.cwd.clone().unwrap_or_else(|| {
+                    let cwd = std::env::current_dir().unwrap_or_default();
+                    cwd.to_string_lossy().to_string()
+                });
+                let here = SearchQuery::last_with_prefix_and_cwd(prefix.to_owned(), cwd, session);
+                let anywhere = SearchQuery::last_with_prefix(prefix.to_owned(), session);
+                (search(here).into_iter().next())
+                    .or_else(|| search(anywhere).into_iter().next())
+                    .map(line)
+            }
+        }?;
+        Some(ReedlineEvent::Edit(vec![
+            EditCommand::MoveToPosition {
+                position: parsed.remainder.len(),
+                select: false,
+            },
+            EditCommand::ReplaceChars(marker.len(), picked),
+        ]))
     }
 
     fn open_editor(&mut self) -> Result<()> {
@@ -4103,7 +4054,10 @@ mod tests {
     }
 
     fn drive(rl: &mut Reedline, keys: &[KeyEvent]) {
-        let prompt = DefaultPrompt::default();
+        let prompt = DefaultPrompt::new(
+            crate::DefaultPromptSegment::Basic("prompt".into()),
+            crate::DefaultPromptSegment::Empty,
+        );
         let events = keys.iter().copied().map(Event::Key).collect();
         let _ = rl.process_input_batch(&prompt, events).expect("batch ok");
     }
@@ -7927,6 +7881,34 @@ mod tests {
         }
     }
 
+    /// The entry a designator picks by its number, which counts from `1`, or counted back from
+    /// the last, and none for one the history does not have, however large.
+    #[rstest]
+    #[case::the_first("!1", Some("first"))]
+    #[case::the_last_from_the_first("!3", Some("third"))]
+    #[case::before_the_first_number("!0", None)]
+    #[case::past_the_last("!4", None)]
+    #[case::past_any_place("!99999999999999999999999", None)]
+    #[case::the_last_from_the_last("!-1", Some("third"))]
+    #[case::the_first_from_the_last("!-3", Some("first"))]
+    #[case::before_the_first("!-4", None)]
+    #[case::the_last("!!", Some("third"))]
+    #[cfg(feature = "bashisms")]
+    fn a_designator_picks_by_its_place(#[case] buffer: &str, #[case] picked: Option<&str>) {
+        let mut reedline = reedline_with_history_default(&["first", "second", "third"]);
+        set_buffer_at_end(&mut reedline, buffer);
+        let replaced = match reedline.parse_bang_command() {
+            Some(ReedlineEvent::Edit(commands)) => {
+                commands.into_iter().find_map(|command| match command {
+                    EditCommand::ReplaceChars(_, text) => Some(text),
+                    _ => None,
+                })
+            }
+            _ => None,
+        };
+        assert_eq!(replaced.as_deref(), picked);
+    }
+
     #[rstest]
     #[case("")]
     #[case("line of text")]
@@ -10676,9 +10658,17 @@ mod tests {
         (rl, asked)
     }
 
+    /// Fixed short prompt so status-line row budgets do not depend on `$PWD`.
+    fn status_prompt() -> DefaultPrompt {
+        DefaultPrompt::new(
+            crate::DefaultPromptSegment::Basic("prompt".into()),
+            crate::DefaultPromptSegment::Empty,
+        )
+    }
+
     /// What one repaint writes to an 80-column terminal `height` rows tall.
     fn repaint_output_on(rl: &mut Reedline, height: u16) -> String {
-        repaint_output_with(rl, &DefaultPrompt::default(), height)
+        repaint_output_with(rl, &status_prompt(), height)
     }
 
     /// [`repaint_output_on`] with `prompt` in place of the default one.
@@ -10750,7 +10740,7 @@ mod tests {
                 ColumnarMenu::default().with_name("completion_menu"),
             )));
         rl.handle_event(
-            &DefaultPrompt::default(),
+            &status_prompt(),
             ReedlineEvent::Menu("completion_menu".to_string()),
         )
         .expect("menu opens");
@@ -10777,7 +10767,7 @@ mod tests {
                 ColumnarMenu::default().with_name("completion_menu"),
             )));
         rl.handle_event(
-            &DefaultPrompt::default(),
+            &status_prompt(),
             ReedlineEvent::Menu("completion_menu".to_string()),
         )
         .expect("menu opens");
@@ -11063,7 +11053,7 @@ mod tests {
 
     /// A [`FooterPrompt`] with [`FOOTER_TEXT`] as its footer.
     fn footer_prompt() -> FooterPrompt {
-        FooterPrompt(DefaultPrompt::default(), FOOTER_TEXT)
+        FooterPrompt(status_prompt(), FOOTER_TEXT)
     }
 
     /// Whether the status line, the last menu entry and the footer's last
@@ -11080,7 +11070,7 @@ mod tests {
             .with_ansi_colors(false)
             .with_completer(Box::new(DefaultCompleter::new(words)))
             .with_menu(menu);
-        let prompt = FooterPrompt(DefaultPrompt::default(), footer);
+        let prompt = FooterPrompt(status_prompt(), footer);
         rl.handle_event(&prompt, ReedlineEvent::Menu("completion_menu".to_string()))
             .expect("menu opens");
 
@@ -11146,7 +11136,7 @@ mod tests {
     #[test]
     fn footer_is_asked_with_the_screen_width() {
         let (mut rl, _) = engine_with_status_line();
-        let prompt = FooterPrompt(DefaultPrompt::default(), "width={width}");
+        let prompt = FooterPrompt(status_prompt(), "width={width}");
 
         let output = repaint_output_with(&mut rl, &prompt, 10);
 
@@ -11217,7 +11207,7 @@ mod tests {
     #[case::with_a_footer("foot1\nfoot2")]
     fn typing_under_a_status_line_draws_in_place(#[case] footer: &'static str) {
         let (mut rl, _) = engine_with_status_line();
-        let prompt = FooterPrompt(DefaultPrompt::default(), footer);
+        let prompt = FooterPrompt(status_prompt(), footer);
         repaint_output_with(&mut rl, &prompt, 10);
         let start = rl.painter.captured_for_test().len();
 
@@ -11271,5 +11261,76 @@ mod tests {
         let _file = EditorFile::create(&path, "buffer").unwrap();
         assert!(!fs::symlink_metadata(&path).unwrap().is_symlink());
         assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
+    }
+
+    /// Only a batch of many input events reads on for the rest of a paste. A
+    /// resize used to count as one by itself, which held every redraw it asked
+    /// for back by the paste wait.
+    #[rstest]
+    #[case::a_resize_alone(vec![Event::Resize(80, 24)], false)]
+    #[case::resizes_only(vec![Event::Resize(80, 24); EVENTS_THRESHOLD + 5], false)]
+    #[case::a_few_keys_and_a_resize(
+        vec![Event::Key(ch('a')), Event::Resize(80, 24), Event::Key(ch('b'))],
+        false
+    )]
+    #[case::a_paste(vec![Event::Key(ch('a')); EVENTS_THRESHOLD + 1], true)]
+    #[case::just_short_of_a_paste(vec![Event::Key(ch('a')); EVENTS_THRESHOLD], false)]
+    fn only_many_input_events_look_like_a_paste(#[case] events: Vec<Event>, #[case] paste: bool) {
+        assert_eq!(looks_like_paste(&events), paste);
+    }
+
+    #[test]
+    fn a_resize_during_a_paste_still_reads_on() {
+        let mut events = vec![Event::Key(ch('a')); EVENTS_THRESHOLD + 1];
+        events.insert(3, Event::Resize(100, 30));
+        assert!(looks_like_paste(&events));
+    }
+
+    /// A click that comes after a resize in the same batch was made on the
+    /// resized screen. It used to be handled before the resize, against the
+    /// layout of the last paint, and moved the cursor to wherever that layout
+    /// had put the clicked cell. Handled in order, the resize drops that layout
+    /// first and the click is not trusted.
+    #[test]
+    fn a_click_after_a_resize_in_the_same_batch_is_not_mapped_by_the_old_layout() {
+        let mut reedline = Reedline::create().with_mouse_click(MouseClickMode::Enabled);
+        reedline.painter.force_prompt_anchored_for_test(0);
+        reedline
+            .editor
+            .set_buffer("hello".to_string(), UndoBehavior::CreateUndoPoint);
+        reedline.last_render_snapshot = Some(RenderSnapshot {
+            screen_width: 20,
+            screen_height: 10,
+            prompt_start_row: 0,
+            prompt_height: 1,
+            large_buffer: false,
+            prompt_str_left: "".to_string(),
+            prompt_indicator: "".to_string(),
+            before_cursor: "hello".to_string(),
+            after_cursor: "".to_string(),
+            first_buffer_col: 0,
+            menu_active: false,
+            menu_start_row: None,
+            status_start_row: None,
+            large_buffer_extra_rows_after_prompt: None,
+            large_buffer_offset: None,
+            right_prompt: None,
+        });
+        let click = Event::Mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 1,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+
+        let _ = reedline
+            .process_input_batch(
+                &DefaultPrompt::default(),
+                vec![Event::Resize(30, 10), click, Event::Resize(40, 10)],
+            )
+            .unwrap();
+
+        assert_eq!(reedline.current_insertion_point(), 5);
+        assert_eq!(reedline.painter.screen_width(), 40);
     }
 }

@@ -14,172 +14,11 @@ use crate::{
     UndoBehavior,
 };
 
+pub use crate::utils::selection::{parse_selection_char, Pick, Place, Selection};
+
 /// Appended to whatever `truncate_with_ansi` keeps, so callers must allow at
 /// least its width.
 const TRUNCATION_SUFFIX: &str = "...";
-
-/// Index result obtained from parsing a string with an index marker
-/// For example, the next string:
-///     "this is an example :10"
-///
-/// Contains an index marker :10. This marker indicates that the user
-/// may want to select the 10th element from a list
-#[derive(Debug, PartialEq, Eq)]
-pub struct ParseResult<'buffer> {
-    /// Text before the marker
-    pub remainder: &'buffer str,
-    /// Parsed value from the marker
-    pub index: Option<usize>,
-    /// Marker representation as string
-    pub marker: Option<&'buffer str>,
-    /// Direction of the search based on the marker
-    pub action: ParseAction,
-    /// Prefix to search for
-    pub prefix: Option<&'buffer str>,
-}
-
-/// Direction of the index found in the string
-#[derive(Debug, PartialEq, Eq)]
-pub enum ParseAction {
-    /// Forward index search
-    ForwardSearch,
-    /// Backward index search
-    BackwardSearch,
-    /// Last token
-    LastToken,
-    /// Last executed command.
-    LastCommand,
-    /// Backward search for a prefix
-    BackwardPrefixSearch,
-}
-
-/// Splits a string that contains a marker character
-///
-/// ## Example usage
-/// ```
-/// use reedline::menu_functions::{parse_selection_char, ParseAction, ParseResult};
-///
-/// let parsed = parse_selection_char("this is an example!10", '!');
-///
-/// assert_eq!(
-///     parsed,
-///     ParseResult {
-///         remainder: "this is an example",
-///         index: Some(10),
-///         marker: Some("!10"),
-///         action: ParseAction::ForwardSearch,
-///         prefix: None,
-///     }
-/// )
-///
-/// ```
-pub fn parse_selection_char(buffer: &str, marker: char) -> ParseResult<'_> {
-    if buffer.is_empty() {
-        return ParseResult {
-            remainder: buffer,
-            index: None,
-            marker: None,
-            action: ParseAction::ForwardSearch,
-            prefix: None,
-        };
-    }
-
-    let mut input = buffer.chars().peekable();
-
-    let mut index = 0;
-    while let Some(char) = input.next() {
-        if char == marker {
-            match input.peek() {
-                #[cfg(feature = "bashisms")]
-                Some(&x) if x == marker => {
-                    return ParseResult {
-                        remainder: &buffer[0..index],
-                        index: Some(0),
-                        marker: Some(&buffer[index..index + 2 * marker.len_utf8()]),
-                        action: ParseAction::LastCommand,
-                        prefix: None,
-                    };
-                }
-                #[cfg(feature = "bashisms")]
-                Some(&x) if x == '$' => {
-                    return ParseResult {
-                        remainder: &buffer[0..index],
-                        index: Some(0),
-                        marker: Some(&buffer[index..index + 2]),
-                        action: ParseAction::LastToken,
-                        prefix: None,
-                    };
-                }
-                Some(&x) if x.is_ascii_digit() || x == '-' => {
-                    // `None` once the number no longer fits: no entry has
-                    // it, and a wrapped one would name another.
-                    let mut count: Option<usize> = Some(0);
-                    let mut size: usize = marker.len_utf8();
-                    let action = if x == '-' {
-                        size += 1;
-                        let _ = input.next();
-                        ParseAction::BackwardSearch
-                    } else {
-                        ParseAction::ForwardSearch
-                    };
-                    while let Some(&c) = input.peek() {
-                        if let Some(c) = c.to_digit(10) {
-                            let _ = input.next();
-                            count = count
-                                .and_then(|count| count.checked_mul(10))
-                                .and_then(|count| count.checked_add(c as usize));
-                            size += 1;
-                        } else {
-                            return ParseResult {
-                                remainder: &buffer[0..index],
-                                index: count,
-                                marker: Some(&buffer[index..index + size]),
-                                action,
-                                prefix: None,
-                            };
-                        }
-                    }
-                    return ParseResult {
-                        remainder: &buffer[0..index],
-                        index: count,
-                        marker: Some(&buffer[index..index + size]),
-                        action,
-                        prefix: None,
-                    };
-                }
-                #[cfg(feature = "bashisms")]
-                Some(&x) if x.is_ascii_alphabetic() => {
-                    return ParseResult {
-                        remainder: &buffer[0..index],
-                        index: Some(0),
-                        marker: Some(&buffer[index..index + marker.len_utf8()]),
-                        action: ParseAction::BackwardPrefixSearch,
-                        prefix: Some(&buffer[index + marker.len_utf8()..buffer.len()]),
-                    };
-                }
-                None => {
-                    return ParseResult {
-                        remainder: &buffer[0..index],
-                        index: Some(0),
-                        marker: Some(&buffer[index..buffer.len()]),
-                        action: ParseAction::ForwardSearch,
-                        prefix: Some(&buffer[index..buffer.len()]),
-                    };
-                }
-                _ => {}
-            }
-        }
-        index += char.len_utf8();
-    }
-
-    ParseResult {
-        remainder: buffer,
-        index: None,
-        marker: None,
-        action: ParseAction::ForwardSearch,
-        prefix: None,
-    }
-}
 
 /// Find differing substring between two strings.
 ///
@@ -573,9 +412,9 @@ impl CompletionDisplay {
 /// (see [`escape_control_keep_sgr`]).
 ///
 /// `value` is never touched: it is what accepting inserts, and the buffer
-/// renders it escaped. Escaping shifts the characters `match_indices` points
-/// at, so a rewritten entry drops them and its highlighting falls back to
-/// finding the typed text. A clean list keeps its `Arc`.
+/// renders it escaped. Escaping shows a control character as two, so the
+/// graphemes `match_indices` points at move with it (see [`shown_indices`]).
+/// A clean list keeps its `Arc`.
 pub(crate) fn escape_suggestions(values: Suggestions) -> Suggestions {
     let mut escaped: Option<Vec<Suggestion>> = None;
     for (i, suggestion) in values.iter().enumerate() {
@@ -600,16 +439,23 @@ fn escape_suggestion(suggestion: &Suggestion) -> Option<Suggestion> {
 
     // Only a `display_override` is styled by the completer. Shown bare, `value`
     // is data, so its SGR is escaped too.
-    let shown = match &suggestion.display_override {
-        Some(display) => escaped(display),
-        None => changed(escape_control(&suggestion.value)),
+    let (shown, keep_sgr) = match &suggestion.display_override {
+        Some(display) => (escaped(display), true),
+        None => (changed(escape_control(&suggestion.value)), false),
     };
 
     let mut out: Option<Suggestion> = None;
     if let Some(shown) = shown {
         let out = out.get_or_insert_with(|| suggestion.clone());
         out.display_override = Some(shown);
-        out.match_indices = None;
+        out.match_indices = suggestion.match_indices.as_deref().map(|indices| {
+            shown_indices(
+                suggestion.display_value(),
+                indices,
+                keep_sgr,
+                escape_control,
+            )
+        });
     }
     if let Some(description) = suggestion.description.as_deref().and_then(escaped) {
         out.get_or_insert_with(|| suggestion.clone()).description = Some(description);
@@ -622,6 +468,68 @@ fn escape_suggestion(suggestion: &Suggestion) -> Option<Suggestion> {
         }
     }
     out
+}
+
+/// `indices`, graphemes of `text` as a completer matched them, moved onto the
+/// graphemes of what `text` is shown as: each of its graphemes as `show` has
+/// it, and with `keep_sgr` its SGR as it is, which takes no grapheme and, as
+/// when a menu styles the text, ends one. A grapheme shown is matched when any
+/// part of it is: one that `show` makes two (`^G`) matches as two, and a
+/// combining mark that joins the `G` after it takes its match along.
+pub(crate) fn shown_indices(
+    text: &str,
+    indices: &[usize],
+    keep_sgr: bool,
+    show: impl Fn(&str) -> Cow<'_, str>,
+) -> Vec<usize> {
+    let mut matched = indices.to_vec();
+    matched.sort_unstable();
+    let mut moved = Vec::with_capacity(indices.len());
+    // What the graphemes since the last SGR are shown as, the bytes of it that
+    // matched, and how many graphemes were shown before.
+    let (mut run, mut marks, mut before) = (String::new(), Vec::new(), 0);
+    let mut rest = text;
+    let mut from = 0;
+    while !rest.is_empty() {
+        if let Some(len) = sgr_len(rest).filter(|_| keep_sgr) {
+            before += mark_run(&run, &marks, before, &mut moved);
+            run.clear();
+            marks.clear();
+            rest = &rest[len..];
+            continue;
+        }
+        let Some(grapheme) = rest.graphemes(true).next() else {
+            break;
+        };
+        let start = run.len();
+        run.push_str(&show(grapheme));
+        if run.len() > start && matched.binary_search(&from).is_ok() {
+            marks.push(start..run.len());
+        }
+        from += 1;
+        rest = &rest[grapheme.len()..];
+    }
+    mark_run(&run, &marks, before, &mut moved);
+    moved
+}
+
+/// Pushes onto `moved` the place of each grapheme of `run` that overlaps one of
+/// the byte ranges `marks`, which are in order, counting from `first`. Returns
+/// how many graphemes `run` has.
+fn mark_run(run: &str, marks: &[Range<usize>], first: usize, moved: &mut Vec<usize>) -> usize {
+    let mut marks = marks.iter().peekable();
+    let mut count = 0;
+    for (at, grapheme) in run.grapheme_indices(true) {
+        while marks.next_if(|mark| mark.end <= at).is_some() {}
+        if marks
+            .peek()
+            .is_some_and(|mark| mark.start < at + grapheme.len())
+        {
+            moved.push(first + count);
+        }
+        count += 1;
+    }
+    count
 }
 
 /// Longest common prefix of what the suggestions would leave on the line.
@@ -1159,7 +1067,8 @@ mod tests {
         assert_eq!(escaped[0].display_value(), "foo^[[2Kbar");
         assert_eq!(escaped[0].description.as_deref(), Some("^[]52;c;aGk=^G"));
         assert_eq!(escaped[0].extra, Some(vec!["^[[Gx".to_string()]));
-        assert_eq!(escaped[0].match_indices, None);
+        // `foo` matched, and comes before what was escaped.
+        assert_eq!(escaped[0].match_indices, Some(vec![0, 1, 2]));
         assert_eq!(escaped[1], styled);
         assert_eq!(escaped[2].value, concealed.value);
         assert_eq!(escaped[2].display_value(), "^[[8mevil^[[0mfoo");
@@ -1269,160 +1178,6 @@ mod tests {
         editor.set_edit_mode(PromptEditMode::Vi(PromptViMode::Insert));
 
         assert_eq!(editor.completion_point(), editor.insertion_point());
-    }
-
-    #[test]
-    fn parse_row_test() {
-        let input = "search:6";
-        let res = parse_selection_char(input, ':');
-
-        assert_eq!(res.remainder, "search");
-        assert_eq!(res.index, Some(6));
-        assert_eq!(res.marker, Some(":6"));
-    }
-
-    #[cfg(feature = "bashisms")]
-    #[test]
-    fn handles_multi_byte_char_as_marker_and_number() {
-        let buffer = "searchは6";
-        let parse_result = parse_selection_char(buffer, 'は');
-
-        assert_eq!(parse_result.remainder, "search");
-        assert_eq!(parse_result.index, Some(6));
-        assert_eq!(parse_result.marker, Some("は6"));
-    }
-
-    #[cfg(feature = "bashisms")]
-    #[test]
-    fn handles_multi_byte_char_as_double_marker() {
-        let buffer = "Testはは";
-        let parse_result = parse_selection_char(buffer, 'は');
-
-        assert_eq!(parse_result.remainder, "Test");
-        assert_eq!(parse_result.index, Some(0));
-        assert_eq!(parse_result.marker, Some("はは"));
-        assert!(matches!(parse_result.action, ParseAction::LastCommand));
-    }
-
-    #[cfg(feature = "bashisms")]
-    #[test]
-    fn handles_multi_byte_char_as_remainder() {
-        let buffer = "Testは!!";
-        let parse_result = parse_selection_char(buffer, '!');
-
-        assert_eq!(parse_result.remainder, "Testは");
-        assert_eq!(parse_result.index, Some(0));
-        assert_eq!(parse_result.marker, Some("!!"));
-        assert!(matches!(parse_result.action, ParseAction::LastCommand));
-    }
-
-    #[cfg(feature = "bashisms")]
-    #[test]
-    fn parse_double_char() {
-        let input = "search!!";
-        let res = parse_selection_char(input, '!');
-
-        assert_eq!(res.remainder, "search");
-        assert_eq!(res.index, Some(0));
-        assert_eq!(res.marker, Some("!!"));
-        assert!(matches!(res.action, ParseAction::LastCommand));
-    }
-
-    #[cfg(feature = "bashisms")]
-    #[test]
-    fn parse_last_token() {
-        let input = "!$";
-        let res = parse_selection_char(input, '!');
-
-        assert_eq!(res.remainder, "");
-        assert_eq!(res.index, Some(0));
-        assert_eq!(res.marker, Some("!$"));
-        assert!(matches!(res.action, ParseAction::LastToken));
-    }
-
-    #[test]
-    fn parse_row_other_marker_test() {
-        let input = "search?9";
-        let res = parse_selection_char(input, '?');
-
-        assert_eq!(res.remainder, "search");
-        assert_eq!(res.index, Some(9));
-        assert_eq!(res.marker, Some("?9"));
-    }
-
-    #[test]
-    fn parse_row_double_test() {
-        let input = "ls | where:16";
-        let res = parse_selection_char(input, ':');
-
-        assert_eq!(res.remainder, "ls | where");
-        assert_eq!(res.index, Some(16));
-        assert_eq!(res.marker, Some(":16"));
-    }
-
-    #[test]
-    fn parse_row_empty_test() {
-        let input = ":10";
-        let res = parse_selection_char(input, ':');
-
-        assert_eq!(res.remainder, "");
-        assert_eq!(res.index, Some(10));
-        assert_eq!(res.marker, Some(":10"));
-    }
-
-    #[test]
-    fn parse_row_fake_indicator_test() {
-        let input = "let a: another :10";
-        let res = parse_selection_char(input, ':');
-
-        assert_eq!(res.remainder, "let a: another ");
-        assert_eq!(res.index, Some(10));
-        assert_eq!(res.marker, Some(":10"));
-    }
-
-    #[test]
-    fn parse_row_no_number_test() {
-        let input = "let a: another:";
-        let res = parse_selection_char(input, ':');
-
-        assert_eq!(res.remainder, "let a: another");
-        assert_eq!(res.index, Some(0));
-        assert_eq!(res.marker, Some(":"));
-    }
-
-    #[test]
-    fn parse_empty_buffer_test() {
-        let input = "";
-        let res = parse_selection_char(input, ':');
-
-        assert_eq!(res.remainder, "");
-        assert_eq!(res.index, None);
-        assert_eq!(res.marker, None);
-    }
-
-    #[test]
-    fn parse_negative_direction() {
-        let input = "!-2";
-        let res = parse_selection_char(input, '!');
-
-        assert_eq!(res.remainder, "");
-        assert_eq!(res.index, Some(2));
-        assert_eq!(res.marker, Some("!-2"));
-        assert!(matches!(res.action, ParseAction::BackwardSearch));
-    }
-
-    // A number past `usize` has no index, rather than one wrapped around to
-    // a small number that names something else.
-    #[rstest]
-    #[case::ending_the_input("!99999999999999999999", "!99999999999999999999")]
-    #[case::before_more_text("!18446744073709551617 x", "!18446744073709551617")]
-    #[case::counting_back("!-99999999999999999999", "!-99999999999999999999")]
-    fn parse_number_too_large_has_no_index(#[case] input: &str, #[case] marker: &str) {
-        let res = parse_selection_char(input, '!');
-
-        assert_eq!(res.remainder, "");
-        assert_eq!(res.index, None);
-        assert_eq!(res.marker, Some(marker));
     }
 
     #[rstest]
@@ -1957,5 +1712,70 @@ mod tests {
         #[case] expected: &str,
     ) {
         assert_eq!(expected, truncate_with_ansi(value, max_width));
+    }
+
+    /// A completer's match indices count the graphemes of what it gave. They
+    /// used to be dropped once escaping changed the text, so a fuzzy match lost
+    /// its highlighting to a search for the typed text. They move with the
+    /// escape instead.
+    #[rstest]
+    #[case::after_a_control(None, "a\x07bc", vec![2, 3], vec![3, 4])]
+    #[case::the_control_itself(None, "a\x07b", vec![1], vec![1, 2])]
+    #[case::sgr_escaped_in_a_value(None, "\x1b[1mx", vec![4], vec![5])]
+    #[case::sgr_kept_in_a_display(Some("\x1b[1mx\x1b[0m\x01y"), "xy", vec![2], vec![3])]
+    fn match_indices_move_with_the_escape(
+        #[case] display: Option<&str>,
+        #[case] value: &str,
+        #[case] indices: Vec<usize>,
+        #[case] moved: Vec<usize>,
+    ) {
+        let suggestion = Suggestion {
+            value: value.to_string(),
+            display_override: display.map(str::to_string),
+            match_indices: Some(indices),
+            ..Default::default()
+        };
+        let escaped = escape_suggestions(vec![suggestion].into());
+        assert_eq!(escaped[0].match_indices, Some(moved));
+    }
+
+    #[test]
+    fn moved_indices_highlight_what_matched() {
+        let suggestion = Suggestion {
+            value: "a\x07bc".to_string(),
+            match_indices: Some(vec![2, 3]),
+            ..Default::default()
+        };
+        let escaped = escape_suggestions(vec![suggestion].into());
+        let shown = escaped[0].display_value();
+        let indices = get_match_indices(shown, &escaped[0].match_indices, "zz");
+        let rendered = style_suggestion(
+            shown,
+            &indices,
+            &Style::new(),
+            &Style::new().underline(),
+            None,
+        );
+        assert!(rendered.ends_with("\x1b[4mbc\x1b[0m"), "{rendered:?}");
+    }
+
+    /// A completer's indices need not be in order, nor given once each.
+    #[test]
+    fn shown_indices_take_indices_in_any_order() {
+        let shown = |indices: &[usize]| shown_indices("a\x07bc", indices, false, escape_control);
+        assert_eq!(shown(&[3, 2, 3]), vec![3, 4]);
+        assert_eq!(shown(&[2, 3]), vec![3, 4]);
+    }
+
+    #[test]
+    fn escaped_indices_stay_aligned_when_combining_mark_follows_escaped_control() {
+        let suggestion = Suggestion {
+            value: "\x07\u{301}b".into(),
+            match_indices: Some(vec![2]),
+            ..Default::default()
+        };
+        let escaped = escape_suggestions(vec![suggestion].into());
+        assert_eq!(escaped[0].display_value(), "^G\u{301}b");
+        assert_eq!(escaped[0].match_indices, Some(vec![2]));
     }
 }
