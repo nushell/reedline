@@ -384,6 +384,18 @@ impl CompletionPhase {
     }
 }
 
+/// What [`CompletionDisplay::apply_common_prefix`] did to the line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CommonPrefix {
+    /// Nothing was inserted: the choices are stale, or share nothing more.
+    Unchanged,
+    /// A prefix was inserted, and the choices no longer fit the line: the
+    /// menu has to ask the completer again.
+    Inserted,
+    /// A prefix was inserted, and the choices were moved onto it.
+    Retained,
+}
+
 /// A menu's suggestions, tied to the buffer they were computed against.
 /// Spans are validated before reaching the buffer.
 #[derive(Default)]
@@ -489,6 +501,10 @@ impl CompletionDisplay {
     }
 
     /// Apply partial completion (completer-supplied or derived). No-op and returns false when stale or unchanged.
+    ///
+    /// The built-in menus go through `apply_common_prefix`, which also keeps
+    /// the choices over the inserted prefix. This stays for menus outside
+    /// reedline, which can build a display through [`Self::from_result`].
     pub fn common_prefix(&self, editor: &mut Editor) -> bool {
         self.partial_for(editor)
             .is_some_and(|partial| apply_partial(&partial, editor))
@@ -504,14 +520,18 @@ impl CompletionDisplay {
         }
     }
 
-    /// Keep the existing choices when all of them extend one replacement span.
-    /// Querying after inserting a prefix such as "a " would complete the next argument.
-    pub(super) fn apply_common_prefix(&mut self, editor: &mut Editor, fresh: bool) -> bool {
+    /// Apply partial completion as [`Self::common_prefix`] does, and keep the
+    /// existing choices when all of them extend one replacement span.
+    ///
+    /// Asking the completer again after inserting a prefix such as "a " would
+    /// complete the next argument instead. A choice may be the prefix itself,
+    /// and may be the only one: it is still what the line was completed from.
+    pub(super) fn apply_common_prefix(&mut self, editor: &mut Editor, fresh: bool) -> CommonPrefix {
         let Some(partial) = self.partial_for(editor) else {
-            return false;
+            return CommonPrefix::Unchanged;
         };
         let can_retain = fresh
-            && self.values.len() > 1
+            && !self.values.is_empty()
             && partial.span.end == editor.insertion_point()
             && editor
                 .get_buffer()
@@ -520,25 +540,23 @@ impl CompletionDisplay {
                     base == self.shortest_base_string && partial.insert.len() > base.len()
                 })
             && self.values.iter().all(|value| {
-                value.span == partial.span
-                    && value.value.len() > partial.insert.len()
-                    && value.value.starts_with(&partial.insert)
+                value.span == partial.span && value.value.starts_with(&partial.insert)
             });
         if !apply_partial(&partial, editor) {
-            return false;
+            return CommonPrefix::Unchanged;
         }
-        if can_retain {
-            let span = Span::new(partial.span.start, editor.insertion_point());
-            self.shortest_base_string = partial.into_owned().insert;
-            for value in Arc::make_mut(&mut self.values) {
-                value.span = span;
-            }
-            self.computed_for =
-                CompletionOrigin::new(editor.get_buffer(), editor.insertion_point());
-            self.partial = None;
-            self.retained_prefix = true;
+        if !can_retain {
+            return CommonPrefix::Inserted;
         }
-        true
+        let span = Span::new(partial.span.start, editor.insertion_point());
+        self.shortest_base_string = partial.into_owned().insert;
+        for value in Arc::make_mut(&mut self.values) {
+            value.span = span;
+        }
+        self.computed_for = CompletionOrigin::new(editor.get_buffer(), editor.insertion_point());
+        self.partial = None;
+        self.retained_prefix = true;
+        CommonPrefix::Retained
     }
 
     /// The editor is still at the prefix we inserted, so menu navigation keeps these choices.
@@ -1456,6 +1474,83 @@ mod tests {
             .expect("a fresh result always has a display")
     }
 
+    /// Suggestions of `value` over `range` each
+    fn suggestions(values: &[(&str, Range<usize>)]) -> Vec<Suggestion> {
+        values
+            .iter()
+            .map(|(value, range)| Suggestion {
+                value: value.to_string(),
+                span: Span::new(range.start, range.end),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    /// Whether Tab inserted a common prefix, as the menus apply it to fresh
+    /// results
+    fn applied(display: &mut CompletionDisplay, editor: &mut Editor) -> bool {
+        display.apply_common_prefix(editor, true) != CommonPrefix::Unchanged
+    }
+
+    /// Values that all extend one span ending at the cursor stay the choices
+    /// over the prefix they share, the one equal to the prefix and a lone one
+    /// alike, and their spans move onto it. Provisional results are asked
+    /// for again instead.
+    #[rstest]
+    #[case::two_values(&["a b", "a c"], "foo a ")]
+    #[case::one_is_the_prefix(&["a b", "a b c"], "foo a b")]
+    #[case::a_lone_value(&["a b"], "foo a b")]
+    fn a_common_prefix_keeps_the_choices_that_extend_it(
+        #[case] values: &[&str],
+        #[case] expected: &str,
+        #[values(true, false)] fresh: bool,
+    ) {
+        let mut editor = editor_with("foo ");
+        let values = values
+            .iter()
+            .map(|value| (*value, 4..4))
+            .collect::<Vec<_>>();
+        let mut display = display_for(&editor, suggestions(&values));
+
+        let outcome = display.apply_common_prefix(&mut editor, fresh);
+
+        assert_eq!(editor.get_buffer(), expected);
+        if !fresh {
+            assert_eq!(outcome, CommonPrefix::Inserted);
+            assert!(!display.retains_prefix_for(&editor));
+            return;
+        }
+        assert_eq!(outcome, CommonPrefix::Retained);
+        assert!(display.retains_prefix_for(&editor));
+        let last = values.len() - 1;
+        display.accept(last, &mut editor, None);
+        assert_eq!(editor.get_buffer(), format!("foo {}", values[last].0));
+    }
+
+    /// A prefix the values do not all extend from the cursor is inserted,
+    /// and the menu has to ask for new choices: when their spans differ, and
+    /// when the cursor stands before the end of their span.
+    #[rstest]
+    #[case::spans_differ("x ab", 4, &[("abc1", 2..4), ("x abc2", 0..4)], "x abc")]
+    #[case::cursor_before_the_span_end("ab cd", 1, &[("abx1", 0..2), ("abx2", 0..2)], "abx cd")]
+    fn a_common_prefix_the_choices_cannot_keep_asks_again(
+        #[case] line: &str,
+        #[case] cursor: usize,
+        #[case] values: &[(&str, Range<usize>)],
+        #[case] expected: &str,
+    ) {
+        let mut editor = editor_with(line);
+        editor.line_buffer_mut().set_insertion_point(cursor);
+        let mut display = display_for(&editor, suggestions(values));
+
+        assert_eq!(
+            display.apply_common_prefix(&mut editor, true),
+            CommonPrefix::Inserted
+        );
+        assert_eq!(editor.get_buffer(), expected);
+        assert!(!display.retains_prefix_for(&editor));
+    }
+
     /// Tab on `line` with suggestions that replace different spans: only text that
     /// every suggestion would leave on the line is inserted.
     #[rstest]
@@ -1488,9 +1583,9 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        let display = display_for(&editor, values);
+        let mut display = display_for(&editor, values);
 
-        assert_eq!(display.common_prefix(&mut editor), line != expected);
+        assert_eq!(applied(&mut display, &mut editor), line != expected);
         assert_eq!(editor.get_buffer(), expected);
     }
 
@@ -1522,11 +1617,11 @@ mod tests {
             2,
         );
         let mut editor = editor_with(line);
-        let display =
+        let mut display =
             CompletionDisplay::from_result(completer.complete(line, line.len()), &[], &editor)
                 .expect("a fresh result always has a display");
 
-        assert_eq!(display.common_prefix(&mut editor), line != expected);
+        assert_eq!(applied(&mut display, &mut editor), line != expected);
         assert_eq!(editor.get_buffer(), expected);
     }
 
@@ -1544,9 +1639,9 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        let display = display_for(&editor, values);
+        let mut display = display_for(&editor, values);
 
-        assert!(display.common_prefix(&mut editor));
+        assert!(applied(&mut display, &mut editor));
         assert_eq!(editor.get_buffer(), "abaaa");
     }
 

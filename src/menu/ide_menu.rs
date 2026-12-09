@@ -3,7 +3,7 @@ use crate::{
     core_editor::Editor,
     menu_functions::{
         available_lines, get_match_indices, resolve_completer_input, scroll_offset,
-        style_suggestion, truncate_with_ansi, CompletionDisplay, CompletionPhase,
+        style_suggestion, truncate_with_ansi, CommonPrefix, CompletionDisplay, CompletionPhase,
     },
     painting::{line_width, Painter},
     Completer, Suggestion,
@@ -879,16 +879,17 @@ impl Menu for IdeMenu {
             self.update_values(editor, completer);
         }
 
-        if !self
+        match self
             .completions
             .apply_common_prefix(editor, !self.phase.provisional())
         {
-            return false;
-        }
-        if !self.completions.retains_prefix_for(editor) {
-            self.update_values(editor, completer);
-        } else if let Some(MenuEvent::Activate(updated)) = &mut self.event {
-            *updated = true;
+            CommonPrefix::Unchanged => return false,
+            CommonPrefix::Inserted => self.update_values(editor, completer),
+            CommonPrefix::Retained => {
+                if let Some(MenuEvent::Activate(updated)) = &mut self.event {
+                    *updated = true;
+                }
+            }
         }
         true
     }
