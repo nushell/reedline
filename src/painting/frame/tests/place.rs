@@ -56,7 +56,7 @@ fn anchored(
 /// screen of [`WIDTH`] columns and four rows.
 fn written(frame: &Frame) -> String {
     let mut out = Vec::new();
-    write_frame(frame, 0..frame.height(), 0, WIDTH, 4, &mut out).expect("writing to a Vec");
+    write_frame(frame, 0..frame.height(), 0, None, WIDTH, 4, &mut out).expect("writing to a Vec");
     String::from_utf8(out).expect("the writer sends text")
 }
 
@@ -317,8 +317,8 @@ fn a_run_put_later_is_over_the_one_put_before_it() {
 
 /// What is under a run is not written: the text before it, the text after
 /// it from a move to its column, then the run from a move to its own, each
-/// in its style. The screen was cleared first, so nothing is left to
-/// erase around what is written.
+/// in its style. A paint of all rows clears the screen first, so nothing
+/// is left to erase around what it wrote.
 #[test]
 fn the_writer_sends_the_text_around_a_run_and_then_the_run() {
     let (frame, _) = anchored(text("\x1b[31mabcdefghij"), "\x1b[7mXY\x1b[0m\nZ", 3, (3, 0));

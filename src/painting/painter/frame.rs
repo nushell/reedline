@@ -9,8 +9,8 @@ use nu_ansi_term::Style;
 use std::{borrow::Cow, ops::Range};
 
 use crate::painting::frame::{
-    click_offset, layout, make_room, rows_in, rows_of, write_frame, Frame, Hit, LayoutInput, Marks,
-    MenuSlot, Position, Source,
+    click_offset, layout, make_room, rows_drawn, rows_in, rows_of, write_frame, Frame, Hit,
+    LayoutInput, Marks, MenuSlot, OnScreen, Position, Source,
 };
 
 use super::*;
@@ -29,6 +29,12 @@ use super::*;
 /// remember here. The next paint itself replaces the frame or, drawn by
 /// the streaming painter, drops it: [`Painter::repaint_buffer`] takes it
 /// before either painter runs.
+///
+/// The next frame paint also writes over it: only the lines that differ
+/// from this frame are sent. That asks more than a click does, which only
+/// needs the prompt to be where it was. The cells have to be the ones this
+/// paint wrote, so on top of the anchor and the size nothing may have gone
+/// to the terminal since, see [`Painter::frame_is_still_on_screen`].
 pub(super) struct PaintedFrame {
     frame: Frame,
     /// The frame rows shown, as [`Frame::viewport`] chose them. A row the
@@ -40,6 +46,18 @@ pub(super) struct PaintedFrame {
     anchor: u16,
     /// Columns and rows of the screen it was drawn on.
     size: (u16, u16),
+    /// The size the terminal gave when it was drawn, `None` where it gave
+    /// none. Not always `size`, whose height may be a measured one, and
+    /// what tells of a window resized before the event of it is read.
+    reported: Option<(u16, u16)>,
+    /// How many of the rows shown were drawn, which is all the screen had
+    /// rows for.
+    rows: u16,
+    /// What `W::writes` said when the paint was flushed.
+    writes: u64,
+    /// The semantic mark the paint sent last, which is what the terminal
+    /// takes the cells of the next one for until it is sent another.
+    pen: Option<String>,
 }
 
 /// What the frame of the next paint has above its menu, measured before the
@@ -431,6 +449,7 @@ impl Painter {
 
         // No synchronized update of its own, as in `repaint_buffer` (#1302).
         // One `print_external_message` left open is still ended below.
+        let previous = self.painted_frame.take();
         let painted = (|| -> Result<()> {
             let room = make_room(self.prompt_start_row.last_known_row(), room_for, height);
             if room.scroll > 0 {
@@ -438,24 +457,58 @@ impl Painter {
             }
             self.prompt_start_row.mark_verified(room.anchor);
 
+            // The frame before this one is still what the screen shows
+            // where the prompt starts on its row and nothing was scrolled
+            // just now. A scroll would take its rows along, but only on a
+            // screen that has no more rows than the painter holds it to
+            // have: on a taller one the line feeds move the cursor and
+            // nothing else, and the rows are not where the anchor says.
+            // So after a scroll all rows are written. The marks a row
+            // written on its own may be told again are the one of the
+            // input and, once the terminal has the prompt's start, the one
+            // of a prompt drawn again.
+            let resume: Vec<&str> = marks
+                .iter()
+                .flat_map(|marks| {
+                    let prompt = self.prompt_marked.then_some(marks.prompt.as_str());
+                    prompt.into_iter().chain([marks.input.as_str()])
+                })
+                .collect();
+            let on_screen = previous
+                .as_ref()
+                .filter(|painted| room.scroll == 0 && room.anchor == painted.anchor)
+                .map(|painted| OnScreen {
+                    frame: &painted.frame,
+                    top: painted.shown.start,
+                    rows: painted.rows,
+                    resume: &resume,
+                    pen: painted.pen.as_deref(),
+                });
+
             // A frame drawn from below the prompt skips the row that says
             // where the input starts. The rows it does draw are input, so
             // the terminal is told ahead of them, as the streaming painter
             // tells it whatever of the prompt is left on screen. A prompt
             // start that was skipped is not sent: it belongs to its row.
-            if let Some(marks) = &marks {
+            // Written over the frame before, the writer sees to it itself
+            // wherever it writes cells after some it skipped.
+            let mut told = None;
+            if let Some(marks) = marks.as_ref().filter(|_| on_screen.is_none()) {
                 if frame.mark_above(shown.start) == Some(marks.input.as_str()) {
                     self.stdout.queue(Print(&marks.input))?;
+                    told = Some(marks.input.clone());
                 }
             }
-            write_frame(
+            let pen = write_frame(
                 &frame,
                 shown.clone(),
                 room.anchor,
+                on_screen.as_ref(),
                 width,
                 height,
                 &mut self.stdout,
-            )?;
+            )?
+            .or(told);
             // Only a paint that wrote the first row sent the prompt's
             // marker. Until one does, the full prompt start stays due.
             if marks.is_some() && shown.contains(&0) && room.anchor < height {
@@ -463,10 +516,15 @@ impl Painter {
             }
             self.record_frame_exit(&frame, &shown, room.anchor, lines, height);
             self.painted_frame = Some(PaintedFrame {
+                rows: rows_drawn(&frame, &shown, room.anchor, height),
                 frame,
                 shown,
                 anchor: room.anchor,
                 size: (width, height),
+                reported: self.stdout.size(),
+                // Set once the paint is flushed, below.
+                writes: 0,
+                pen,
             });
 
             let shape = cursor_config
@@ -480,7 +538,43 @@ impl Painter {
             Ok(())
         })();
         let ended = self.end_frame().and_then(|()| self.stdout.flush());
-        painted.and(ended)
+        let painted = painted.and(ended);
+        // A paint that failed left the screen as nobody knows.
+        match (&painted, &mut self.painted_frame) {
+            (Ok(()), Some(frame)) => frame.writes = self.stdout.writes(),
+            _ => self.painted_frame = None,
+        }
+        painted
+    }
+
+    /// Whether the screen still shows the frame of the last paint, cell for
+    /// cell, so that the next one may write over it what differs and skip
+    /// the rest.
+    ///
+    /// It does while nothing was written to the terminal since that paint
+    /// was flushed, the screen has the size it was drawn on, and the
+    /// prompt's row is verified and the one it was drawn from. An anchor
+    /// that is stale is not enough here, as it is for a click: stale says
+    /// that something the painter does not know of may have drawn.
+    ///
+    /// What a terminal does to its screen on its own, as when the user
+    /// clears it there, is not known to the painter either. A resize, a
+    /// clear through reedline and every new prompt paint in full.
+    ///
+    /// A paint that ran after a resize whose event was not read yet was laid
+    /// out for the old width, and the terminal wrapped or cut it at the new
+    /// one. Its cells are not where the frame has them, so the paint after
+    /// it writes in full too, though the size has not changed since.
+    pub(super) fn frame_is_still_on_screen(&self) -> bool {
+        self.painted_frame.as_ref().is_some_and(|painted| {
+            self.prompt_start_row == PromptStartRow::Verified(painted.anchor)
+                && self.terminal_size == painted.size
+                && self.stdout.size() == painted.reported
+                && painted
+                    .reported
+                    .is_none_or(|(width, _)| width == painted.size.0)
+                && self.stdout.writes() == painted.writes
+        })
     }
 
     /// The frame of the last paint, while the screen still shows it: the

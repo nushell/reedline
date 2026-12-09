@@ -1,4 +1,4 @@
-use super::grid::{Cell, Frame, Row, Source};
+use super::grid::{last_mark, same_start, send_the_same, width_of, Cell, Frame, Row, Source};
 use super::style::CellStyle;
 use std::io::{Result, Write};
 use std::ops::Range;
@@ -30,6 +30,66 @@ pub(crate) fn make_room(anchor: u16, visible: u16, height: u16) -> Room {
     Room { scroll, anchor }
 }
 
+/// How many rows [`write_frame`] draws of the rows `shown` of `frame` from
+/// screen row `anchor` on a screen `height` rows tall: those the frame
+/// has, as far as the screen has rows for them.
+pub(crate) fn rows_drawn(frame: &Frame, shown: &Range<u16>, anchor: u16, height: u16) -> u16 {
+    shown
+        .end
+        .min(frame.height())
+        .saturating_sub(shown.start)
+        .min(height.saturating_sub(anchor))
+}
+
+/// What the screen shows from the row a paint starts on: the rows the
+/// paint before it drew there, and nothing below them.
+///
+/// Only the caller knows whether that still holds. It does when nothing
+/// has written to the terminal since that paint, the screen has the size
+/// it had, and the prompt starts on the row it started on, or on the row
+/// the screen was scrolled to since.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OnScreen<'a> {
+    /// The frame that paint drew.
+    pub(crate) frame: &'a Frame,
+    /// The first of its rows that was drawn.
+    pub(crate) top: u16,
+    /// How many were drawn, see [`rows_drawn`].
+    pub(crate) rows: u16,
+    /// The semantic marks that may be sent a second time, to tell the
+    /// terminal what the cells of a row are when the row that holds the
+    /// mark is not written. The mark that starts a prompt is none of them
+    /// while it stands for a new prompt.
+    pub(crate) resume: &'a [&'a str],
+    /// The semantic mark that paint sent last, as [`write_frame`] answered
+    /// it: what the terminal takes the next cells for. `None` when it is
+    /// not known.
+    pub(crate) pen: Option<&'a str>,
+}
+
+impl OnScreen<'_> {
+    /// The row drawn `offset` rows below the one the paint starts on,
+    /// `None` below the rows that were drawn.
+    fn row(&self, offset: u16) -> Option<&Row> {
+        let drawn = offset < self.rows;
+        self.frame
+            .rows
+            .get(usize::from(self.top + offset))
+            .filter(|_| drawn)
+    }
+
+    /// Whether the terminal wrapped onto the row `offset` rows below the
+    /// one the paint starts on when that paint wrote it, on a screen
+    /// `width` columns wide: see [`wraps_onto`].
+    fn wrapped_onto(&self, offset: u16, width: u16) -> bool {
+        let above = offset.checked_sub(1).and_then(|above| self.row(above));
+        match (above, self.row(offset)) {
+            (Some(above), Some(row)) => wraps_onto(above, row, width),
+            _ => false,
+        }
+    }
+}
+
 /// Draw the rows `shown` of `frame` on the screen, the first of them on
 /// screen row `anchor`, and leave the cursor where the frame puts it.
 ///
@@ -38,18 +98,11 @@ pub(crate) fn make_room(anchor: u16, visible: u16, height: u16) -> Room {
 /// of the screen is drawn. Making room first, by scrolling, is the
 /// caller's job, as are flushing and hiding the cursor while drawing.
 ///
-/// The screen is cleared from `anchor` down first, and every row is
-/// written onto a blank one. Clearing each row behind its text instead
-/// would leave the same cells, but not the same lines: a terminal that
-/// wrapped off a row keeps the two rows as one line, and tmux drops that
-/// only when the row is erased from its first column. A row that was the
-/// end of a wrapped status line and holds a shorter row now would stay
-/// joined to whatever the row below shows next, for a copy and for the
-/// reflow of a resize.
-///
-/// Every row starts with a move to its first column, but for a row the
-/// text wrapped onto: there the terminal wraps, see [`wraps_onto`], and
-/// one cell later the writer moves to where the frame has the cursor.
+/// Without `on_screen` nothing is known of what the screen holds, so it
+/// is cleared from `anchor` down first, and every row is written onto a
+/// blank one. A row starts with a move to its first column, but for a row
+/// the text wrapped onto: there the terminal wraps, see [`wraps_onto`],
+/// and one cell later the writer moves to where the frame has the cursor.
 ///
 /// A row with an [`Aside`](super::grid::Aside), as the right prompt is one,
 /// is not written left to right, see [`write_row_with_asides`].
@@ -57,64 +110,317 @@ pub(crate) fn make_room(anchor: u16, visible: u16, height: u16) -> Room {
 /// Every cell is drawn in the style it holds, see [`Styled`]. The terminal
 /// has to be in the default style when this starts, which the reset a
 /// paint begins with sees to, and is left in it: at the end of every row
-/// and at the end of an aside. A row thus
-/// never depends on what was written for the row above, and one that is
-/// the first shown of a taller frame is drawn as it would be below the
-/// others.
+/// before anything of it is erased, so that no background goes into the
+/// erased cells, and at the end of an aside. A row thus never depends on
+/// what was written for the row above, and one that is the first shown of
+/// a taller frame is drawn as it would be below the others.
+///
+/// With `on_screen`, what the screen shows from `anchor` down, only what
+/// differs from it is written, see [`OnScreen`]: of a row the cells from
+/// the first one that differs, and of a row with asides the stretches that
+/// differ, see [`write_row_with_asides`]. A row is cleared to its end
+/// where the one on screen was wider, and the rows below are cleared where
+/// the frame on screen drew more of them.
+///
+/// ```text
+/// on screen        the frame        written
+/// > echo aaaaa|    > echo aaaaa|    nothing
+/// aaa         |    aaab        |    `b`, from a move to its column
+/// status      |    status      |    nothing
+/// ```
+///
+/// Rows the terminal wrapped from one onto the next are one line to it,
+/// and stay one as long as each wrap is as it was. Where a row of them
+/// wraps onto the next that did not, or does not any more, all rows of the
+/// line, the old line's and the new one's, are erased first and written
+/// again: a wrap is made by writing through it, and ended only by erasing
+/// the row it leaves from its first column, which is how tmux has it. And
+/// a row written up to the margin takes the first cell of the row below
+/// along, through the wrap, since a terminal that keeps the wrap with the
+/// last cell of a row loses it when that cell is written.
+///
+/// What is not written does not send the semantic marks it holds either.
+/// The terminal takes every cell for what the last mark it was sent said,
+/// see [`Pen`], so cells written after some that were skipped may need it
+/// told first what they are.
+///
+/// Answers the mark sent last, for the [`OnScreen::pen`] of the next
+/// paint, `None` when none was sent and none known before.
 pub(crate) fn write_frame(
     frame: &Frame,
     shown: Range<u16>,
     anchor: u16,
+    on_screen: Option<&OnScreen<'_>>,
     width: u16,
     height: u16,
     out: &mut impl Write,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let top = shown.start;
-    let visible = shown
-        .end
-        .min(frame.height())
-        .saturating_sub(top)
-        .min(height.saturating_sub(anchor));
+    let visible = rows_drawn(frame, &shown, anchor, height);
+    let row_at = |i: u16| &frame.rows[usize::from(top + i)];
+    // Whether row `i` is written through the wrap the row above leaves,
+    // and whether the terminal wrapped onto it when it was written last.
+    let wraps = |i: u16| (1..visible).contains(&i) && wraps_onto(row_at(i - 1), row_at(i), width);
+    let wrapped = |i: u16| on_screen.is_some_and(|screen| screen.wrapped_onto(i, width));
+    let joined = |i: u16| wraps(i) || wrapped(i);
 
-    if anchor < height {
-        out.queue(MoveTo(0, anchor))?
-            .queue(Clear(ClearType::FromCursorDown))?;
+    // The rows erased first: all of them without `on_screen`, and with it
+    // the rows of every line one of whose wraps is not as it was, the wrap
+    // onto the first row below those drawn included.
+    let mut erased = vec![on_screen.is_none(); usize::from(visible)];
+    for i in 1..=visible {
+        if wraps(i) != wrapped(i) {
+            erased[usize::from(i - 1)] = true;
+            if let Some(below) = erased.get_mut(usize::from(i)) {
+                *below = true;
+            }
+        }
+    }
+    for i in 1..visible {
+        let at = usize::from(i);
+        erased[at] |= erased[at - 1] && joined(i);
+    }
+    for i in (1..visible).rev() {
+        let at = usize::from(i);
+        erased[at - 1] |= erased[at] && joined(i);
+    }
+    match on_screen {
+        None if anchor < height => {
+            out.queue(MoveTo(0, anchor))?
+                .queue(Clear(ClearType::FromCursorDown))?;
+        }
+        None => {}
+        Some(_) => {
+            for i in (0..visible).filter(|i| erased[usize::from(*i)]) {
+                out.queue(MoveTo(0, anchor + i))?
+                    .queue(Clear(ClearType::UntilNewLine))?;
+            }
+        }
     }
 
+    let blank = Row::default();
+    let mut pen = Pen {
+        sent: on_screen.and_then(|screen| screen.pen).map(str::to_owned),
+        resume: on_screen.map(|screen| screen.resume),
+    };
+    // Whether the row above was written up to its last cell, which leaves
+    // the terminal's wrap pending where the row fills the width.
+    let mut pending = false;
     for i in 0..visible {
         let screen_row = anchor + i;
-        let row = &frame.rows[(top + i) as usize];
-        let soft = i > 0 && wraps_onto(&frame.rows[(top + i - 1) as usize], row, width);
-        if row.asides.is_empty() {
-            if !soft {
-                out.queue(MoveTo(0, screen_row))?;
-            }
-            let mut styled = Styled::default();
-            let mut cells = row.cells.as_slice();
-            if let (true, Some((first, rest))) = (soft, cells.split_first()) {
-                // The one cell that goes through the terminal's wrap. From
-                // the column after it the row is written from a move again,
-                // so a terminal that did not wrap where the frame did gets
-                // this one cell wrong and not the row.
-                styled.put([first]);
-                out.queue(Print(styled.take()))?;
-                if first.width < width {
-                    out.queue(MoveTo(first.width, screen_row))?;
-                }
-                cells = rest;
-            }
-            styled.put(cells);
-            out.queue(Print(styled.take_plain()))?;
-        } else {
-            write_row_with_asides(row, screen_row, width, out)?;
+        let row = row_at(i);
+        // What the screen shows on this row: nothing where it was erased,
+        // and below the rows that were drawn.
+        let before = on_screen
+            .filter(|_| !erased[usize::from(i)])
+            .and_then(|screen| screen.row(i))
+            .unwrap_or(&blank);
+        let through_wrap = std::mem::take(&mut pending) && wraps(i);
+        let above = || frame.mark_above(top + i);
+
+        if !row.asides.is_empty() {
+            write_row_with_asides(row, before, above(), &mut pen, screen_row, width, out)?;
+            continue;
         }
+
+        // The first cell to write: the first that differs, or the mark
+        // before it, see `Pen::start`. `None` when the screen shows the
+        // row. Over a row with asides all of it is written.
+        let plain = Some(before).filter(|before| before.asides.is_empty());
+        let from = match plain {
+            Some(before) => {
+                let same = same_start(&row.cells, &before.cells);
+                let shows = same == row.cells.len() && same == before.cells.len();
+                let from = settled_start(&row.cells, pen.start(&row.cells, same));
+                // No move reaches the column past the last one.
+                let from = if row.column_of(from) < width { from } else { 0 };
+                (!shows).then_some(from)
+            }
+            None => Some(0),
+        };
+
+        let mut styled = Styled::default();
+        // The one cell that goes through the terminal's wrap. From the
+        // column after it the row is written from a move again, so a
+        // terminal that did not wrap where the frame did gets this one
+        // cell wrong and not the row.
+        let lead = row.cells.first().filter(|_| through_wrap);
+        if let Some(first) = lead {
+            styled.put([first]);
+        }
+        let Some(from) = from else {
+            if let Some(first) = lead {
+                out.queue(Print(styled.take_plain()))?;
+                pending = first.width == width;
+            }
+            continue;
+        };
+        // A mark of a row above that is due is sent ahead of the row, not
+        // from a column within it: a terminal may take the place a mark
+        // arrives at for where the input starts.
+        let from = match from {
+            0 => 0,
+            from if last_mark(&row.cells[..from]).is_none()
+                && pen.due(above(), &row.cells[from..]).is_some() =>
+            {
+                0
+            }
+            from => from,
+        };
+        let from = from.max(usize::from(lead.is_some()));
+        let column = row.column_of(from);
+        if lead.is_some() {
+            out.queue(Print(styled.take()))?;
+        }
+        if lead.is_none() || column < width {
+            out.queue(MoveTo(column, screen_row))?;
+        }
+
+        let cells = &row.cells[from..];
+        pen.tell(last_mark(&row.cells[..from]).or_else(&above), cells, out)?;
+        styled.put(cells);
+        out.queue(Print(styled.take_plain()))?;
+        pen.wrote(cells);
+        // Right of the row the screen is blank already, unless what it
+        // showed was wider. A row that fills the width is not cleared to
+        // its end: the cursor still sits on its last cell, and the clear
+        // would erase it.
+        if row.width() < width && plain.is_none_or(|before| before.width() > row.width()) {
+            out.queue(Clear(ClearType::UntilNewLine))?;
+        }
+        pending = true;
+    }
+
+    // Below a paint the screen is blank, so there is something to clear
+    // only where the one before drew more rows than this one.
+    let below = anchor + visible;
+    if below < height && on_screen.is_some_and(|screen| screen.rows > visible) {
+        out.queue(MoveTo(0, below))?
+            .queue(Clear(ClearType::FromCursorDown))?;
     }
 
     out.queue(MoveTo(
         frame.cursor.col,
         anchor.saturating_add(frame.cursor.row).saturating_sub(top),
     ))?;
-    Ok(())
+    Ok(pen.sent)
+}
+
+/// What the terminal takes the cells it is sent for: the semantic mark it
+/// was sent last, as far as the writer knows.
+///
+/// A paint of all rows sends every mark ahead of the cells it is about.
+/// One that skips what the screen shows may skip the mark and write cells
+/// after it, and the terminal would take them for what the last mark of
+/// the paint before said: after a right prompt drawn on its own, the next
+/// grapheme typed would be part of the prompt.
+///
+/// So the mark sent last is kept from one paint to the next, and before
+/// cells are written that it does not hold for, the right one is sent.
+/// From where it stands in the row if it is among the cells skipped there,
+/// which then are written too, see [`Pen::start`]: a terminal may take the
+/// place a mark arrives at for where the input starts, so it is not sent
+/// from a column further right as long as that can be helped. Where the
+/// mark is on a row above it is sent again ahead of the cells, if
+/// [`OnScreen::resume`] has it.
+struct Pen<'a> {
+    /// The mark sent last, `None` when it is not known.
+    sent: Option<String>,
+    /// The marks that may be sent again, `None` for a paint of all rows,
+    /// which sends each where it stands.
+    resume: Option<&'a [&'a str]>,
+}
+
+impl Pen<'_> {
+    /// The slot to write `cells` from when the screen shows the first
+    /// `same` of them: `same`, or the slot of the last mark before it when
+    /// that is not the one the terminal was sent last.
+    fn start(&self, cells: &[Cell], same: usize) -> usize {
+        let mark = cells[..same]
+            .iter()
+            .rposition(|cell| cell.source == Source::Mark)
+            .filter(|slot| self.sent.as_deref() != Some(cells[*slot].grapheme.as_str()));
+        match mark {
+            Some(slot) if self.resume.is_some() && draws_unmarked(&cells[same..]) => slot,
+            _ => same,
+        }
+    }
+
+    /// Send `said`, the mark that holds for `cells` where a paint of all
+    /// rows writes them, unless the terminal was sent it last, `cells`
+    /// start with a mark of their own, or it may not be sent again.
+    fn tell(&mut self, said: Option<&str>, cells: &[Cell], out: &mut impl Write) -> Result<()> {
+        if let Some(mark) = self.due(said, cells) {
+            out.queue(Print(mark))?;
+            self.sent = Some(mark.to_owned());
+        }
+        Ok(())
+    }
+
+    /// The mark [`Pen::tell`] sends ahead of `cells` for `said`, `None`
+    /// where it sends none.
+    fn due<'m>(&self, said: Option<&'m str>, cells: &[Cell]) -> Option<&'m str> {
+        let resume = self.resume.filter(|_| draws_unmarked(cells));
+        said.filter(|mark| self.sent.as_deref() != Some(*mark))
+            .filter(|mark| resume.is_some_and(|resume| resume.contains(mark)))
+    }
+
+    /// Take note of the marks among `cells`, which were written.
+    fn wrote(&mut self, cells: &[Cell]) {
+        if let Some(mark) = last_mark(cells) {
+            self.sent = Some(mark.to_owned());
+        }
+    }
+}
+
+/// Where to write `cells` from, to write the ones from slot `from` on:
+/// `from`, or an earlier grapheme whose width terminals do not agree on.
+///
+/// The frame places every cell by the widths `unicode-width` gives. Where a
+/// terminal draws a grapheme wider, all cells after it on the row are
+/// further right than the frame has them, and a cell written there with a
+/// move lands on top of whatever is drawn in its place:
+///
+/// ```text
+/// frame:    echo 👪 abc|        a move to the column after `c` ...
+/// xterm:    echo 👨👩👧 abc|    ... lands in the middle of the emoji
+/// ```
+///
+/// Written from such a grapheme on, the cells after it follow the
+/// terminal's own advance, as they did in a paint of the whole row. The
+/// cells before it are where the frame has them, as the first one is.
+fn settled_start(cells: &[Cell], from: usize) -> usize {
+    cells[..from]
+        .iter()
+        .position(|cell| width_in_dispute(&cell.grapheme))
+        .unwrap_or(from)
+}
+
+/// Whether terminals disagree on how wide `grapheme` is drawn: one put
+/// together from emoji, where a terminal that does not cluster graphemes
+/// (xterm, alacritty, tmux, the Linux console) draws each part on its own
+/// while kitty, WezTerm and Ghostty draw one. That is a sequence joined by
+/// a zero width joiner, a text character turned emoji by VS16, an emoji
+/// with a skin tone, a flag and a keycap.
+fn width_in_dispute(grapheme: &str) -> bool {
+    grapheme.chars().nth(1).is_some()
+        && grapheme.chars().any(|c| {
+            matches!(c,
+                '\u{200d}' // zero width joiner
+                | '\u{fe0f}' // VS16
+                | '\u{20e3}' // combining keycap
+                | '\u{1f1e6}'..='\u{1f1ff}' // regional indicators
+                | '\u{1f3fb}'..='\u{1f3ff}' // skin tones
+            )
+        })
+}
+
+/// Whether `cells` draw something before the first mark among them.
+fn draws_unmarked(cells: &[Cell]) -> bool {
+    cells
+        .iter()
+        .find(|cell| cell.width > 0 || cell.source == Source::Mark)
+        .is_some_and(|cell| cell.source != Source::Mark)
 }
 
 /// Whether `row` can be reached by the terminal's own wrap from `above`,
@@ -153,13 +459,12 @@ fn wraps_onto(above: &Row, row: &Row, width: u16) -> bool {
         && row.asides.is_empty()
 }
 
-/// Draw `row`, which has asides, on screen row `screen_row`, which is
-/// blank, on a screen `width` columns wide.
+/// Draw `row`, which has asides, on screen row `screen_row` of a screen
+/// `width` columns wide.
 ///
 /// The row is written in the stretches it shows as, see [`Row::shown`],
 /// each from a move to its own column unless the cursor is there already.
-/// What an aside covers is not written at all, and what no stretch covers
-/// stays blank.
+/// What an aside covers is not written at all.
 ///
 /// ```text
 /// > ls -l            12:00        prompt, right prompt, buffer
@@ -176,8 +481,25 @@ fn wraps_onto(above: &Row, row: &Row, width: u16) -> bool {
 /// A move changes no style, so a style the row's own cells are in holds
 /// across one, and is ended only by the first cell drawn in another. An
 /// aside ends in the default style.
+///
+/// What no stretch covers is erased last, in the default style: a gap by
+/// as many cells as it has (`ECH`), since clearing to the end of the row
+/// would take along what is written right of it, and the rest of the row
+/// from the last column covered.
+///
+/// With `before`, the row the screen shows here, a stretch the screen
+/// shows on the same column is not written, and one of the row's own
+/// cells is written from the first cell that differs. With a right prompt
+/// that leaves the prompt and the right prompt alone when a grapheme is
+/// typed. Only what the row before covered is erased, which is nothing
+/// of a row that was erased or never drawn.
+///
+/// `above` is the mark the rows above leave, see [`Frame::mark_above`].
 fn write_row_with_asides(
     row: &Row,
+    before: &Row,
+    above: Option<&str>,
+    pen: &mut Pen<'_>,
     screen_row: u16,
     width: u16,
     out: &mut impl Write,
@@ -191,22 +513,89 @@ fn write_row_with_asides(
     });
 
     let mut styled = Styled::default();
-    // The column the terminal's cursor is on. None before the first
-    // stretch, and once one ended on the margin, where the terminal still
+    // The column the terminal's cursor is on. None where it is not known,
+    // and once a stretch ended on the margin, where the terminal still
     // owes its wrap.
     let mut cursor = None;
+    // The stretches the screen shows on this row.
+    let before = before.shown();
     for stretch in &stretches {
-        if cursor != Some(stretch.column) {
-            out.queue(MoveTo(stretch.column, screen_row))?;
+        let on_screen = || {
+            let shown = before.iter();
+            shown.filter(|shown| shown.column == stretch.column)
+        };
+        if on_screen().any(|shown| send_the_same(&shown.cells, &stretch.cells)) {
+            continue;
         }
-        styled.put(&stretch.cells);
+        let same = on_screen()
+            .find(|shown| shown.aside.is_none() && stretch.aside.is_none())
+            .map_or(0, |shown| same_start(&stretch.cells, &shown.cells));
+        let column_of = |slot: usize| {
+            stretch
+                .column
+                .saturating_add(width_of(&stretch.cells[..slot]))
+        };
+        let from = Some(settled_start(
+            &stretch.cells,
+            pen.start(&stretch.cells, same),
+        ))
+        .filter(|from| column_of(*from) < width)
+        .unwrap_or(0);
+        if cursor != Some(column_of(from)) {
+            out.queue(MoveTo(column_of(from), screen_row))?;
+        }
+
+        // The row's own cells written before this stretch, as far as they
+        // are not its own.
+        let ahead = match stretch.aside {
+            Some(index) => row.asides[index].after,
+            None => stretch.slot,
+        };
+        let said = last_mark(&stretch.cells[..from])
+            .or_else(|| last_mark(&row.cells[..ahead.min(row.cells.len())]))
+            .or(above);
+        let cells = &stretch.cells[from..];
+        pen.tell(said, cells, out)?;
+        styled.put(cells);
         out.queue(Print(match stretch.aside {
             Some(_) => styled.take_plain(),
             None => styled.take(),
         }))?;
+        pen.wrote(cells);
         cursor = Some(stretch.end()).filter(|end| *end < width);
     }
     out.queue(Print(styled.take_plain()))?;
+
+    // What is covered, from the left, and the columns between. Those are
+    // blank already where the row before covered none of them.
+    let was_covered = |from: u16, to: u16| {
+        before
+            .iter()
+            .any(|stretch| stretch.column < to && stretch.end() > from)
+    };
+    let mut covered: Vec<(u16, u16)> = stretches
+        .iter()
+        .map(|stretch| (stretch.column, stretch.end()))
+        .filter(|(start, end)| start < end)
+        .collect();
+    covered.sort_unstable();
+    let mut reached = 0;
+    for (start, end) in covered {
+        if start > reached && was_covered(reached, start) {
+            if cursor != Some(reached) {
+                out.queue(MoveTo(reached, screen_row))?;
+            }
+            out.queue(Print(format!("\x1b[{}X", start - reached)))?;
+            cursor = Some(reached);
+        }
+        reached = reached.max(end);
+    }
+    if reached < width && was_covered(reached, width) {
+        if cursor != Some(reached) {
+            out.queue(MoveTo(reached, screen_row))?;
+        }
+        out.queue(Clear(ClearType::UntilNewLine))?;
+    }
     Ok(())
 }
 

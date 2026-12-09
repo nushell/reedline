@@ -816,7 +816,12 @@ fn a_history_match_brings_no_continuation_marker_through_both_painters() {
 /// What a shell like nushell paints on every keystroke: a right prompt,
 /// colors, and OSC 133 with click events. All of it goes through the
 /// frame, none of it falls back to the streaming painter, and it leaves
-/// the screen, the cursor and the markers the streaming painter does.
+/// the screen and the cursor the streaming painter does.
+///
+/// The markers are the streaming painter's on the first paint, which
+/// writes every row. After it the frame painter sends what was typed and
+/// the hint moved by it, and a marker only with a row that is new, where
+/// the streaming painter sends the prompt and all markers on every paint.
 #[test]
 fn a_paint_with_a_right_prompt_and_osc_133_is_a_frame_paint() {
     let [streaming, frame] = both_painters((20, 6), |rl| {
@@ -853,7 +858,6 @@ fn a_paint_with_a_right_prompt_and_osc_133_is_a_frame_paint() {
         )
     );
 
-    assert_eq!(frame.2, streaming.2);
     let full_starts = frame
         .2
         .iter()
@@ -861,14 +865,25 @@ fn a_paint_with_a_right_prompt_and_osc_133_is_a_frame_paint() {
         .count();
     assert_eq!(full_starts, 1);
     assert_eq!(
-        frame.2[frame.2.len() - 5..],
+        streaming.2[streaming.2.len() - 5..],
         marks(&[
             ("133;P;k=i", "> "),
             ("133;P;k=r", "R"),
             ("133;B", "ab"),
             ("133;A;k=s;click_events=1", ""),
             ("133;B", "cd"),
-        ])[..]
+        ])
+    );
+    assert_eq!(streaming.2[..2], frame.2[..2]);
+    assert_eq!(
+        frame.2,
+        marks(&[
+            ("133;A;k=i;click_events=1", "> "),
+            ("133;P;k=r", "R"),
+            ("133;B", "adbd"),
+            ("133;A;k=s;click_events=1", ""),
+            ("133;B", "dcd"),
+        ])
     );
 }
 

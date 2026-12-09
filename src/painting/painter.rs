@@ -143,6 +143,8 @@ pub struct W {
     /// Whether the last byte written was a `\r`, so a `\n` opening the next
     /// write is known to be the second half of a `\r\n`.
     after_cr: bool,
+    /// How often it was written to, see [`W::writes`].
+    writes: u64,
     /// The size a test says the terminal has, see [`W::size`].
     #[cfg(test)]
     size: Option<(u16, u16)>,
@@ -183,6 +185,7 @@ impl From<Output> for W {
         Self {
             output,
             after_cr: false,
+            writes: 0,
             #[cfg(test)]
             size: None,
         }
@@ -190,6 +193,14 @@ impl From<Output> for W {
 }
 
 impl W {
+    /// How often anything was written, counted up with every write. Two
+    /// readings that agree say that nothing went to the terminal between
+    /// them, which is how a paint knows the screen is still as the paint
+    /// before left it.
+    pub(crate) fn writes(&self) -> u64 {
+        self.writes
+    }
+
     /// The size the terminal has now, as `(columns, rows)`, or `None`
     /// where it cannot say. A size without columns or rows is no answer.
     ///
@@ -299,6 +310,7 @@ impl Write for W {
     /// One piece per call, so the count returned is always of bytes of `buf`,
     /// whatever the output took of them.
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
+        self.writes = self.writes.wrapping_add(1);
         if buf.first() == Some(&b'\n') {
             if !self.after_cr {
                 self.output.write_all(b"\r")?;
@@ -829,6 +841,9 @@ impl Painter {
             .is_some_and(TerminalTakenSignal::take)
         {
             self.prompt_start_row.invalidate();
+            // Whoever took the terminal may have drawn on it, wherever the
+            // cursor is found below.
+            self.painted_frame = None;
         }
         if let PromptStartRow::Stale(row) = self.prompt_start_row {
             // Cursor above the cached row => content scrolled up while the tty
@@ -1146,6 +1161,9 @@ impl Painter {
         reported_size: (u16, u16),
         suspended_state: Option<&PainterSuspendedState>,
     ) -> Result<()> {
+        // A new prompt is drawn on rows the frame of the last one never
+        // was, wherever it lands.
+        self.painted_frame = None;
         // The position measured here already reflects any earlier taking of the terminal.
         if let Some(signal) = &self.terminal_taken {
             signal.take();
@@ -1303,8 +1321,11 @@ impl Painter {
         cursor_config: &Option<CursorConfig>,
     ) -> Result<()> {
         // Whichever painter draws this paint, the frame of the one before is
-        // not what the screen shows after it.
-        self.painted_frame = None;
+        // not what the screen shows after it. Until then it is what a frame
+        // paint writes over, as long as the screen still shows it.
+        if !self.paints_frames || !self.frame_is_still_on_screen() {
+            self.painted_frame = None;
+        }
 
         // Taken first, so a paint that reserves none, as history search's
         // does, never inherits the rows of the one before.
