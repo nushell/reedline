@@ -114,6 +114,7 @@ fn engine(frames: bool, (width, height): (u16, u16)) -> Reedline {
         .with_ansi_colors(false)
         .with_mouse_click(MouseClickMode::Enabled);
     rl.painter = Painter::new(W::screen(width, height));
+    rl.painter.pin_reflow_for_test(true);
     // Size first: `handle_resize` invalidates the anchor the next line pins.
     rl.painter.handle_resize(width, height);
     rl.painter.force_prompt_anchored_for_test(0);
@@ -649,7 +650,9 @@ fn a_paint_with_hints_hidden_draws_no_status_line_or_footer() {
 // text after each.
 
 /// The markers each painter sends while `run` paints with OSC 133 on,
-/// colored or not: see [`crate::painting::semantic_marks`].
+/// colored or not: see [`crate::painting::semantic_marks`]. The frame's
+/// `redraw=0` is checked and taken off, see
+/// [`crate::painting::without_redraw`].
 fn marks_through_both(colors: bool, run: impl Fn(&mut Reedline)) -> [Vec<(String, String)>; 2] {
     both_painters((20, 6), |rl| {
         rl.use_ansi_coloring = colors;
@@ -657,7 +660,8 @@ fn marks_through_both(colors: bool, run: impl Fn(&mut Reedline)) -> [Vec<(String
             .set_semantic_markers(Some(crate::Osc133Markers::boxed()));
         run(rl);
         assert_eq!(painted_a_frame(rl), rl.painter.paints_frames());
-        crate::painting::semantic_marks(rl.painter.captured_for_test())
+        let marks = crate::painting::semantic_marks(rl.painter.captured_for_test());
+        crate::painting::without_redraw(marks, rl.painter.paints_frames())
     })
 }
 
@@ -795,6 +799,50 @@ fn a_hint_of_several_lines_carries_its_markers_through_both_painters() {
     );
 }
 
+/// Only the frame painter asks OSC 133 terminals with `redraw=0` to reflow
+/// a prompt on a resize, on every prompt start it sends: the primary, a
+/// continuation of the buffer and one of a hint. The streaming painter
+/// sends no `redraw=0` at all, so a host that turns the frame painter off
+/// sends what it did before there was one.
+#[rstest]
+fn only_the_frame_painter_asks_for_no_redraw(
+    #[values(crate::Osc133Markers::boxed, Osc133ClickEventsMarkers::boxed)] markers: fn() -> Box<
+        dyn SemanticPromptMarkers,
+    >,
+) {
+    let [streaming, frame] = both_painters((20, 6), |rl| {
+        rl.use_ansi_coloring = true;
+        rl.painter.set_semantic_markers(Some(markers()));
+        rl.hinter = Some(Box::new(FixedHint("e\nf")));
+        insert(rl, "ab\ncd");
+        paint(rl, &CONTINUED);
+        rl.painter.captured_for_test().to_vec()
+    });
+    let prompt_starts = |bytes: &[u8]| -> Vec<String> {
+        crate::painting::semantic_marks(bytes)
+            .into_iter()
+            .map(|(mark, _)| mark)
+            .filter(|mark| mark.starts_with("133;A"))
+            .collect()
+    };
+
+    assert!(!String::from_utf8_lossy(&streaming).contains("redraw=0"));
+    let streaming = prompt_starts(&streaming);
+    assert_eq!(streaming.len(), 3, "{streaming:?}");
+    assert!(streaming[0].starts_with("133;A;k=i"), "{streaming:?}");
+    assert!(
+        streaming[1..]
+            .iter()
+            .all(|mark| mark.starts_with("133;A;k=s")),
+        "{streaming:?}"
+    );
+    let reflowed: Vec<String> = streaming
+        .iter()
+        .map(|mark| format!("{mark};redraw=0"))
+        .collect();
+    assert_eq!(prompt_starts(&frame), reflowed);
+}
+
 /// History search draws its match as it is: the prompt's markers, and none
 /// for the lines of the match.
 #[test]
@@ -816,7 +864,12 @@ fn a_history_match_brings_no_continuation_marker_through_both_painters() {
 /// What a shell like nushell paints on every keystroke: a right prompt,
 /// colors, and OSC 133 with click events. All of it goes through the
 /// frame, none of it falls back to the streaming painter, and it leaves
-/// the screen, the cursor and the markers the streaming painter does.
+/// the screen and the cursor the streaming painter does.
+///
+/// The markers are the streaming painter's on the first paint, which
+/// writes every row. After it the frame painter sends what was typed and
+/// the hint moved by it, and a marker only with a row that is new, where
+/// the streaming painter sends the prompt and all markers on every paint.
 #[test]
 fn a_paint_with_a_right_prompt_and_osc_133_is_a_frame_paint() {
     let [streaming, frame] = both_painters((20, 6), |rl| {
@@ -853,7 +906,6 @@ fn a_paint_with_a_right_prompt_and_osc_133_is_a_frame_paint() {
         )
     );
 
-    assert_eq!(frame.2, streaming.2);
     let full_starts = frame
         .2
         .iter()
@@ -861,14 +913,28 @@ fn a_paint_with_a_right_prompt_and_osc_133_is_a_frame_paint() {
         .count();
     assert_eq!(full_starts, 1);
     assert_eq!(
-        frame.2[frame.2.len() - 5..],
+        streaming.2[streaming.2.len() - 5..],
         marks(&[
             ("133;P;k=i", "> "),
             ("133;P;k=r", "R"),
             ("133;B", "ab"),
             ("133;A;k=s;click_events=1", ""),
             ("133;B", "cd"),
-        ])[..]
+        ])
+    );
+    assert_eq!(
+        streaming.2[..2],
+        crate::painting::without_redraw(frame.2[..2].to_vec(), true)
+    );
+    assert_eq!(
+        frame.2,
+        marks(&[
+            ("133;A;k=i;click_events=1;redraw=0", "> "),
+            ("133;P;k=r", "R"),
+            ("133;B", "adbd"),
+            ("133;A;k=s;click_events=1;redraw=0", ""),
+            ("133;B", "dcd"),
+        ])
     );
 }
 
@@ -1467,6 +1533,9 @@ fn at_the_bottom(rl: &mut Reedline, height: u16) {
 /// width of the indicator it had not drawn when it placed the first: a
 /// menu that turns visible in its update is told the cursor again, under
 /// its own indicator.
+///
+/// The two painters draw the same but for the description menu, which
+/// shows its description only in a frame paint here.
 #[rstest]
 fn a_menu_opened_on_the_last_row_scrolls_into_view_through_both_painters(
     #[values(
@@ -1485,7 +1554,17 @@ fn a_menu_opened_on_the_last_row_scrolls_into_view_through_both_painters(
         [paint(rl, &BARE), paint(rl, &BARE)]
     });
 
-    assert_eq!(frame, streaming);
+    if matches!(kind, Kind::Description) {
+        // The description menu gives its description the rows
+        // `Painter::remaining_lines` has left. For the streaming painter
+        // those are the rows below the prompt's, none on the last row. A
+        // frame paint counts them from the top the prompt is scrolled to.
+        assert_eq!(frame[0].0[..3], streaming[0].0[..3]);
+        assert_eq!(streaming[0].0[3], "");
+        assert_eq!(frame[0].0[3], "about wxa0");
+    } else {
+        assert_eq!(frame, streaming);
+    }
     assert_eq!(frame[0], frame[1]);
     let (rows, cursor) = &frame[0];
     assert!(rows[usize::from(cursor.1)].ends_with("wx"));
@@ -1664,7 +1743,8 @@ fn a_menu_below_a_right_prompt_and_markers_draws_the_same_through_both_painters(
         insert(rl, "wx");
         open(rl, kind, 6);
         let screen = paint_styled(rl, &WITH_RIGHT);
-        let marks: Vec<String> = crate::painting::semantic_marks(rl.painter.captured_for_test())
+        let marks = crate::painting::semantic_marks(rl.painter.captured_for_test());
+        let marks: Vec<String> = crate::painting::without_redraw(marks, rl.painter.paints_frames())
             .into_iter()
             .map(|(mark, _)| mark)
             .collect();

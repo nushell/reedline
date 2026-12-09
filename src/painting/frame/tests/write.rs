@@ -3,11 +3,24 @@
 //! plain arithmetic, tested as such at the end.
 
 use crate::painting::frame::grid::Frame;
-use crate::painting::frame::layout::{layout, BufferText, LayoutInput, Span};
-use crate::painting::frame::write::{make_room, write_frame, Room};
+use crate::painting::frame::layout::{layout, BufferText, LayoutInput, Marks, Span};
+use crate::painting::frame::write::{
+    make_room, rows_above_cursor_after_reflow, write_frame, OnScreen, Place, Room,
+};
 use crate::painting::test_screen::TestScreen;
 use pretty_assertions::assert_eq;
 use rstest::rstest;
+
+/// Written from the top row of the screen, by screen rows.
+const ON_TOP: Place = on_row(0);
+
+/// Written from screen row `anchor`, by screen rows.
+const fn on_row(anchor: u16) -> Place {
+    Place {
+        anchor,
+        cursor: None,
+    }
+}
 
 /// A frame of `> ` and the buffer, the cursor between `before` and
 /// `after`, no continuation.
@@ -55,7 +68,16 @@ fn screen(
     let mut screen = TestScreen::new(width, height);
     screen.feed(before);
     let mut out = Vec::new();
-    write_frame(frame, top..frame.height(), anchor, width, height, &mut out).unwrap();
+    write_frame(
+        frame,
+        top..frame.height(),
+        on_row(anchor),
+        None,
+        width,
+        height,
+        &mut out,
+    )
+    .unwrap();
     screen.feed(&out);
     screen
 }
@@ -167,7 +189,7 @@ fn a_row_that_lost_its_right_prompt_is_cleared_to_its_end() {
     let mut out = Vec::new();
     for before in ["ls", "0123456789abcd"] {
         let frame = frame_with_right(before, "");
-        write_frame(&frame, 0..frame.height(), 0, 20, 3, &mut out).unwrap();
+        write_frame(&frame, 0..frame.height(), ON_TOP, None, 20, 3, &mut out).unwrap();
     }
     let mut screen = TestScreen::new(20, 3);
     screen.feed(&out);
@@ -182,7 +204,7 @@ fn a_row_that_lost_its_right_prompt_is_cleared_to_its_end() {
 fn the_right_prompt_is_written_between_the_prompt_and_the_buffer() {
     let frame = frame_with_right("ls", "");
     let mut out = Vec::new();
-    write_frame(&frame, 0..frame.height(), 0, 20, 3, &mut out).unwrap();
+    write_frame(&frame, 0..frame.height(), ON_TOP, None, 20, 3, &mut out).unwrap();
     let out = String::from_utf8(out).unwrap();
 
     let place = |text: &str| out.find(text).unwrap_or_else(|| panic!("no {text:?}"));
@@ -198,7 +220,7 @@ fn the_right_prompt_is_written_between_the_prompt_and_the_buffer() {
 /// `width` columns wide and 3 rows tall.
 fn written(frame: &Frame, width: u16) -> String {
     let mut out = Vec::new();
-    write_frame(frame, 0..frame.height(), 0, width, 3, &mut out).unwrap();
+    write_frame(frame, 0..frame.height(), ON_TOP, None, width, 3, &mut out).unwrap();
     String::from_utf8(out).unwrap()
 }
 
@@ -217,7 +239,7 @@ fn run(prefix: &str, text: &str) -> Span {
 fn a_plain_row_is_written_without_any_style() {
     assert_eq!(
         written(&frame("ab", "", 10), 10),
-        "\x1b[1;1H\x1b[J\x1b[1;1H> ab\x1b[1;5H"
+        "\x1b[1;1H\x1b[J> ab\x1b[1;5H"
     );
 }
 
@@ -243,7 +265,6 @@ fn a_row_is_written_in_the_styles_of_its_cells() {
         written(&frame, 20),
         concat!(
             "\x1b[1;1H\x1b[J",
-            "\x1b[1;1H",
             "\x1b[96m> ",
             "\x1b[0m\x1b[1ma",
             "\x1b[0m\x1b[31mあ^A",
@@ -264,7 +285,7 @@ fn a_style_is_ended_on_every_row_and_started_again_on_the_next() {
         written(&frame, 4),
         concat!(
             "\x1b[1;1H\x1b[J",
-            "\x1b[1;1H> \x1b[41mab\x1b[0m",
+            "> \x1b[41mab\x1b[0m",
             "\x1b[41mc\x1b[2;2Hd\x1b[0m",
             "\x1b[2;3H"
         )
@@ -299,12 +320,7 @@ fn the_terminal_wraps_onto_a_row_the_text_wrapped_onto() {
 fn a_row_the_text_wrapped_onto_is_written_from_a_move_after_its_first_cell() {
     assert_eq!(
         written(&lines("abcdefg", "", 4), 4),
-        concat!(
-            "\x1b[1;1H\x1b[J",
-            "\x1b[1;1Habcd",
-            "e\x1b[2;2Hfg",
-            "\x1b[2;4H"
-        )
+        concat!("\x1b[1;1H\x1b[J", "abcd", "e\x1b[2;2Hfg", "\x1b[2;4H")
     );
 }
 
@@ -329,7 +345,7 @@ fn a_line_break_is_not_a_wrap_even_after_a_row_that_fills_the_width() {
 )]
 fn a_wrap_of_the_paint_before_does_not_outlast_it(#[case] before: Frame, #[case] after: Frame) {
     let mut out = Vec::new();
-    write_frame(&before, 0..before.height(), 0, 20, 4, &mut out).unwrap();
+    write_frame(&before, 0..before.height(), ON_TOP, None, 20, 4, &mut out).unwrap();
     let over = screen(&out, &after, 0, 0, 20, 4);
     let alone = screen(b"", &after, 0, 0, 20, 4);
     assert_eq!(over.wrapped_rows(), alone.wrapped_rows());
@@ -346,10 +362,19 @@ fn a_wrap_of_the_paint_before_does_not_outlast_it(#[case] before: Frame, #[case]
 #[test]
 fn the_screen_is_cleared_from_the_first_column_before_any_row_is_written() {
     let mut out = Vec::new();
-    write_frame(&lines("ab\ncd", "", 4), 0..2, 1, 4, 4, &mut out).unwrap();
+    write_frame(
+        &lines("ab\ncd", "", 4),
+        0..2,
+        on_row(1),
+        None,
+        4,
+        4,
+        &mut out,
+    )
+    .unwrap();
     assert_eq!(
         String::from_utf8(out).unwrap(),
-        "\x1b[2;1H\x1b[J\x1b[2;1Hab\x1b[3;1Hcd\x1b[3;3H"
+        "\x1b[2;1H\x1b[Jab\x1b[3;1Hcd\x1b[3;3H"
     );
 }
 
@@ -361,12 +386,7 @@ fn a_row_a_wide_grapheme_did_not_fit_on_is_a_line_of_its_own() {
     let frame = lines("abcあd", "", 4);
     assert_eq!(
         written(&frame, 4),
-        concat!(
-            "\x1b[1;1H\x1b[J",
-            "\x1b[1;1Habc",
-            "\x1b[2;1Hあd",
-            "\x1b[2;4H"
-        )
+        concat!("\x1b[1;1H\x1b[J", "abc", "\x1b[2;1Hあd", "\x1b[2;4H")
     );
 }
 
@@ -394,7 +414,7 @@ fn a_row_ending_in_an_escape_that_is_no_style_is_not_wrapped_off() {
         written(&frame, 4),
         concat!(
             "\x1b[1;1H\x1b[J",
-            "\x1b[1;1Habcd\x1b[?25h",
+            "abcd\x1b[?25h",
             "\x1b[2;1Hef",
             "\x1b[2;3H"
         )
@@ -407,10 +427,10 @@ fn a_row_ending_in_an_escape_that_is_no_style_is_not_wrapped_off() {
 fn the_first_row_shown_starts_from_a_move() {
     let frame = lines("abcdefghij", "", 4);
     let mut out = Vec::new();
-    write_frame(&frame, 1..3, 0, 4, 2, &mut out).unwrap();
+    write_frame(&frame, 1..3, ON_TOP, None, 4, 2, &mut out).unwrap();
     assert_eq!(
         String::from_utf8(out).unwrap(),
-        "\x1b[1;1H\x1b[J\x1b[1;1Hefghi\x1b[2;2Hj\x1b[2;3H"
+        "\x1b[1;1H\x1b[Jefghi\x1b[2;2Hj\x1b[2;3H"
     );
 }
 
@@ -441,7 +461,7 @@ fn an_aside_is_written_in_its_own_style_between_two_parts_of_a_styled_row() {
         written(&frame, 10),
         concat!(
             "\x1b[1;1H\x1b[J",
-            "\x1b[1;1H\x1b[1m~ ",
+            "\x1b[1m~ ",
             "\x1b[1;10H\x1b[0m\x1b[35mR\x1b[0m",
             "\x1b[1;3H\x1b[1mls\x1b[0m",
             "\x1b[1;5H"
@@ -516,6 +536,467 @@ fn an_aside_and_the_styled_text_beside_it_keep_their_own_styles() {
     );
 }
 
+// Writing over the frame the screen shows: only what differs.
+
+/// What the screen shows after a paint that drew all of `frame` from its
+/// first row, and left the terminal with `pen` as the last mark.
+fn on_screen<'a>(frame: &'a Frame, resume: &'a [&'a str], pen: Option<&'a str>) -> OnScreen<'a> {
+    OnScreen {
+        frame,
+        top: 0,
+        rows: frame.height(),
+        resume,
+        pen,
+    }
+}
+
+/// Written from the top row of the screen, with the terminal's cursor
+/// where a paint of all of `frame` left it.
+fn from_cursor_of(frame: &Frame) -> Place {
+    Place {
+        anchor: 0,
+        cursor: Some(frame.cursor),
+    }
+}
+
+/// What is sent for `after` on a screen of 6 rows that shows `before`.
+fn written_over(before: &Frame, after: &Frame, width: u16) -> String {
+    let mut out = Vec::new();
+    write_frame(
+        after,
+        0..after.height(),
+        from_cursor_of(before),
+        Some(&on_screen(before, &[], None)),
+        width,
+        6,
+        &mut out,
+    )
+    .unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+/// A screen of 6 rows that was painted `before` and then `after` over it,
+/// and one that was painted `after` alone.
+fn over_and_alone(before: &Frame, after: &Frame, width: u16) -> [TestScreen; 2] {
+    let alone = screen(b"", after, 0, 0, width, 6);
+    let mut over = screen(b"", before, 0, 0, width, 6);
+    over.feed(written_over(before, after, width).as_bytes());
+    [over, alone]
+}
+
+/// Whatever the screen shows and whatever is to follow it, writing what
+/// differs leaves the screen a paint of all rows leaves: the text, the
+/// cursor, and which rows the terminal takes for one line.
+#[rstest]
+#[case::nothing_changed(("ab\ncd", ""), ("ab\ncd", ""))]
+#[case::typed_at_the_end(("ab\ncd", ""), ("ab\ncde", ""))]
+#[case::typed_in_the_first_line(("ab", "\ncd\nef"), ("abx", "\ncd\nef"))]
+#[case::a_line_shorter(("abcd\nef", ""), ("ab", "\nef"))]
+#[case::a_line_more(("ab", ""), ("ab\ncd", ""))]
+#[case::lines_fewer(("ab\ncd\nef", ""), ("ab", ""))]
+#[case::a_line_starts_to_wrap(("abcd", ""), ("abcde", ""))]
+#[case::a_wrapped_line_grows(("abcdefg", ""), ("abcdefgh", ""))]
+#[case::a_wrapped_line_grows_a_row(("abcdefgh", ""), ("abcdefghi", ""))]
+#[case::a_wrapped_line_loses_a_row(("abcdefghi", ""), ("abcdefgh", ""))]
+#[case::a_wrapped_line_stops_wrapping(("abcdef", ""), ("abc", ""))]
+#[case::a_wrapped_line_shrinks_to_the_width(("abcde", ""), ("abcd", ""))]
+#[case::a_wrapped_line_changes_on_its_first_row(("a", "bcdefg"), ("ax", "bcdefg"))]
+#[case::a_wrapped_line_changes_one_cell_of_its_first_row(("abc", "defgh"), ("abX", "defgh"))]
+#[case::a_wrapped_line_changes_its_last_cell_before_a_wrap(("abcd", "efgh"), ("abcX", "efgh"))]
+#[case::a_wrapped_line_changes_on_a_row_in_its_middle(("abcdef", "ghijk"), ("abcdeX", "ghijk"))]
+#[case::a_wrapped_line_changes_the_first_cell_of_a_row(("abcde", "fgh"), ("abcdX", "fgh"))]
+#[case::a_grapheme_less_in_a_wrapped_line(("abcdefghij", ""), ("abcdefghi", ""))]
+#[case::a_break_where_the_line_wrapped(("abcdefg", ""), ("abcd\nefg", ""))]
+#[case::a_wrap_where_the_line_broke(("abcd\nefg", ""), ("abcdefg", ""))]
+#[case::a_wide_grapheme_that_does_not_fit(("abc", ""), ("abcあ", ""))]
+#[case::a_wide_grapheme_for_two_narrow_ones(("abcd", ""), ("aあd", ""))]
+#[case::the_cursor_moved(("ab\ncd", ""), ("ab", "\ncd"))]
+fn writing_what_differs_leaves_the_screen_a_full_paint_leaves(
+    #[case] before: (&str, &str),
+    #[case] after: (&str, &str),
+) {
+    let before = lines(before.0, before.1, 4);
+    let after = lines(after.0, after.1, 4);
+
+    let [over, alone] = over_and_alone(&before, &after, 4);
+
+    assert_eq!(over.rows(), alone.rows());
+    assert_eq!(over.wrapped_rows(), alone.wrapped_rows());
+    assert_eq!(over.cursor(), alone.cursor());
+}
+
+/// Written over the frame the screen shows, a frame lands on the rows that
+/// frame is on, wherever the caller takes them to be. The writer goes from
+/// the row its cursor is on, so a prompt the terminal moved without a word,
+/// here two rows down from where `written_over` says it starts, is still
+/// written over in place.
+#[rstest]
+#[case::typed_at_the_end(("ab\ncd", ""), ("ab\ncde", ""))]
+#[case::typed_in_the_first_line(("ab", "\ncd\nef"), ("abx", "\ncd\nef"))]
+#[case::a_line_more(("ab", ""), ("ab\ncd", ""))]
+#[case::lines_fewer(("ab\ncd\nef", ""), ("ab", ""))]
+#[case::a_wrapped_line_grows_a_row(("abcdefgh", ""), ("abcdefghi", ""))]
+#[case::a_wrapped_line_stops_wrapping(("abcdef", ""), ("abc", ""))]
+#[case::the_cursor_moved(("ab\ncd", ""), ("ab", "\ncd"))]
+fn a_frame_written_over_another_goes_by_the_cursor_and_not_by_the_anchor(
+    #[case] before: (&str, &str),
+    #[case] after: (&str, &str),
+) {
+    let before = lines(before.0, before.1, 4);
+    let after = lines(after.0, after.1, 4);
+
+    let sent = written_over(&before, &after, 4);
+    let mut over = screen(b"", &before, 0, 2, 4, 8);
+    over.feed(sent.as_bytes());
+    let alone = screen(b"", &after, 0, 2, 4, 8);
+
+    assert!(!sent.contains('H'), "a move to a screen row in {sent:?}");
+    assert_eq!(over.rows(), alone.rows());
+    assert_eq!(over.wrapped_rows(), alone.wrapped_rows());
+    assert_eq!(over.cursor(), alone.cursor());
+}
+
+/// The next of a fixed run of numbers that look random, below `below`:
+/// a test drawing from it tries many inputs and is the same on every run.
+fn drawn(seed: &mut u64, below: usize) -> usize {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    usize::try_from(*seed % below as u64).unwrap()
+}
+
+/// A buffer of up to 14 graphemes with line breaks and wide graphemes
+/// among them, cut in two where the cursor is.
+fn drawn_buffer(seed: &mut u64) -> (String, String) {
+    let graphemes: Vec<&str> = (0..drawn(seed, 15))
+        .map(|_| ["a", "b", "c", "d", "\n", "あ"][drawn(seed, 6)])
+        .collect();
+    let (before, after) = graphemes.split_at(drawn(seed, graphemes.len() + 1));
+    (before.concat(), after.concat())
+}
+
+/// A few hundred frames, each written over the one before it on the same
+/// screen: after every one the screen is what a paint of all its rows
+/// leaves on a blank one, with the rows the terminal takes for one line.
+/// `with_prompt` puts a prompt, a right prompt and a status line around
+/// the buffer, which come and go.
+#[rstest]
+#[case::lines_only(false, 4)]
+#[case::with_a_prompt_a_right_prompt_and_a_status_line(true, 12)]
+fn frames_written_one_over_the_other_leave_what_a_full_paint_leaves(
+    #[case] with_prompt: bool,
+    #[case] width: u16,
+) {
+    let mut seed = 0x2545_f491_4f6c_dd1d;
+    let mut next = || loop {
+        let (before, after) = drawn_buffer(&mut seed);
+        let input = LayoutInput {
+            indicator: ["", "> "][usize::from(with_prompt)],
+            prompt_right: ["", "", "R", "RIGHT"][drawn(&mut seed, 4) * usize::from(with_prompt)],
+            status: ["", "", "st", "a status"][drawn(&mut seed, 4) * usize::from(with_prompt)],
+            ..prompt_input(&before, &after, width)
+        };
+        let frame = layout(&input);
+        if frame.height() <= 6 {
+            return (frame, format!("{before:?} | {after:?}"));
+        }
+    };
+
+    let (mut shown, mut was) = next();
+    let mut over = screen(b"", &shown, 0, 0, width, 6);
+    for _ in 0..400 {
+        let (frame, is) = next();
+        over.feed(written_over(&shown, &frame, width).as_bytes());
+        let alone = screen(b"", &frame, 0, 0, width, 6);
+
+        assert_eq!(over.rows(), alone.rows(), "{is} over {was}");
+        assert_eq!(over.wrapped_rows(), alone.wrapped_rows(), "{is} over {was}");
+        assert_eq!(over.cursor(), alone.cursor(), "{is} over {was}");
+        (shown, was) = (frame, is);
+    }
+}
+
+/// The same with a prompt, a right prompt and a status line around the
+/// buffer: `(before the cursor, right prompt, status line)`.
+#[rstest]
+#[case::nothing_changed(("ls", "RIGHT", ""), ("ls", "RIGHT", ""))]
+#[case::typed(("ls", "RIGHT", ""), ("ls -l", "RIGHT", ""))]
+#[case::deleted(("ls -l", "RIGHT", ""), ("ls", "RIGHT", ""))]
+#[case::another_right_prompt(("ls", "12:00", ""), ("ls", "12:01", ""))]
+#[case::a_shorter_right_prompt(("ls", "RIGHT", ""), ("ls", "R", ""))]
+#[case::a_longer_right_prompt(("ls", "R", ""), ("ls", "RIGHT", ""))]
+#[case::a_right_prompt_more(("ls", "", ""), ("ls", "RIGHT", ""))]
+#[case::a_right_prompt_less(("ls", "RIGHT", ""), ("ls", "", ""))]
+#[case::a_buffer_that_reaches_the_right_prompt(("ls", "RIGHT", ""), ("ls 0123456789abc", "RIGHT", ""))]
+#[case::a_buffer_that_leaves_the_right_prompt(("ls 0123456789abc", "RIGHT", ""), ("ls", "RIGHT", ""))]
+#[case::a_second_line(("ls", "RIGHT", ""), ("ls\ncd", "RIGHT", ""))]
+#[case::a_status_line_more(("ls", "RIGHT", ""), ("ls", "RIGHT", "status"))]
+#[case::another_status_line(("ls", "RIGHT", "one"), ("ls", "RIGHT", "other"))]
+#[case::a_status_line_less(("ls", "RIGHT", "status"), ("ls", "RIGHT", ""))]
+fn writing_what_differs_of_a_row_with_a_right_prompt_leaves_what_a_full_paint_leaves(
+    #[case] before: (&str, &str, &str),
+    #[case] after: (&str, &str, &str),
+) {
+    let frame = |(buffer, prompt_right, status): (&str, &str, &str)| {
+        layout(&LayoutInput {
+            prompt_right,
+            status,
+            ..prompt_input(buffer, "", 20)
+        })
+    };
+    let (before, after) = (frame(before), frame(after));
+
+    let [over, alone] = over_and_alone(&before, &after, 20);
+
+    assert_eq!(over.rows(), alone.rows());
+    assert_eq!(over.cursor(), alone.cursor());
+}
+
+/// The frame the screen shows already, the cursor where it belongs:
+/// nothing is sent.
+#[test]
+fn a_frame_the_screen_shows_sends_nothing() {
+    let frame = lines("ab\ncd", "", 10);
+    assert_eq!(written_over(&frame, &frame, 10), "");
+    let frame = frame_with_right("ls", "");
+    assert_eq!(written_over(&frame, &frame, 20), "");
+}
+
+/// Of three lines the second got a grapheme more: that grapheme is all
+/// that is written. Right of it the screen is blank already, so nothing
+/// is cleared, on the row or below the frame.
+#[test]
+fn a_row_is_written_from_the_first_cell_that_differs() {
+    let before = lines("ab\ncd", "\nef", 10);
+    let after = lines("ab\ncdx", "\nef", 10);
+    assert_eq!(written_over(&before, &after, 10), "x\x1b[4G");
+}
+
+/// A row that got shorter is cleared from where it ends now.
+#[test]
+fn a_row_that_got_shorter_is_cleared_from_its_new_end() {
+    let before = lines("ab\ncdef", "", 10);
+    let after = lines("ab\ncd", "", 10);
+    assert_eq!(written_over(&before, &after, 10), "\x1b[3G\x1b[K\x1b[3G");
+}
+
+/// A grapheme typed into the first line moves the buffer index of every
+/// cell after it. The lines below are still what the screen shows.
+#[test]
+fn a_row_whose_cells_only_changed_their_index_is_not_written() {
+    let before = lines("ab", "\ncd", 10);
+    let after = lines("abx", "\ncd", 10);
+    assert_eq!(written_over(&before, &after, 10), "x\x1b[4G");
+}
+
+/// With a right prompt on the row, a grapheme typed is all that is
+/// written: the prompt and the right prompt are stretches of their own,
+/// and the screen shows them. What was deleted is erased together with
+/// the gap up to the right prompt, which is one erase either way.
+#[test]
+fn beside_a_right_prompt_only_what_was_typed_is_written() {
+    let (short, long) = (frame_with_right("ls", ""), frame_with_right("ls -", ""));
+    assert_eq!(written_over(&short, &long, 20), " -\x1b[7G");
+    assert_eq!(written_over(&long, &short, 20), "\x1b[5G\x1b[11X\x1b[5G");
+}
+
+/// A right prompt that changed is written, and nothing else of its row.
+#[test]
+fn a_right_prompt_that_changed_is_written_alone() {
+    let frame = |prompt_right| {
+        layout(&LayoutInput {
+            prompt_right,
+            ..prompt_input("ls", "", 20)
+        })
+    };
+    assert_eq!(
+        written_over(&frame("12:00"), &frame("12:01"), 20),
+        "\x1b[16G12:01\x1b[5G"
+    );
+}
+
+/// As long as every wrap of a line is as it was, a row of it is written
+/// like any other: here the last one, from the grapheme it got.
+#[test]
+fn a_row_of_a_wrapped_line_is_written_alone_while_the_wraps_stay() {
+    let before = lines("ab\ncdefgh", "", 4);
+    let after = lines("ab\ncdefghi", "", 4);
+    assert_eq!(written_over(&before, &after, 4), "i\x1b[4G");
+}
+
+/// A row written up to the margin takes the first cell of the row it
+/// wraps onto along, through the wrap. A terminal that keeps the wrap with
+/// the last cell of the row lost it when that cell was written, and gets
+/// it again. The rest of the row below is on screen.
+#[test]
+fn a_row_written_up_to_the_margin_takes_the_first_cell_below_through_the_wrap() {
+    let before = lines("abc", "defgh", 4);
+    let after = lines("abX", "defgh", 4);
+    assert_eq!(written_over(&before, &after, 4), "\x1b[3GXde\x1b[1A\x1b[4G");
+}
+
+/// A line that wraps onto a row more is erased and written whole, also
+/// the rows that did not change: the first of them from a move, the
+/// others through the terminal's wrap, as a paint of all rows writes them.
+#[test]
+fn a_line_one_of_whose_wraps_changed_is_written_whole() {
+    let before = lines("ab\ncdefgh", "", 4);
+    let after = lines("ab\ncdefghijk", "", 4);
+    assert_eq!(
+        written_over(&before, &after, 4),
+        concat!(
+            "\x1b[1A\x1b[1G\x1b[K\x1b[1B\x1b[K\x1b[1B\x1b[K",
+            "\x1b[2Acdef",
+            "g\x1b[2Ghij",
+            "k\x1b[2G",
+            "\x1b[2G"
+        )
+    );
+}
+
+/// A row the terminal wrapped off, which is a line of its own now, is
+/// erased from its first column before it is written. tmux keeps the wrap
+/// with the row and drops it only then: clearing from further right, as
+/// behind the text of a shorter row, leaves the row joined to whatever
+/// the row below shows next. The screen these tests draw on forgets a wrap
+/// on any erase, so it is the bytes that are checked here.
+#[test]
+fn a_row_that_stops_wrapping_is_erased_from_its_first_column() {
+    let before = lines("abcdef", "", 4);
+    let after = lines("abc", "", 4);
+    assert_eq!(
+        written_over(&before, &after, 4),
+        concat!(
+            "\x1b[1A\x1b[1G\x1b[K",
+            "abc",
+            "\x1b[1B\x1b[1G\x1b[J",
+            "\x1b[1A\x1b[4G"
+        )
+    );
+}
+
+/// Rows the frame before had and this one has not are cleared, and only
+/// then: below a paint the screen is blank already.
+#[test]
+fn the_rows_below_are_cleared_only_when_the_frame_before_had_them() {
+    let two = lines("ab\ncd", "", 10);
+    let one = lines("ab", "", 10);
+    assert_eq!(written_over(&two, &one, 10), "\x1b[1G\x1b[J\x1b[1A\x1b[3G");
+    assert_eq!(written_over(&one, &two, 10), "\x1b[1B\x1b[1Gcd\x1b[3G");
+}
+
+const MARKS: Marks<'static> = Marks {
+    prompt: "<P>",
+    input: "<I>",
+    continuation: "<C>",
+    right: "<R>",
+};
+
+/// What is sent for `after` over `before` when the terminal was sent
+/// `pen` last and may be sent `resume` again, and the mark sent last
+/// after it.
+fn written_with_marks(
+    before: &Frame,
+    after: &Frame,
+    resume: &[&str],
+    pen: Option<&str>,
+) -> (String, Option<String>) {
+    let mut out = Vec::new();
+    let pen = write_frame(
+        after,
+        0..after.height(),
+        from_cursor_of(before),
+        Some(&on_screen(before, resume, pen)),
+        20,
+        6,
+        &mut out,
+    )
+    .unwrap();
+    (String::from_utf8(out).unwrap(), pen)
+}
+
+/// A row that is not written does not send its marks. Cells written
+/// below it are what the last mark above them says, here input, and the
+/// terminal takes them for what it was sent last. Where that is another
+/// mark, or not known, it is told first, if the mark may be sent again.
+#[test]
+fn cells_below_a_mark_that_was_not_sent_are_told_what_they_are() {
+    let with_status = |status| {
+        layout(&LayoutInput {
+            status,
+            marks: Some(MARKS),
+            ..prompt_input("ab", "", 20)
+        })
+    };
+    let (before, after) = (with_status("one"), with_status("two"));
+    let sent = |resume: &[&str], pen| written_with_marks(&before, &after, resume, pen).0;
+
+    assert_eq!(
+        sent(&["<I>"], Some("<I>")),
+        "\x1b[1B\x1b[1Gtwo\x1b[1A\x1b[5G"
+    );
+    assert_eq!(
+        sent(&["<I>"], Some("<R>")),
+        "\x1b[1B\x1b[1G<I>two\x1b[1A\x1b[5G"
+    );
+    assert_eq!(sent(&["<I>"], None), "\x1b[1B\x1b[1G<I>two\x1b[1A\x1b[5G");
+    assert_eq!(sent(&[], Some("<R>")), "\x1b[1B\x1b[1Gtwo\x1b[1A\x1b[5G");
+}
+
+/// A mark of a row above that is due is sent ahead of the row it is due
+/// on, which is then written from its first column: not from the column
+/// the row first differs on.
+#[test]
+fn a_mark_of_a_row_above_is_sent_ahead_of_the_whole_row() {
+    let with_status = |status| {
+        layout(&LayoutInput {
+            status,
+            marks: Some(MARKS),
+            ..prompt_input("ab", "", 20)
+        })
+    };
+    let (before, after) = (with_status("say one"), with_status("say two"));
+    let sent = |pen| written_with_marks(&before, &after, &["<I>"], pen).0;
+
+    assert_eq!(sent(Some("<I>")), "\x1b[1Btwo\x1b[1A\x1b[5G");
+    assert_eq!(sent(Some("<R>")), "\x1b[1B\x1b[1G<I>say two\x1b[1A\x1b[5G");
+}
+
+/// A right prompt written alone leaves the terminal taking what follows
+/// for more of it. The next grapheme typed is then written from the mark
+/// that says the input starts, with the input before it: the mark stays
+/// on the column the input starts on, where a terminal may keep it.
+#[test]
+fn input_typed_after_a_right_prompt_written_alone_is_written_from_its_mark() {
+    let frame = |buffer, prompt_right| {
+        layout(&LayoutInput {
+            prompt_right,
+            marks: Some(MARKS),
+            ..prompt_input(buffer, "", 20)
+        })
+    };
+    let resume = ["<P>", "<I>"];
+
+    let (sent, pen) = written_with_marks(
+        &frame("l", "12:00"),
+        &frame("l", "12:01"),
+        &resume,
+        Some("<I>"),
+    );
+    assert_eq!(sent, "\x1b[16G<R>12:01\x1b[4G");
+    assert_eq!(pen.as_deref(), Some("<R>"));
+
+    let typed = |pen| written_with_marks(&frame("l", "12:01"), &frame("ls", "12:01"), &resume, pen);
+    assert_eq!(
+        typed(Some("<R>")),
+        ("\x1b[3G<I>ls\x1b[5G".to_owned(), Some("<I>".to_owned()))
+    );
+    assert_eq!(
+        typed(Some("<I>")),
+        ("s\x1b[5G".to_owned(), Some("<I>".to_owned()))
+    );
+}
+
 /// How far the screen scrolls so `visible` rows fit from `anchor`, and
 /// where the anchor ends up: moved up by exactly the scroll, since the
 /// rows above it scroll with it.
@@ -541,5 +1022,33 @@ fn make_room_scrolls_just_enough_and_moves_the_anchor_with_it(
             scroll,
             anchor: anchor_after,
         }
+    );
+}
+
+/// Where a terminal that lays its lines out again leaves the cursor, in
+/// rows below the first one of a frame of `> ` and `buffer`, the cursor at
+/// its end.
+#[rstest]
+// `> abcdefgh` fills the row, and the blank typed after it is on the next.
+#[case::the_same_width_moves_nothing("abcdefgh ", 10, 10, 1)]
+#[case::a_blank_before_the_cursor_is_part_of_its_line("abcdefgh ", 10, 5, 2)]
+#[case::a_wrapped_line_is_one_row_again_where_it_fits("abcdefghijkl", 10, 20, 0)]
+#[case::a_wrapped_line_is_cut_again("abcdefghijkl", 10, 5, 2)]
+#[case::the_cursor_stays_on_a_last_row_the_line_fills("abcdefghijkl", 10, 7, 1)]
+#[case::a_row_above_takes_two_rows("abcdefghijkl\ncd", 20, 10, 2)]
+#[case::a_row_above_that_still_fits("ab\ncd", 20, 10, 1)]
+#[case::the_second_row_of_the_cursors_line("ab\nabcdefghijkl", 20, 10, 2)]
+fn the_reflow_is_counted_by_the_lines_the_terminal_knows(
+    #[case] buffer: &str,
+    #[case] width: u16,
+    #[case] new_width: u16,
+    #[case] below: u16,
+) {
+    let frame = frame(buffer, "", width);
+    let rows = frame.height();
+
+    assert_eq!(
+        rows_above_cursor_after_reflow(&frame, &(0..rows), rows, frame.cursor(), width, new_width),
+        below
     );
 }

@@ -9,13 +9,19 @@
 use crate::painting::frame::grid::{Aside, Frame, Hit, Placement, Position, Rectangle, Source};
 use crate::painting::frame::layout::{layout, sub_frame, BufferText, LayoutInput};
 use crate::painting::frame::region_map_of;
-use crate::painting::frame::write::write_frame;
+use crate::painting::frame::write::{write_frame, Place};
 use crate::painting::test_screen::TestScreen;
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
 /// Columns of the screen in these tests.
 const WIDTH: u16 = 12;
+
+/// Written from the top row of the screen, by screen rows.
+const ON_TOP: Place = Place {
+    anchor: 0,
+    cursor: None,
+};
 
 /// A frame of `before` as the buffer, drawn as it is, with no prompt, on
 /// [`WIDTH`] columns.
@@ -56,7 +62,8 @@ fn anchored(
 /// screen of [`WIDTH`] columns and four rows.
 fn written(frame: &Frame) -> String {
     let mut out = Vec::new();
-    write_frame(frame, 0..frame.height(), 0, WIDTH, 4, &mut out).expect("writing to a Vec");
+    write_frame(frame, 0..frame.height(), ON_TOP, None, WIDTH, 4, &mut out)
+        .expect("writing to a Vec");
     String::from_utf8(out).expect("the writer sends text")
 }
 
@@ -317,8 +324,8 @@ fn a_run_put_later_is_over_the_one_put_before_it() {
 
 /// What is under a run is not written: the text before it, the text after
 /// it from a move to its column, then the run from a move to its own, each
-/// in its style. The screen was cleared first, so nothing is left to
-/// erase around what is written.
+/// in its style. A paint of all rows clears the screen first, so nothing
+/// is left to erase around what it wrote.
 #[test]
 fn the_writer_sends_the_text_around_a_run_and_then_the_run() {
     let (frame, _) = anchored(text("\x1b[31mabcdefghij"), "\x1b[7mXY\x1b[0m\nZ", 3, (3, 0));
@@ -328,7 +335,7 @@ fn the_writer_sends_the_text_around_a_run_and_then_the_run() {
         concat!(
             // Row 0: the text on both sides of the run, in its style.
             "\x1b[1;1H\x1b[J",
-            "\x1b[1;1H\x1b[31mabc",
+            "\x1b[31mabc",
             "\x1b[1;7Hghij",
             // The run.
             "\x1b[1;4H\x1b[0m\x1b[7mXY\x1b[0m ",
@@ -361,12 +368,7 @@ fn a_run_that_ends_on_the_margin_is_followed_by_a_move() {
 
     assert_eq!(
         sent,
-        concat!(
-            "\x1b[1;1H\x1b[J",
-            "\x1b[1;1Hab",
-            "\x1b[1;9HMENU",
-            "\x1b[1;3H"
-        )
+        concat!("\x1b[1;1H\x1b[J", "ab", "\x1b[1;9HMENU", "\x1b[1;3H")
     );
     let screen = drawn_over_a_full_screen(&frame);
     assert_eq!(screen.row(0), "ab      MENU");

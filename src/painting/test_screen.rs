@@ -47,6 +47,15 @@ impl TestScreen {
         }
     }
 
+    /// Give the screen another size, as a window that is resized. Nothing
+    /// is laid out again as a terminal would: a test feeds what a reflow
+    /// leaves.
+    pub(crate) fn resize(&mut self, width: u16, height: u16) {
+        let width = std::num::NonZero::new(width).unwrap();
+        let height = std::num::NonZero::new(height).unwrap();
+        self.parser.screen_mut().set_size(height, width);
+    }
+
     /// Feed bytes that did not come from the painter, such as output a host
     /// printed before the prompt.
     pub(crate) fn feed(&mut self, bytes: &[u8]) {
@@ -338,6 +347,31 @@ pub(crate) fn semantic_marks(bytes: &[u8]) -> Vec<(String, String)> {
     }
     if marks.first().is_some_and(|(_, drawn)| drawn.is_empty()) {
         marks.remove(0);
+    }
+    marks
+}
+
+/// `marks`, as [`semantic_marks`] read them from one painter, with the
+/// `redraw=0` taken off the OSC 133 prompt starts, so the frame painter's
+/// compare equal to the streaming painter's.
+///
+/// Only the frame painter sends it, see
+/// [`SemanticPromptMarkers::reflowed_prompt_start`](crate::SemanticPromptMarkers::reflowed_prompt_start).
+/// So every OSC 133 prompt start must carry it when `frames` is set, and
+/// none when it is not.
+pub(crate) fn without_redraw(
+    mut marks: Vec<(String, String)>,
+    frames: bool,
+) -> Vec<(String, String)> {
+    for (mark, _) in marks
+        .iter_mut()
+        .filter(|(mark, _)| mark.starts_with("133;A"))
+    {
+        match mark.strip_suffix(";redraw=0") {
+            Some(plain) if frames => *mark = plain.to_owned(),
+            None if !frames => {}
+            _ => panic!("frames: {frames}, a prompt start of {mark:?}"),
+        }
     }
     marks
 }

@@ -2578,6 +2578,9 @@ impl Reedline {
         // After a frame paint the frame says what is under the pointer, and
         // there is no snapshot to ask: that paint dropped it.
         if self.mouse_click_mode.is_enabled() {
+            // A click comes with its screen row, and a prompt drawn from
+            // the cursor has not asked for its own until now.
+            self.painter.settle_floating_anchor();
             let buffer = self.editor.get_buffer();
             if let Some(click) = self.painter.click_in_frame(column, row, buffer) {
                 match click {
@@ -3571,6 +3574,7 @@ impl Reedline {
                     prompt,
                     use_ansi_coloring,
                     self.painter.semantic_markers(),
+                    self.painter.paints_frames(),
                 );
                 let Some(closers) = trailing_closers.as_deref() else {
                     return hint;
@@ -8752,6 +8756,91 @@ mod tests {
             .unwrap();
         assert!(menu_is_active(&reedline));
         reedline
+    }
+
+    // The shared prefix moves the cursor on, here into the next argument.
+    // Opening the menu should still offer the original values until the line
+    // is edited, also when one value is the prefix itself or the only one,
+    // and without asking the completer again for the line the prefix made.
+    #[rstest]
+    #[case::columnar(ColumnarMenu::default().with_name("choices"))]
+    #[case::ide(crate::IdeMenu::default().with_name("choices"))]
+    fn partial_completion_keeps_choices(
+        #[case] menu: impl crate::Menu + 'static,
+        #[values(false, true)] quick: bool,
+        // The values for `foo `, the line after the prefix, and the line
+        // after the menu's next value is taken.
+        #[values(
+            (&["a b", "a c"][..], "foo a ", "foo a c"),
+            (&["a b", "a b c"][..], "foo a b", "foo a b c"),
+            (&["a b"][..], "foo a b", "foo a b")
+        )]
+        (values, prefixed, taken): (&'static [&'static str], &str, &str),
+    ) {
+        use std::sync::{Arc, Mutex};
+
+        struct ContextCompleter(Arc<Mutex<Vec<String>>>, &'static [&'static str]);
+
+        impl Completer for ContextCompleter {
+            fn complete(&mut self, line: &str, pos: usize) -> CompletionResult {
+                self.0.lock().unwrap().push(line.to_owned());
+                // Any other line is the next argument, which the values of
+                // `foo ` must not be swapped for.
+                let candidates: &[&str] = match line {
+                    "foo " => self.1,
+                    _ => &["file.txt"],
+                };
+                CompletionResult::fresh(
+                    candidates
+                        .iter()
+                        .map(|value| Suggestion {
+                            value: (*value).to_owned(),
+                            span: Span::new(pos, pos),
+                            ..Default::default()
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            }
+        }
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut reedline = Reedline::create()
+            .with_completer(Box::new(ContextCompleter(Arc::clone(&calls), values)))
+            .with_menu(ReedlineMenu::EngineCompleter(Box::new(menu)))
+            .with_partial_completions(true)
+            .with_quick_completions(quick);
+        reedline.painter = Painter::new(W::screen(60, 10));
+        reedline.painter.handle_resize(60, 10);
+        reedline.painter.force_prompt_anchored_for_test(0);
+        let prompt = DefaultPrompt::default();
+        reedline.run_edit_commands(&[EditCommand::InsertString("foo ".into())]);
+
+        reedline
+            .handle_event(&prompt, ReedlineEvent::Menu("choices".into()))
+            .unwrap();
+        reedline.repaint(&prompt).unwrap();
+        assert_eq!(reedline.editor.get_buffer(), prefixed);
+        assert_eq!(*calls.lock().unwrap(), ["foo "]);
+        // Quick completions take a lone value and close the menu.
+        let menu_open = reedline.menus.iter().any(|menu| menu.is_active());
+        assert_eq!(menu_open, !(quick && values.len() == 1));
+        if !menu_open {
+            return;
+        }
+
+        reedline
+            .handle_event(&prompt, ReedlineEvent::MenuNext)
+            .unwrap();
+        reedline.repaint(&prompt).unwrap();
+        assert_eq!(*calls.lock().unwrap(), ["foo "]);
+        // The next press takes a lone value and closes the menu itself.
+        if values.len() > 1 {
+            reedline
+                .handle_event(&prompt, ReedlineEvent::Enter)
+                .unwrap();
+        }
+        assert!(!reedline.menus.iter().any(|menu| menu.is_active()));
+        assert_eq!(reedline.editor.get_buffer(), taken);
     }
 
     fn send_edit(reedline: &mut Reedline, command: EditCommand) {

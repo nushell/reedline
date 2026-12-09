@@ -3,7 +3,7 @@ use crate::{
     core_editor::Editor,
     menu_functions::{
         available_lines, get_match_indices, resolve_completer_input, scroll_offset_usize,
-        style_suggestion, truncate_with_ansi, CompletionDisplay, CompletionPhase,
+        style_suggestion, truncate_with_ansi, CommonPrefix, CompletionDisplay, CompletionPhase,
     },
     painting::Painter,
     Completer, Suggestion,
@@ -644,21 +644,28 @@ impl Menu for ColumnarMenu {
         editor: &mut Editor,
         completer: &mut dyn Completer,
     ) -> bool {
+        if self.completions.retains_prefix_for(editor) {
+            return false;
+        }
         // If the values were already updated (e.g. quick completions are true)
         // there is no need to update the values from the menu
         if !values_updated {
             self.update_values(editor, completer);
         }
 
-        // Stale results can't splice wrong span
-        if self.completions.common_prefix(editor) {
-            // Recalculate spans after replacement
-            self.update_values(editor, completer);
-
-            true
-        } else {
-            false
+        match self
+            .completions
+            .apply_common_prefix(editor, !self.phase.provisional())
+        {
+            CommonPrefix::Unchanged => return false,
+            CommonPrefix::Inserted => self.update_values(editor, completer),
+            CommonPrefix::Retained => {
+                if let Some(MenuEvent::Activate(updated)) = &mut self.event {
+                    *updated = true;
+                }
+            }
         }
+        true
     }
 
     fn set_active(&mut self, active: bool) {
