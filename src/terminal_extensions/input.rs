@@ -24,12 +24,18 @@
 //! source never leaves its read loop, so there the spin is still possible, in
 //! a window of a millisecond per wakeup.
 //!
+//! The same wait is where the editor sleeps until a [`Wake`] wakes it: a wake
+//! is a byte on a third self-pipe, polled next to the other two.
+//!
 //! Elsewhere, and on unix when the tty cannot be polled (macOS `poll` rejects
-//! some devices with `POLLNVAL`), these are crossterm's own functions.
+//! some devices with `POLLNVAL`), these are crossterm's own functions, and
+//! nothing can wake a wait.
 
 use std::{io, time::Duration};
 
 use crossterm::event::{self, Event};
+
+use crate::Wake;
 
 /// [`crossterm::event::poll`], but fails instead of spinning on a dead tty
 pub(crate) fn poll(timeout: Duration) -> io::Result<bool> {
@@ -49,6 +55,41 @@ pub(crate) fn read() -> io::Result<Event> {
     event::read()
 }
 
+/// The next event, or `None` once `wake` is woken, sleeping until either
+///
+/// Only the tty watch can be woken. Without it this is [`read`], for an editor
+/// that nothing else can wake: see [`wakes`].
+#[cfg_attr(not(unix), allow(unused_variables))]
+pub(crate) fn wait(wake: &Wake) -> io::Result<Option<Event>> {
+    #[cfg(unix)]
+    if let Some(watch) = unix::watch() {
+        // A watch that retires in its sleep hands back to the loop as well,
+        // which polls from then on
+        if !watch.sleep(|| wake.is_woken())? {
+            wake.take_woken();
+            return Ok(None);
+        }
+        return event::read().map(Some);
+    }
+    read().map(Some)
+}
+
+/// Whether a [`Wake`] can end a [`wait`], which only the tty watch makes
+/// possible
+pub(crate) fn wakes() -> bool {
+    #[cfg(unix)]
+    return unix::watch().is_some();
+    #[cfg(not(unix))]
+    false
+}
+
+/// End the watch's wait, for a [`Wake`]. It is not set up for this: a watch
+/// that does not exist yet has nobody waiting in it.
+pub(crate) fn interrupt() {
+    #[cfg(unix)]
+    unix::interrupt();
+}
+
 /// Fail if the tty is already gone, before anything asks it for the cursor
 /// position: `crossterm::cursor::position` spins on a dead tty as well
 pub(crate) fn ensure_tty_alive() -> io::Result<()> {
@@ -62,7 +103,7 @@ pub(crate) fn ensure_tty_alive() -> io::Result<()> {
 #[cfg(unix)]
 mod unix {
     use std::{
-        io::{self, Read},
+        io::{self, Read, Write},
         os::{fd::OwnedFd, unix::net::UnixStream},
         sync::{
             atomic::{AtomicBool, Ordering},
@@ -113,6 +154,9 @@ mod unix {
     pub(super) struct Watch {
         tty: OwnedFd,
         winch: UnixStream,
+        /// The self-pipe a [`Wake`](crate::Wake) writes to, and its writing end
+        woken: UnixStream,
+        waker: UnixStream,
         /// Cleared for good once poll called a hangup the tty does not confirm
         trusted: AtomicBool,
     }
@@ -126,6 +170,13 @@ mod unix {
             .get_or_init(Watch::new)
             .as_ref()
             .filter(|watch| watch.trusted())
+    }
+
+    /// Wake the watch out of its wait, if there is one, without setting it up
+    pub(super) fn interrupt() {
+        if let Some(Some(watch)) = WATCH.get() {
+            watch.interrupt();
+        }
     }
 
     impl Watch {
@@ -156,12 +207,23 @@ mod unix {
             let (winch, notify) = UnixStream::pair().ok()?;
             winch.set_nonblocking(true).ok()?;
             signal_hook::low_level::pipe::register(signal_hook::consts::SIGWINCH, notify).ok()?;
+            let (woken, waker) = UnixStream::pair().ok()?;
+            woken.set_nonblocking(true).ok()?;
+            waker.set_nonblocking(true).ok()?;
 
             Some(Self {
                 tty,
                 winch,
+                woken,
+                waker,
                 trusted: AtomicBool::new(true),
             })
+        }
+
+        /// End the wait in progress, or the next one. A byte in the pipe
+        /// stands for any number of wakes, so a full pipe is left as it is.
+        pub(super) fn interrupt(&self) {
+            let _ = (&self.waker).write(&[0]);
         }
 
         /// Whether poll's word on this tty still counts
@@ -173,11 +235,29 @@ mod unix {
             self.poll_with(timeout, event::poll)
         }
 
+        /// Sleep until an event is ready, `true`, or until `woken` or the watch
+        /// retires, `false`
+        pub(super) fn sleep(&self, woken: impl Fn() -> bool) -> io::Result<bool> {
+            self.poll_until(Duration::MAX, event::poll, || woken() || !self.trusted())
+        }
+
         /// [`Self::poll`], with `look` standing in for `crossterm::event::poll`
         pub(super) fn poll_with(
             &self,
             timeout: Duration,
+            look: impl FnMut(Duration) -> io::Result<bool>,
+        ) -> io::Result<bool> {
+            self.poll_until(timeout, look, || false)
+        }
+
+        /// [`Self::poll_with`], cut short, `false`, once `done` says so. It is
+        /// asked whenever the wait wakes, a [`Self::interrupt`] among others.
+        /// A wait handed over to crossterm cannot be cut short.
+        pub(super) fn poll_until(
+            &self,
+            timeout: Duration,
             mut look: impl FnMut(Duration) -> io::Result<bool>,
+            done: impl Fn() -> bool,
         ) -> io::Result<bool> {
             let deadline = Instant::now().checked_add(timeout);
             // What is left of the timeout, `None` once it has run out.
@@ -193,6 +273,9 @@ mod unix {
             self.wait(Duration::ZERO)?;
             let mut idle_wakeups = 0;
             loop {
+                if done() {
+                    return Ok(false);
+                }
                 if !self.trusted() {
                     // Retired: this poll, and every one after it, is crossterm's
                     return look(left().unwrap_or(Duration::ZERO));
@@ -214,14 +297,15 @@ mod unix {
             }
         }
 
-        /// Wait for input or a resize, forever for a timeout poll cannot take
-        /// (`Duration::MAX`). Returns whether the tty is readable, and fails
-        /// once the tty has hung up.
+        /// Wait for input, a resize or a wake, forever for a timeout poll
+        /// cannot take (`Duration::MAX`). Returns whether the tty is readable,
+        /// and fails once the tty has hung up.
         pub(super) fn wait(&self, timeout: Duration) -> io::Result<bool> {
             let timeout = Timespec::try_from(timeout).ok();
             let mut fds = [
                 PollFd::new(&self.tty, PollFlags::IN),
                 PollFd::new(&self.winch, PollFlags::IN),
+                PollFd::new(&self.woken, PollFlags::IN),
             ];
             match rustix::event::poll(&mut fds, timeout.as_ref()) {
                 Ok(_) => {}
@@ -245,9 +329,11 @@ mod unix {
                     return Ok(false);
                 }
             }
-            if !fds[1].revents().is_empty() {
-                let mut buf = [0u8; 64];
-                while matches!((&self.winch).read(&mut buf), Ok(n) if n > 0) {}
+            for (pipe, fd) in [(&self.winch, &fds[1]), (&self.woken, &fds[2])] {
+                if !fd.revents().is_empty() {
+                    let mut buf = [0u8; 64];
+                    while matches!((&*pipe).read(&mut buf), Ok(n) if n > 0) {}
+                }
             }
             Ok(tty.contains(PollFlags::IN))
         }
@@ -278,6 +364,7 @@ mod tests {
     use std::{
         io::{ErrorKind, Write},
         os::fd::OwnedFd,
+        sync::atomic::{AtomicBool, Ordering},
         time::{Duration, Instant},
     };
 
@@ -369,6 +456,38 @@ mod tests {
             "woke on the timeout"
         );
         raiser.join().unwrap();
+    }
+
+    #[test]
+    fn a_wake_ends_a_sleep() {
+        let (_master, watch) = pty();
+        let woken = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                woken.store(true, Ordering::Release);
+                watch.interrupt();
+            });
+            let start = Instant::now();
+            let ready = watch.poll_until(
+                Duration::MAX,
+                |_| Ok(false),
+                || woken.load(Ordering::Acquire),
+            );
+            assert!(!ready.unwrap(), "a wake is no event");
+            assert!(start.elapsed() < Duration::from_secs(2), "slept on");
+        });
+    }
+
+    #[test]
+    fn a_wake_before_the_sleep_ends_it_at_once() {
+        let (_master, watch) = pty();
+        watch.interrupt();
+        watch.interrupt();
+        let start = Instant::now();
+        let ready = watch.poll_until(Duration::MAX, |_| Ok(false), || true);
+        assert!(!ready.unwrap());
+        assert!(start.elapsed() < Duration::from_secs(2), "slept on");
     }
 
     #[test]
