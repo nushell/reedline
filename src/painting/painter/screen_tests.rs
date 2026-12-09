@@ -1043,6 +1043,109 @@ fn a_frame_taller_than_the_screen_shows_its_bottom_from_the_top_row() {
     assert_eq!(session.screen.cursor(), (1, 2));
 }
 
+/// A frame painter on a screen 3 rows tall, its prompt below one row of
+/// output, on a row it knows or drawn from the cursor.
+fn short_screen_session(anchored: bool) -> Session {
+    if anchored {
+        let mut session = Session::after_output(10, 3, &["out"]);
+        session.painter.set_paints_frames(true);
+        session
+    } else {
+        from_the_cursor(10, 3, &["out"], "")
+    }
+}
+
+// #948: a paste taller than the screen lands in one paint. The rows above
+// the ones shown have to reach scrollback, or scrolling back skips from the
+// output before the prompt to the last screenful of the paste.
+#[rstest::rstest]
+fn a_frame_taller_than_the_screen_leaves_its_top_in_scrollback(
+    #[values(true, false)] anchored: bool,
+) {
+    let mut session = short_screen_session(anchored);
+    let prompt = FixedPrompt::new("> ", "");
+
+    session.paint(&prompt, "x", "");
+    session.paint(&prompt, "1\n2\n3\n4\n5", "");
+
+    assert_eq!(session.screen.rows(), ["3", "4", "5"]);
+    assert_eq!(session.screen.cursor(), (1, 2));
+    assert_eq!(session.history(), ["out", "> 1", "2", "3", "4", "5"]);
+}
+
+// More rows above the ones shown than the screen has go up a screenful at a
+// time.
+#[rstest::rstest]
+fn a_frame_many_screens_tall_leaves_all_of_its_top_in_scrollback(
+    #[values(true, false)] anchored: bool,
+) {
+    let mut session = short_screen_session(anchored);
+    let prompt = FixedPrompt::new("> ", "");
+    let buffer = (1..=10)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    session.paint(&prompt, "x", "");
+    session.paint(&prompt, &buffer, "");
+
+    assert_eq!(session.screen.rows(), ["8", "9", "10"]);
+    assert_eq!(session.screen.cursor(), (2, 2));
+    assert_eq!(
+        session.history(),
+        ["out", "> 1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]
+    );
+}
+
+// The rows above the ones shown go to scrollback once: a repaint of the same
+// tall frame, as every key typed at its end is, adds nothing there.
+#[rstest::rstest]
+fn a_repaint_of_a_tall_frame_adds_nothing_to_scrollback(#[values(true, false)] anchored: bool) {
+    let mut session = short_screen_session(anchored);
+    let prompt = FixedPrompt::new("> ", "");
+
+    session.paint(&prompt, "x", "");
+    session.paint(&prompt, "1\n2\n3\n4\n5", "");
+    session.paint(&prompt, "1\n2\n3\n4\n5", "");
+    session.paint(&prompt, "1\n2\n3\n4\n5x", "");
+
+    assert_eq!(session.screen.rows(), ["3", "4", "5x"]);
+    assert_eq!(session.history(), ["out", "> 1", "2", "3", "4", "5x"]);
+}
+
+// A frame that gets shorter shows rows that are in scrollback already. Grown
+// past them again, it sends only the rows below them.
+#[rstest::rstest]
+fn a_tall_frame_shrunk_and_grown_again_sends_no_row_twice(#[values(true, false)] anchored: bool) {
+    let mut session = short_screen_session(anchored);
+    let prompt = FixedPrompt::new("> ", "");
+
+    session.paint(&prompt, "x", "");
+    session.paint(&prompt, "1\n2\n3\n4\n5", "");
+    session.paint(&prompt, "1\n2", "");
+    session.paint(&prompt, "1\n2\n3\n4\n5\n6", "");
+
+    assert_eq!(session.screen.rows(), ["4", "5", "6"]);
+    assert_eq!(session.history(), ["out", "> 1", "2", "3", "4", "5", "6"]);
+}
+
+// A frame typed past the bottom one row at a time scrolls its first rows off
+// as it grows, so scrollback already holds them.
+#[rstest::rstest]
+fn a_frame_growing_row_by_row_past_the_screen_keeps_its_top_in_scrollback(
+    #[values(true, false)] anchored: bool,
+) {
+    let mut session = short_screen_session(anchored);
+    let prompt = FixedPrompt::new("> ", "");
+
+    for buffer in ["1", "1\n2", "1\n2\n3", "1\n2\n3\n4", "1\n2\n3\n4\n5"] {
+        session.paint(&prompt, buffer, "");
+    }
+
+    assert_eq!(session.screen.rows(), ["3", "4", "5"]);
+    assert_eq!(session.history(), ["out", "> 1", "2", "3", "4", "5"]);
+}
+
 /// The prompt is the last thing to go: while the cursor's row fits below the
 /// top of the frame, the rows that do not fit are cut from the bottom.
 #[test]
