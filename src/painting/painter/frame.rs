@@ -38,7 +38,7 @@ use super::*;
 /// to the terminal since, see [`Painter::frame_is_still_on_screen`].
 pub(super) struct PaintedFrame {
     frame: Frame,
-    /// The frame rows shown, as [`Frame::viewport`] chose them. A row the
+    /// The frame rows shown, as [`rows_to_show`] chose them. A row the
     /// frame holds and did not show, as a status line without room, is not
     /// on screen to be clicked.
     shown: Range<u16>,
@@ -67,6 +67,12 @@ pub(super) struct PaintedFrame {
     /// The semantic mark the paint sent last, which is what the terminal
     /// takes the cells of the next one for until it is sent another.
     pen: Option<String>,
+    /// The frame rows above this one are in scrollback, sent there by this
+    /// paint or one before it of the same prompt. Never less than
+    /// `shown.start`, and kept as the frame gets shorter: a row that is in
+    /// scrollback stays there, and is not sent a second time when the
+    /// frame grows past it again.
+    in_history: u16,
 }
 
 /// What the frame of the next paint has above its menu, measured before the
@@ -190,6 +196,25 @@ fn reserved_rows_text(text: &str, rows: u16, use_ansi_coloring: bool) -> Cow<'_,
         (true, false) => Cow::Borrowed(text),
         (true, true) => Cow::Owned(format!("{text}\x1b[0m")),
     }
+}
+
+/// The rows of `frame` to show on a screen `height` rows tall, given that
+/// scrollback holds its rows above `in_history` already.
+///
+/// [`Frame::viewport`] puts the cursor's row on the screen's last row. A
+/// frame that got shorter would then move the rows shown up into the ones
+/// in scrollback, and draw them a second time below their first copy. A
+/// terminal has no way to take a row out of scrollback, so they are not
+/// shown again: the frame starts on its first row not sent there, and the
+/// screen rows below it are left blank, as a terminal leaves them below
+/// text it scrolled. Only the cursor's row comes first, so a cursor moved
+/// up among them shows them, and the next paint below draws over them.
+fn rows_to_show(frame: &Frame, height: u16, in_history: u16) -> Range<u16> {
+    let shown = frame.viewport(height);
+    if frame.cursor().row < in_history {
+        return shown;
+    }
+    shown.start.max(in_history)..shown.end
 }
 
 impl PaintedFrame {
@@ -439,7 +464,8 @@ impl Painter {
         // first bytes out. Everything that asks the terminal runs in there,
         // before anything is drawn. Its reconcile can grow the height, which
         // changes the rows shown, so they are worked out again after.
-        let shown = frame.viewport(height_before);
+        let sent = |painted: &Option<PaintedFrame>| painted.as_ref().map_or(0, |p| p.in_history);
+        let shown = rows_to_show(&frame, height_before, sent(&self.painted_frame));
         self.begin_paint(
             frame.prompt_rows(),
             frame
@@ -460,7 +486,7 @@ impl Painter {
             frame = lay_out(&marks, height);
         }
 
-        let shown = frame.viewport(height);
+        let shown = rows_to_show(&frame, height, sent(&self.painted_frame));
         let visible = rows_in(&shown);
         // A menu covers the rows below the cursor's, and they are drawn
         // again when it closes. Room is made for them now, with the menu
@@ -499,15 +525,90 @@ impl Painter {
             _ => None,
         };
         let painted = (|| -> Result<()> {
-            let room = make_room(self.prompt_start_row.last_known_row(), room_for, height);
+            let mut room = make_room(self.prompt_start_row.last_known_row(), room_for, height);
             // The frame before this one is still what the screen shows
             // where the prompt starts on its row, moved up by what is
             // scrolled now: a scroll takes its rows along and leaves blank
             // ones below them.
-            let previous = previous
+            let mut previous = previous
                 .filter(|painted| room.anchor.checked_add(room.scroll) == Some(painted.anchor));
+
+            // A frame taller than the screen shows its bottom rows. The ones
+            // above them that the frame before did not show yet, which is
+            // all of a paste that made it this tall in one paint, go to
+            // scrollback now, so scrolling back shows the whole of it
+            // (#948). What a paint before this one sent there stays, edited
+            // or not: scrollback takes no corrections. Without the frame
+            // before, as after a resize, what scrollback holds is not known
+            // and nothing is sent: a shrink has the terminal scroll the top
+            // of the frame there itself.
+            let mut scrolled_cursor = None;
+            let in_history = previous
+                .as_ref()
+                .map_or(shown.start, |painted| painted.in_history.max(shown.start));
+            // Drawn from the row the frame before starts on, over what it
+            // shows there when it got shorter since rows went to scrollback.
+            let unsent = previous
+                .as_ref()
+                .filter(|painted| painted.anchor < height && painted.in_history < shown.start)
+                .map(|painted| {
+                    (
+                        painted.in_history..shown.start,
+                        painted.anchor,
+                        painted.cursor(),
+                    )
+                });
+            if let Some((rows, anchor, cursor)) = unsent {
+                // A frame before that filled the screen and showed nothing
+                // scrollback has yet holds the rows to send on the screen's
+                // first rows, as a frame grown by a row does. Scrolled off,
+                // they reach scrollback, and what is left of it moves up with
+                // the screen and is still there to write over.
+                let on_top = previous.as_mut().filter(|painted| {
+                    painted.anchor == 0
+                        && painted.rows == height
+                        && painted.in_history == painted.shown.start
+                        && rows_in(&rows) <= painted.rows
+                });
+                if let Some(painted) = on_top {
+                    let by = rows_in(&rows);
+                    self.queue_universal_scroll(by)?;
+                    painted.shown.start += by;
+                    painted.rows -= by;
+                    scrolled_cursor = Some(Position {
+                        row: height.saturating_sub(1),
+                        col: 0,
+                    });
+                } else {
+                    if marks.is_some() && rows.start == 0 {
+                        self.prompt_marked = true;
+                    }
+                    let at = match floating {
+                        // The screen row of a frame drawn from the cursor is
+                        // not known, but line feeds down to a screenful below
+                        // its first row leave that row on the screen's first.
+                        Some(_) => Place {
+                            anchor: 0,
+                            cursor: Some(self.feed_down_to(cursor.row, height.saturating_sub(1))?),
+                        },
+                        None => Place {
+                            anchor,
+                            cursor: Some(cursor),
+                        },
+                    };
+                    scrolled_cursor =
+                        Some(self.scroll_into_history(&frame, rows, at, width, height)?);
+                    // The screen is blank now, and the rows shown start on
+                    // its first row.
+                    previous = None;
+                }
+                room = make_room(0, room_for, height);
+            }
+
             let rows = room_for.min(height);
             let cursor = match &previous {
+                // Where a scroll above left it
+                _ if scrolled_cursor.is_some() => scrolled_cursor,
                 // More rows than the prompt had room for so far. They are
                 // made from where the cursor is: a line feed for every row
                 // down to the last one takes it there, and scrolls the
@@ -602,6 +703,7 @@ impl Painter {
                 writes: 0,
                 reflowed: false,
                 pen,
+                in_history,
             };
             if floating.is_some() {
                 self.prompt_start_row = PromptStartRow::Floating(painted.cursor().row);
@@ -630,6 +732,39 @@ impl Painter {
             }
         }
         painted
+    }
+
+    /// Draw `rows` of `frame` from `at` and scroll them off the top of the
+    /// screen, a screenful at a time, so the terminal keeps them in its
+    /// scrollback. Whatever is above `at`'s anchor goes up ahead of them.
+    ///
+    /// Leaves the screen blank and the cursor on the first column of its
+    /// last row, the place it answers, counted from the first row.
+    fn scroll_into_history(
+        &mut self,
+        frame: &Frame,
+        rows: Range<u16>,
+        mut at: Place,
+        width: u16,
+        height: u16,
+    ) -> Result<Position> {
+        let last = Position {
+            row: height.saturating_sub(1),
+            col: 0,
+        };
+        let mut start = rows.start;
+        while start < rows.end {
+            let fit = height.saturating_sub(at.anchor).max(1);
+            let end = rows.end.min(start.saturating_add(fit));
+            write_frame(frame, start..end, at, None, width, height, &mut self.stdout)?;
+            self.queue_universal_scroll(at.anchor.saturating_add(end - start))?;
+            start = end;
+            at = Place {
+                anchor: 0,
+                cursor: Some(last),
+            };
+        }
+        Ok(last)
     }
 
     /// Make the rows of a frame down to `last` from the cursor, which is

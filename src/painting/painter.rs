@@ -2863,6 +2863,19 @@ impl Painter {
         self.stdout.terminal_screen().rows()
     }
 
+    /// Scrollback and the rows shown of a [`W::screen`] terminal, oldest
+    /// first, trailing blank rows dropped.
+    #[cfg(test)]
+    pub(crate) fn screen_history_for_test(&mut self) -> Vec<String> {
+        let screen = self.stdout.terminal_screen();
+        let mut rows = screen.scrollback_rows();
+        rows.extend(screen.rows());
+        while rows.last().is_some_and(String::is_empty) {
+            rows.pop();
+        }
+        rows
+    }
+
     /// The rows a [`W::screen`] terminal shows with the style of their
     /// cells, see [`TestScreen::styled_rows`].
     #[cfg(test)]

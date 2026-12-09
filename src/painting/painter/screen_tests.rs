@@ -1043,6 +1043,96 @@ fn a_frame_taller_than_the_screen_shows_its_bottom_from_the_top_row() {
     assert_eq!(session.screen.cursor(), (1, 2));
 }
 
+/// A frame painter on a screen 3 rows tall, its prompt below one row of
+/// output, on a row it knows or drawn from the cursor.
+fn short_screen_session(anchored: bool) -> Session {
+    if anchored {
+        let mut session = Session::after_output(10, 3, &["out"]);
+        session.painter.set_paints_frames(true);
+        session
+    } else {
+        from_the_cursor(10, 3, &["out"], "")
+    }
+}
+
+// #948: the rows of a frame taller than the screen above the ones it shows
+// reach scrollback, each of them once, or scrolling back skips from the
+// output before the prompt to the last screenful of a paste.
+#[rstest::rstest]
+// A paste taller than the screen lands in one paint.
+#[case::a_paste(&["x", "1\n2\n3\n4\n5"], &["3", "4", "5"], &["out", "> 1", "2", "3", "4", "5"])]
+// More rows above the ones shown than the screen has go up a screenful at a
+// time.
+#[case::many_screens(
+    &["x", "1\n2\n3\n4\n5\n6\n7\n8\n9\n10"],
+    &["8", "9", "10"],
+    &["out", "> 1", "2", "3", "4", "5", "6", "7", "8", "9", "10"],
+)]
+// A repaint of the same tall frame, as every key typed at its end is, adds
+// nothing to scrollback.
+#[case::repaints(
+    &["x", "1\n2\n3\n4\n5", "1\n2\n3\n4\n5", "1\n2\n3\n4\n5x"],
+    &["3", "4", "5x"],
+    &["out", "> 1", "2", "3", "4", "5x"],
+)]
+// A frame that gets shorter shows none of the rows in scrollback again: it
+// starts below them, with blank rows under it.
+#[case::shrunk(&["x", "1\n2\n3\n4\n5", "1\n2\n3\n4"], &["3", "4", ""], &["out", "> 1", "2", "3", "4"])]
+// Short enough to fit the screen, it still starts below them.
+#[case::shrunk_to_fit(&["x", "1\n2\n3\n4\n5", "1\n2\n3"], &["3", "", ""], &["out", "> 1", "2", "3"])]
+// Shrunk until its cursor is among the rows in scrollback, it has to show
+// them. Grown past them again, it sends only the rows below them.
+#[case::shrunk_and_grown_again(
+    &["x", "1\n2\n3\n4\n5", "1\n2", "1\n2\n3\n4\n5\n6"],
+    &["4", "5", "6"],
+    &["out", "> 1", "2", "3", "4", "5", "6"],
+)]
+// A frame typed past the bottom one row at a time scrolls its first rows off
+// as it grows, so scrollback already holds them.
+#[case::row_by_row(
+    &["1", "1\n2", "1\n2\n3", "1\n2\n3\n4", "1\n2\n3\n4\n5"],
+    &["3", "4", "5"],
+    &["out", "> 1", "2", "3", "4", "5"],
+)]
+fn a_tall_frame_leaves_its_top_in_scrollback(
+    #[case] buffers: &[&str],
+    #[case] rows: &[&str],
+    #[case] history: &[&str],
+    #[values(false, true)] anchored: bool,
+) {
+    let mut session = short_screen_session(anchored);
+    let prompt = FixedPrompt::new("> ", "");
+
+    for buffer in buffers {
+        session.paint(&prompt, buffer, "");
+    }
+
+    assert_eq!(session.screen.rows(), rows);
+    // At the end of the buffer, on the last row the frame has
+    let last = rows.iter().rposition(|row| !row.is_empty()).unwrap();
+    assert_eq!(
+        session.screen.cursor(),
+        (rows[last].len() as u16, last as u16)
+    );
+    assert_eq!(session.history(), history);
+}
+
+/// A frame that fills the screen and grows by a row scrolls the rows it
+/// showed up with the screen, so only the new row is written.
+#[rstest::rstest]
+fn a_tall_frame_grown_by_a_row_writes_only_that_row(#[values(false, true)] anchored: bool) {
+    let mut session = short_screen_session(anchored);
+    let prompt = FixedPrompt::new("> ", "");
+    session.paint(&prompt, "aa\nbb\ncc", "");
+
+    let sent = sent_by(&mut session, |s| s.paint(&prompt, "aa\nbb\ncc\ndd", ""));
+
+    assert!(!sent.contains("bb") && !sent.contains("cc"), "{sent:?}");
+    assert_eq!(session.screen.rows(), ["bb", "cc", "dd"]);
+    assert_eq!(session.screen.cursor(), (2, 2));
+    assert_eq!(session.history(), ["out", "> aa", "bb", "cc", "dd"]);
+}
+
 /// The prompt is the last thing to go: while the cursor's row fits below the
 /// top of the frame, the rows that do not fit are cut from the bottom.
 #[test]
