@@ -1196,8 +1196,9 @@ impl Reedline {
         self.edit_mode.edit_mode()
     }
 
-    /// Output the complete [`History`] chronologically, each entry with the
-    /// item ID `!n` recalls it by, see [`Reedline::print_history_entries`].
+    /// Output the complete [`History`] chronologically, one line per entry:
+    /// the item ID `!n` recalls it by, a tab and the command. The ID column
+    /// is empty for an entry without one.
     pub fn print_history(&mut self) -> Result<()> {
         let history = self
             .history
@@ -1205,8 +1206,8 @@ impl Reedline {
         self.print_history_entries(&history)
     }
 
-    /// Output the session's [`History`] chronologically, each entry with the
-    /// item ID `!n` recalls it by, see [`Reedline::print_history_entries`].
+    /// Output the session's [`History`] chronologically, as
+    /// [`Reedline::print_history`] does all of it.
     pub fn print_history_session(&mut self) -> Result<()> {
         let history = self.history.search(SearchQuery::everything(
             SearchDirection::Forward,
