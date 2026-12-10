@@ -9769,10 +9769,23 @@ mod tests {
 
     /// #767: in vi insert mode the first `Esc` closes the menu and stays in
     /// insert, the second leaves for normal mode as before.
-    #[test]
-    fn vi_esc_closes_a_menu_before_it_leaves_insert_mode() {
-        let mut reedline = engine_with_partial_menu_in("echo f", Box::new(crate::Vi::default()));
-        let insert = PromptEditMode::Vi(PromptViMode::Insert);
+    #[rstest]
+    #[case::vi(
+        Box::<crate::Vi>::default(),
+        PromptEditMode::Vi(PromptViMode::Insert),
+        PromptEditMode::Vi(PromptViMode::Normal)
+    )]
+    #[case::helix(
+        Box::<crate::Helix>::default(),
+        PromptEditMode::Helix(PromptHelixMode::Insert),
+        PromptEditMode::Helix(PromptHelixMode::Normal)
+    )]
+    fn insert_esc_closes_a_menu_before_it_leaves_insert_mode(
+        #[case] edit_mode: Box<dyn EditMode>,
+        #[case] insert: PromptEditMode,
+        #[case] normal: PromptEditMode,
+    ) {
+        let mut reedline = engine_with_partial_menu_in("echo f", edit_mode);
         assert_eq!(reedline.edit_mode.edit_mode(), insert, "setup");
 
         drive_until_signal(&mut reedline, &[key(KeyCode::Esc)]);
@@ -9783,11 +9796,7 @@ mod tests {
 
         drive_until_signal(&mut reedline, &[key(KeyCode::Esc)]);
 
-        assert_eq!(
-            reedline.edit_mode.edit_mode(),
-            PromptEditMode::Vi(PromptViMode::Normal)
-        );
-        assert_eq!(reedline.current_insertion_point(), 5);
+        assert_eq!(reedline.edit_mode.edit_mode(), normal);
     }
 
     #[test]

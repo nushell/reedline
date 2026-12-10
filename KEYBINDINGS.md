@@ -337,7 +337,7 @@ All four [common sets](#common-bindings), plus:
 | Key | Action |
 | --- | --- |
 | `Enter` | Submit the input, or insert a newline if it is incomplete |
-| `Esc` | Switch to normal mode |
+| `Esc` | Close an open menu and stay in insert; otherwise switch to normal mode |
 
 ### Normal and select mode
 
