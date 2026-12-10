@@ -655,6 +655,7 @@ dependencies = [
  "fd-lock",
  "gethostname",
  "jiff",
+ "libc",
  "nu-ansi-term",
  "pretty_assertions",
  "rstest",
