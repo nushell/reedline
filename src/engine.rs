@@ -1989,10 +1989,7 @@ impl Reedline {
                 self.input_mode = InputMode::Regular;
                 // The line from before the search, not the search query. It is
                 // abandoned like any other, so the next read starts empty.
-                let buffer = self.editor.get_buffer().to_string();
-                self.run_edit_commands(&[EditCommand::Clear]);
-                self.editor.reset_undo_stack();
-                Ok(EventStatus::Exits(Signal::CtrlC(buffer)))
+                self.cancel_line(prompt)
             }
             ReedlineEvent::ClearScreen => {
                 self.painter.clear_screen()?;
@@ -2252,10 +2249,7 @@ impl Reedline {
             }
             ReedlineEvent::CtrlC => {
                 self.deactivate_menus();
-                let buffer = self.editor.get_buffer().to_string();
-                self.run_edit_commands(&[EditCommand::Clear]);
-                self.editor.reset_undo_stack();
-                Ok(EventStatus::Exits(Signal::CtrlC(buffer)))
+                self.cancel_line(prompt)
             }
             ReedlineEvent::ClearScreen => {
                 self.deactivate_menus();
@@ -3911,6 +3905,46 @@ impl Reedline {
         }
     }
 
+    /// The last paint of a line the editor is done with, submitted or
+    /// cancelled: the transient prompt when there is one, no hint, and the
+    /// cursor at the end. What stays in the scrollback is this paint.
+    fn paint_the_line_left_behind(&mut self, prompt: &dyn Prompt) -> io::Result<()> {
+        self.hide_hints = true;
+        // The frame painter shows a buffer taller than the screen down to
+        // its cursor's row, and scrollback holds the rows above the screen.
+        // A cursor moved up among them would leave them on the screen below
+        // their copy in scrollback, so the last paint has it at the end of
+        // the buffer (#948). Only for that paint: the host still reads the
+        // cursor where it was.
+        let kept = self.painter.paints_frames().then(|| {
+            let kept = self.editor.line_buffer().clone();
+            let line_buffer = self.editor.line_buffer_mut();
+            line_buffer.set_cursor(crate::core_editor::Cursor::point(line_buffer.len()));
+            kept
+        });
+        let painted = if let Some(transient_prompt) = self.transient_prompt.take() {
+            let painted = self.repaint(transient_prompt.as_ref());
+            self.transient_prompt = Some(transient_prompt);
+            painted
+        } else {
+            self.repaint(prompt)
+        };
+        if let Some(kept) = kept {
+            *self.editor.line_buffer_mut() = kept;
+        }
+        painted
+    }
+
+    /// Abandon the line for `Ctrl+C`: leave it behind as a submitted one is,
+    /// then hand it to the host and start the next read empty.
+    fn cancel_line(&mut self, prompt: &dyn Prompt) -> io::Result<EventStatus> {
+        self.paint_the_line_left_behind(prompt)?;
+        let buffer = self.editor.get_buffer().to_string();
+        self.run_edit_commands(&[EditCommand::Clear]);
+        self.editor.reset_undo_stack();
+        Ok(EventStatus::Exits(Signal::CtrlC(buffer)))
+    }
+
     fn submit_buffer(&mut self, prompt: &dyn Prompt) -> io::Result<EventStatus> {
         // A menu that let the submit through (no suggestions to accept) must
         // not stay active into the next line's editing.
@@ -3939,31 +3973,7 @@ impl Reedline {
             ]);
             buffer = expanded;
         }
-        self.hide_hints = true;
-        // The frame painter shows a buffer taller than the screen down to
-        // its cursor's row, and scrollback holds the rows above the screen.
-        // A cursor moved up among them would leave them on the screen below
-        // their copy in scrollback, so the last paint has it at the end of
-        // the buffer (#948). Only for that paint: the host still reads the
-        // cursor where it was.
-        let kept = self.painter.paints_frames().then(|| {
-            let kept = self.editor.line_buffer().clone();
-            let line_buffer = self.editor.line_buffer_mut();
-            line_buffer.set_cursor(crate::core_editor::Cursor::point(line_buffer.len()));
-            kept
-        });
-        // Additional repaint to show the content without hints etc.
-        let painted = if let Some(transient_prompt) = self.transient_prompt.take() {
-            let painted = self.repaint(transient_prompt.as_ref());
-            self.transient_prompt = Some(transient_prompt);
-            painted
-        } else {
-            self.repaint(prompt)
-        };
-        if let Some(kept) = kept {
-            *self.editor.line_buffer_mut() = kept;
-        }
-        painted?;
+        self.paint_the_line_left_behind(prompt)?;
         if !buffer.is_empty() {
             let mut entry = HistoryItem::from_command_line(&buffer);
             entry.session_id = self.get_history_session_id();
@@ -6154,10 +6164,10 @@ mod tests {
         None
     }
 
-    // #1231: Ctrl-C and Ctrl-D exit without a repaint (Enter repaints in
-    // `submit_buffer`), so after a clear in the same batch the exit has to
-    // show the cursor itself. The re-anchor stands in for the clear, whose
-    // `terminal::size()` needs a tty.
+    // #1231: Ctrl-D exits without a repaint (Enter and Ctrl-C paint the line
+    // they leave behind), so after a clear in the same batch the exit has to
+    // show the cursor itself. Ctrl-C stays in as the paint's own check. The
+    // re-anchor stands in for the clear, whose `terminal::size()` needs a tty.
     #[rstest]
     #[case::ctrl_c('c', r#"CtrlC("")"#)]
     #[case::ctrl_d('d', "CtrlD")]
@@ -6172,6 +6182,35 @@ mod tests {
 
         assert_eq!(format!("{signal:?}"), expected);
         assert!(!rl.painter.cursor_hidden_for_test());
+    }
+
+    /// A cancelled line is left behind under the transient prompt, as a
+    /// submitted one is, from the line and from a history search alike.
+    #[rstest]
+    #[case::from_the_line(false)]
+    #[case::from_a_history_search(true)]
+    fn ctrl_c_paints_the_line_under_the_transient_prompt(#[case] searching: bool) {
+        let transient = DefaultPrompt::new(
+            crate::DefaultPromptSegment::Basic(String::from("transient")),
+            crate::DefaultPromptSegment::Empty,
+        );
+        let mut rl = Reedline::create().with_transient_prompt(Box::new(transient));
+        rl.painter = Painter::new(W::capture());
+        rl.painter.handle_resize(80, 24);
+        rl.painter.force_prompt_anchored_for_test(0);
+        rl.run_edit_commands(&[EditCommand::InsertString("abc".into())]);
+        if searching {
+            send(&mut rl, ReedlineEvent::SearchHistory);
+            assert_eq!(rl.input_mode, InputMode::HistorySearch, "setup");
+        }
+        let painted =
+            |rl: &Reedline| String::from_utf8_lossy(rl.painter.captured_for_test()).into_owned();
+        assert!(!painted(&rl).contains("transient"), "setup");
+
+        let signal = drive_until_signal(&mut rl, &[ctrl('c')]).expect("expected an exit");
+
+        assert_eq!(format!("{signal:?}"), r#"CtrlC("abc")"#);
+        assert!(painted(&rl).contains("transient"));
     }
 
     /// `DefaultValidator` reads an unclosed `"` as incomplete, so `Enter` breaks
@@ -9354,7 +9393,7 @@ mod tests {
         #[case] command: EditCommand,
         #[case] with_selection: bool,
     ) {
-        let mut reedline = Reedline::create();
+        let mut reedline = seam_engine(Box::<crate::Emacs>::default());
         let mut setup = vec![EditCommand::InsertString("abc".into())];
 
         if with_selection {
@@ -9462,7 +9501,7 @@ mod tests {
 
     #[test]
     fn ctrl_c_hands_back_the_buffer_and_clears_it() {
-        let mut reedline = Reedline::create();
+        let mut reedline = seam_engine(Box::<crate::Emacs>::default());
         reedline.run_edit_commands(&[EditCommand::InsertString("half typed".into())]);
 
         let status = send(&mut reedline, ReedlineEvent::CtrlC);
@@ -9476,13 +9515,7 @@ mod tests {
 
     #[test]
     fn ctrl_c_in_history_search_hands_back_the_line_not_the_query() {
-        let mut reedline = Reedline::create();
-        reedline.run_edit_commands(&[EditCommand::InsertString("the line".into())]);
-        send(&mut reedline, ReedlineEvent::SearchHistory);
-        send(
-            &mut reedline,
-            ReedlineEvent::Edit(vec![EditCommand::InsertChar('q')]),
-        );
+        let mut reedline = engine_in_history_search(Box::<crate::Emacs>::default());
 
         let status = send(&mut reedline, ReedlineEvent::CtrlC);
 
