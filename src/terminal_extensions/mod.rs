@@ -1,4 +1,5 @@
 pub(crate) mod bracketed_paste;
+pub(crate) mod editor_job;
 pub(crate) mod kitty;
 pub(crate) mod raw_mode;
 pub mod semantic_prompt;

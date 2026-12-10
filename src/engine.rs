@@ -34,10 +34,10 @@ use {
         result::{ReedlineError, ReedlineErrorVariants},
         terminal_extensions::{
             bracketed_paste::BracketedPasteGuard,
+            editor_job,
             kitty::KittyProtocolGuard,
             raw_mode,
             semantic_prompt::{Osc133ClickEventsMarkers, SemanticPromptMarkers},
-            tty_mode::TtyModeGuard,
         },
         utils::text_manipulation,
         AbbrExpandContext, AutoPairAction, AutoPairContext, AutoPairs, EditCommand,
@@ -3411,26 +3411,19 @@ impl Reedline {
         // prompt rows instead of starting a new prompt a row
         // below the old one.
         let suspended_state = self.painter.state_before_suspension();
-        {
-            // Put back the raw mode the editor found once it exits,
-            // whatever mode it leaves behind. Dropped at the end of
-            // this block, before the position query below.
-            let _tty_mode = TtyModeGuard::save();
 
-            let mut child = if buffer_editor.command.is_template() {
-                buffer_editor
-                    .build_command(self.editor.line_buffer())
-                    .spawn()?
-            } else {
-                buffer_editor.command.0.spawn()?
-            };
-
-            // The child owns the tty now; invalidate eagerly so
-            // any `?` early-return below still leaves the
-            // painter in a safe state.
-            self.painter.invalidate_prompt_start_row();
-            child.wait()?;
-        }
+        // The editor is about to own the tty; invalidate eagerly so
+        // any `?` early-return below still leaves the
+        // painter in a safe state.
+        self.painter.invalidate_prompt_start_row();
+        let mut rendered;
+        let command = if buffer_editor.command.is_template() {
+            rendered = buffer_editor.build_command(self.editor.line_buffer());
+            &mut rendered
+        } else {
+            &mut buffer_editor.command.0
+        };
+        editor_job::run(command)?;
 
         // On the success path, re-initialize position and size
         // (covers a resize-during-editor with no SIGWINCH). If

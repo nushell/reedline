@@ -42,6 +42,15 @@ impl TtyModeGuard {
 }
 
 #[cfg(unix)]
+impl TtyModeGuard {
+    /// The terminal whose mode this guard puts back.
+    pub(super) fn tty(&self) -> std::os::fd::BorrowedFd<'_> {
+        use std::os::fd::AsFd;
+        self.tty.as_fd()
+    }
+}
+
+#[cfg(unix)]
 impl Drop for TtyModeGuard {
     fn drop(&mut self) {
         use rustix::termios::{tcsetattr, OptionalActions};
