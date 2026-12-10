@@ -418,20 +418,21 @@ fn complete_pending(pending: Pending, count: usize, key: KeyEvent) -> Outcome {
             Outcome::Absorb(Pending::MatchStepTwo(target))
         }
         Pending::MatchStepTwo(action) => {
-            let Some(text_object) = TextObjectType::from_char(ch) else {
-                return Outcome::Reject;
+            // `m` names the closest pair, except after `ms`, which has to know
+            // what to insert and takes it as a literal `m` pair, as upstream.
+            let text_object = match ch {
+                'm' if !matches!(action, MatchAction::Set) => TextObjectType::AnyPair,
+                _ => match TextObjectType::from_char(ch) {
+                    Some(text_object) => text_object,
+                    None => return Outcome::Reject,
+                },
             };
+            let edits_pair = !matches!(action, MatchAction::Inner | MatchAction::Around);
+            if edits_pair && !text_object.is_pair() {
+                return Outcome::Reject;
+            }
             if matches!(action, MatchAction::Replace) {
                 return Outcome::Absorb(Pending::MatchReplace(text_object));
-            }
-            if matches!(
-                (action, text_object),
-                (
-                    MatchAction::Set | MatchAction::Delete | MatchAction::Replace,
-                    TextObjectType::Word | TextObjectType::BigWord
-                )
-            ) {
-                return Outcome::Reject;
             }
             exec(
                 count,
@@ -444,7 +445,7 @@ fn complete_pending(pending: Pending, count: usize, key: KeyEvent) -> Outcome {
             )
         }
         Pending::MatchReplace(old) => {
-            let Some(new) = TextObjectType::from_char(ch) else {
+            let Some(new) = TextObjectType::from_char(ch).filter(|new| new.is_pair()) else {
                 return Outcome::Reject;
             };
 
@@ -938,6 +939,19 @@ mod test {
     #[case("ms(", EditCommand::AddTextObject{text_object: TextObjectType::Brackets(TextObjectBracket::Parenthesis)})]
     #[case("md(", EditCommand::RemoveTextObject{text_object: TextObjectType::Brackets(TextObjectBracket::Parenthesis)})]
     #[case("mr([", EditCommand::ReplaceTextObject{old: TextObjectType::Brackets(TextObjectBracket::Parenthesis), new: TextObjectType::Brackets(TextObjectBracket::SquareBracket)})]
+    #[case("mim", EditCommand::SelectTextObject(TextObject {
+        scope: TextObjectScope::Inner,
+        object_type: TextObjectType::AnyPair,
+        check_next: false,
+    }))]
+    #[case("mam", EditCommand::SelectTextObject(TextObject {
+        scope: TextObjectScope::Around,
+        object_type: TextObjectType::AnyPair,
+        check_next: false,
+    }))]
+    #[case("mdm", EditCommand::RemoveTextObject{text_object: TextObjectType::AnyPair})]
+    #[case("mrm[", EditCommand::ReplaceTextObject{old: TextObjectType::AnyPair, new: TextObjectType::Brackets(TextObjectBracket::SquareBracket)})]
+    #[case("msm", EditCommand::AddTextObject{text_object: TextObjectType::Pair { left: 'm', right: 'm' }})]
     fn match_in_normal_mode(#[case] inputs: &str, #[case] expected_event: EditCommand) {
         let mut helix = normal();
         for c in inputs[0..inputs.len() - 1].chars() {
@@ -949,6 +963,24 @@ mod test {
         assert_eq!(
             helix.parse_event(chr(c)),
             ReedlineEvent::Edit(vec![expected_event])
+        );
+    }
+
+    #[rstest]
+    #[case("msw")]
+    #[case("mdw")]
+    #[case("mrw")]
+    #[case("mrW")]
+    #[case("mr(w")]
+    #[case("mr(W")]
+    fn match_rejects_a_word_where_it_edits_a_pair(#[case] inputs: &str) {
+        let mut helix = normal();
+        let events: Vec<_> = inputs.chars().map(|c| helix.parse_event(chr(c))).collect();
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event, ReedlineEvent::Edit(_))),
+            "{inputs} produced {events:?}"
         );
     }
 

@@ -443,8 +443,9 @@ pastes three copies. Reedline has a single selection, so upstream's `Space y`
 | `mr<old><new>` | Replace the nearest surrounding pair with another |
 
 An object is `w` or `W` for a word, or a pair: either bracket of `()`, `[]`,
-`{}` and `<>`, or a character that pairs with itself, such as `"`, `'` or `|`.
-`ms`, `md` and `mr` take a pair only.
+`{}` and `<>`, a character that pairs with itself, such as `"`, `'` or `|`, or
+`m` for the closest bracket or quote pair around the cursor. `ms`, `md` and
+`mr` take a pair only, and `ms` reads `m` as a literal `m`.
 
 ### Not yet available
 

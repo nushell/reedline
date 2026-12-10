@@ -112,6 +112,9 @@ pub enum TextObjectType {
         /// right character of the pair
         right: char,
     },
+    /// The innermost bracket or quote pair around the cursor, whichever kind
+    /// it is (helix's `m` object)
+    AnyPair,
 }
 
 impl TextObjectType {
@@ -135,13 +138,20 @@ impl TextObjectType {
         }
     }
 
+    /// Whether the object is delimited by a pair of characters, known or
+    /// found in the buffer, as opposed to a word
+    pub(crate) fn is_pair(self) -> bool {
+        !matches!(self, Self::Word | Self::BigWord)
+    }
+
     /// Returns the pair of character if any is associated
     pub fn to_chars(self) -> Option<(char, char)> {
         match self {
             Self::Word
             | Self::BigWord
             | Self::Brackets(TextObjectBracket::All)
-            | Self::Quotes(TextObjectQuote::All) => None,
+            | Self::Quotes(TextObjectQuote::All)
+            | Self::AnyPair => None,
             Self::Brackets(TextObjectBracket::Parenthesis) => Some(('(', ')')),
             Self::Brackets(TextObjectBracket::SquareBracket) => Some(('[', ']')),
             Self::Brackets(TextObjectBracket::CurlyBracket) => Some(('{', '}')),
