@@ -14,11 +14,9 @@
 //! On Windows the console input mode belongs to the console, not to a
 //! process, so a program that exits with `ENABLE_VIRTUAL_TERMINAL_INPUT`
 //! still set leaves it set for the editor and for every later process in
-//! that console. crossterm's raw mode only clears the line, echo and
-//! processed input flags, and its event reader expects virtual key codes, so
-//! with the flag on, arrow keys arrive as the characters of `ESC [ D` and
-//! Enter, Backspace and Ctrl+C as bare control characters. Entering raw mode
-//! clears it.
+//! that console. crossterm's raw mode leaves the flag alone, yet its event
+//! reader expects key events, not VT sequences, so entering raw mode clears
+//! it.
 
 use std::io;
 
@@ -47,11 +45,7 @@ pub(crate) fn enable() -> io::Result<()> {
 /// key events crossterm can decode
 #[cfg(windows)]
 fn disable_virtual_terminal_input(console: &crossterm_winapi::ConsoleMode) -> io::Result<()> {
-    let mode = console.mode()?;
-    if mode & ENABLE_VIRTUAL_TERMINAL_INPUT != 0 {
-        console.set_mode(mode & !ENABLE_VIRTUAL_TERMINAL_INPUT)?;
-    }
-    Ok(())
+    console.set_mode(console.mode()? & !ENABLE_VIRTUAL_TERMINAL_INPUT)
 }
 
 /// Turns output processing back on for `tty`, with `\n` written as `\r\n`
