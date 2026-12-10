@@ -1312,6 +1312,16 @@ pub enum ReedlineEvent {
     /// accepts the completion and keeps typing.
     MenuAccept,
 
+    /// Close the active menu without leaving the edit mode, as `Esc` does in vi
+    /// insert mode on top of switching to normal mode (zsh's `send-break`).
+    ///
+    /// When the menu put text in the line, a common prefix spliced in as it
+    /// opened, and the line is still as the menu left it, the line goes back to
+    /// what it was before the menu opened. Text typed while the menu was open
+    /// is kept. Inapplicable when no menu is active, so `UntilFound` falls
+    /// through to the next event.
+    MenuCancel,
+
     /// Next element in the menu
     MenuNext,
 
