@@ -407,14 +407,16 @@ fn complete_pending(pending: Pending, count: usize, key: KeyEvent) -> Outcome {
             exec(count, Verb::CollapsingMotion(target), None)
         }
         Pending::MatchStepOne => {
-            if ch == 'm' {
-                return exec(
-                    count,
-                    Verb::CollapsingMotion(MotionTarget::MatchingBracket),
-                    None,
-                );
-            }
             let target = match ch {
+                // A count would only bounce between the two brackets, so
+                // helix ignores it.
+                'm' => {
+                    return exec(
+                        1,
+                        Verb::CollapsingMotion(MotionTarget::MatchingBracket),
+                        None,
+                    )
+                }
                 'a' => MatchAction::Around,
                 'i' => MatchAction::Inner,
                 's' => MatchAction::Set,

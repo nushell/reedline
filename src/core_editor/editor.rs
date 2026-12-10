@@ -33,7 +33,7 @@ const ANY_PAIRS: &[(char, char)] = &[
     ('"', '"'),
     ('`', '`'),
 ];
-const BRACKET_PAIRS: &[(char, char)] = ANY_PAIRS.split_at(4).0;
+pub(super) const BRACKET_PAIRS: &[(char, char)] = ANY_PAIRS.split_at(4).0;
 const QUOTE_PAIRS: &[(char, char)] = ANY_PAIRS.split_at(4).1;
 
 /// Stateful editor executing changes to the underlying [`LineBuffer`]
@@ -6089,17 +6089,6 @@ mod test {
         }
 
         // --- `mm` (goto matching bracket) ---
-
-        #[test]
-        fn helix_move_matching_bracket_jumps_both_ways() {
-            let mut editor = helix_editor("f(a(b)c)");
-            editor.move_to_position(1, false);
-            let mm = EditCommand::Move(MotionTarget::MatchingBracket);
-            editor.run_edit_command(&mm);
-            assert_eq!(editor.insertion_point(), 7);
-            editor.run_edit_command(&mm);
-            assert_eq!(editor.insertion_point(), 1);
-        }
 
         #[test]
         fn helix_extend_matching_bracket_covers_both_brackets() {

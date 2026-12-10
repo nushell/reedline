@@ -1,5 +1,6 @@
 use crate::{
     core_editor::{
+        editor::BRACKET_PAIRS,
         graphemes::{next_grapheme_boundary, prev_grapheme_boundary},
         line, recohere,
         word::{self, categorize_char, CharClass},
@@ -248,9 +249,8 @@ fn word_boundary_at_origin(
 /// nesting, or `None` off a bracket or for one without its partner. Brackets
 /// only: a quote does not say which way its partner lies.
 fn matching_bracket(buf: &str, origin: usize) -> Option<usize> {
-    const BRACKETS: [(char, char); 4] = [('(', ')'), ('[', ']'), ('{', '}'), ('<', '>')];
     let ch = buf.get(origin..)?.chars().next()?;
-    let (pairs_with, forward) = BRACKETS.iter().find_map(|&(open, close)| {
+    let (pairs_with, forward) = BRACKET_PAIRS.iter().find_map(|&(open, close)| {
         if ch == open {
             Some((close, true))
         } else if ch == close {
