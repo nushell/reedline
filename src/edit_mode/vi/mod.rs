@@ -48,6 +48,9 @@ pub struct Vi {
     previous: Option<ReedlineEvent>,
     // last f, F, t, T motion for ; and ,
     last_char_search: Option<MotionTarget>,
+    // Whether a menu was open as this batch of input arrived, see
+    // `EditMode::set_menu_open`
+    menu_open: bool,
 }
 
 impl Default for Vi {
@@ -82,6 +85,7 @@ impl Vi {
             mode: ViMode::Insert,
             previous: None,
             last_char_search: None,
+            menu_open: false,
         }
     }
 
@@ -126,6 +130,10 @@ impl EditMode for Vi {
             }
             _ => EventStatus::Inapplicable,
         }
+    }
+
+    fn set_menu_open(&mut self, open: bool) {
+        self.menu_open = open;
     }
 }
 
@@ -248,6 +256,7 @@ impl Vi {
                         }
                     })
             }
+            (ViMode::Insert, KeyModifiers::NONE, KeyCode::Esc) => self.escape_insert(),
             (_, KeyModifiers::NONE, KeyCode::Esc) => ReedlineEvent::Multiple(self.escape()),
             (ViMode::Normal | ViMode::Visual, _, _) => {
                 match self.keybindings().find_binding(modifiers, code) {
@@ -310,6 +319,22 @@ impl Vi {
         events
     }
 
+    /// `Esc` in insert mode: over an open menu it closes the menu and stays in
+    /// insert (#767), otherwise it leaves for normal mode as
+    /// [`escape`](Self::escape) does.
+    ///
+    /// The mode is decided here, as every key's is, and not by an event the
+    /// engine runs later: the keys after `Esc` in the same batch are parsed
+    /// before any event runs, and have to be read in the mode `Esc` left.
+    fn escape_insert(&mut self) -> ReedlineEvent {
+        if self.menu_open {
+            self.cache.clear();
+            ReedlineEvent::Multiple(vec![ReedlineEvent::MenuCancel, ReedlineEvent::Repaint])
+        } else {
+            ReedlineEvent::Multiple(self.escape())
+        }
+    }
+
     /// `Alt-<char>` as `Esc` then `<char>`, the meta convention of readline
     /// and zsh's vi mode. Terminals without the kitty protocol send the same
     /// bytes for both spellings, so this only makes the two agree.
@@ -365,10 +390,7 @@ mod test {
         // `Vi::default()` starts in insert, so this also covers the
         // leaving-insert cursor step-back.
         let mut vi = Vi::default();
-        let esc =
-            ReedlineRawEvent::try_from(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)))
-                .unwrap();
-        let result = vi.parse_event(esc);
+        let result = vi.parse_event(key(KeyCode::Esc, KeyModifiers::NONE));
 
         assert_eq!(
             result,
@@ -381,6 +403,20 @@ mod test {
             ])
         );
         assert!(matches!(vi.mode, ViMode::Normal));
+    }
+
+    #[test]
+    fn esc_in_insert_over_a_menu_cancels_it_and_stays_in_insert() {
+        let mut vi = Vi::default();
+        vi.set_menu_open(true);
+
+        let result = vi.parse_event(key(KeyCode::Esc, KeyModifiers::NONE));
+
+        assert_eq!(
+            result,
+            ReedlineEvent::Multiple(vec![ReedlineEvent::MenuCancel, ReedlineEvent::Repaint])
+        );
+        assert!(matches!(vi.mode, ViMode::Insert));
     }
 
     #[test]

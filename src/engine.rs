@@ -1846,6 +1846,8 @@ impl Reedline {
             }
         } else {
             let mut edits = vec![];
+            let menu_open = self.active_menu().is_some();
+            self.edit_mode.set_menu_open(menu_open);
             for event in events {
                 // Reclassify a newline key (bare `Enter`, or `Ctrl-J` for a raw
                 // LF) that the oracle judges paste-embedded into a newline even
@@ -9715,6 +9717,11 @@ mod tests {
     /// A completion menu opened over `typed` with partial completions on, by a
     /// completer whose words share the prefix `fooba`.
     fn engine_with_partial_menu(typed: &str) -> Reedline {
+        engine_with_partial_menu_in(typed, Box::new(crate::Emacs::default()))
+    }
+
+    /// [`engine_with_partial_menu`] in `edit_mode`.
+    fn engine_with_partial_menu_in(typed: &str, edit_mode: Box<dyn EditMode>) -> Reedline {
         let completer = Box::new(DefaultCompleter::new_with_wordlen(
             vec![String::from("foobar"), String::from("foobaz")],
             1,
@@ -9723,9 +9730,11 @@ mod tests {
             ColumnarMenu::default().with_name("completion_menu"),
         ));
         let mut reedline = Reedline::create()
+            .with_edit_mode(edit_mode)
             .with_completer(completer)
             .with_menu(completion_menu)
             .with_partial_completions(true);
+        reedline.painter.force_prompt_anchored_for_test(0);
         reedline.run_edit_commands(&[EditCommand::InsertString(typed.into())]);
         send(
             &mut reedline,
@@ -9773,6 +9782,49 @@ mod tests {
         send(&mut reedline, ReedlineEvent::MenuCancel);
 
         assert_eq!(reedline.current_buffer_contents(), "echo foobab");
+    }
+
+    /// #767: in vi insert mode the first `Esc` closes the menu and stays in
+    /// insert, the second leaves for normal mode as before.
+    #[test]
+    fn vi_esc_closes_a_menu_before_it_leaves_insert_mode() {
+        let mut reedline = engine_with_partial_menu_in("echo f", Box::new(crate::Vi::default()));
+        let insert = PromptEditMode::Vi(PromptViMode::Insert);
+        assert_eq!(reedline.edit_mode.edit_mode(), insert, "setup");
+
+        drive_until_signal(&mut reedline, &[key(KeyCode::Esc)]);
+
+        assert!(!menu_is_active(&reedline));
+        assert_eq!(reedline.current_buffer_contents(), "echo f");
+        assert_eq!(reedline.edit_mode.edit_mode(), insert);
+
+        drive_until_signal(&mut reedline, &[key(KeyCode::Esc)]);
+
+        assert_eq!(
+            reedline.edit_mode.edit_mode(),
+            PromptEditMode::Vi(PromptViMode::Normal)
+        );
+        assert_eq!(reedline.current_insertion_point(), 5);
+    }
+
+    #[test]
+    fn emacs_ctrl_g_cancels_a_menu_and_redoes_without_one() {
+        let ctrl_g = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL);
+        let mut reedline = engine_with_partial_menu("echo f");
+
+        drive_until_signal(&mut reedline, &[ctrl_g]);
+
+        assert!(!menu_is_active(&reedline));
+        assert_eq!(reedline.current_buffer_contents(), "echo f");
+
+        let ctrl_z = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL);
+        drive_until_signal(&mut reedline, &[ctrl_z]);
+        let undone = reedline.current_buffer_contents().to_string();
+        assert_ne!(undone, "echo f", "setup: the undo changed the line");
+
+        drive_until_signal(&mut reedline, &[ctrl_g]);
+
+        assert_eq!(reedline.current_buffer_contents(), "echo f");
     }
 
     #[test]

@@ -42,8 +42,12 @@ pub fn default_emacs_keybindings() -> Keybindings {
             ReedlineEvent::Right,
         ]),
     );
-    // Undo/Redo
-    kb.add_binding(KM::CONTROL, KC::Char('g'), edit_bind(EC::Redo));
+    // Undo/Redo. `Ctrl+G` closes an open menu first, as zsh's `send-break`.
+    kb.add_binding(
+        KM::CONTROL,
+        KC::Char('g'),
+        ReedlineEvent::UntilFound(vec![ReedlineEvent::MenuCancel, edit_bind(EC::Redo)]),
+    );
     kb.add_binding(KM::CONTROL, KC::Char('z'), edit_bind(EC::Undo));
     // Cutting
     kb.add_binding(

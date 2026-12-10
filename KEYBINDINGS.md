@@ -135,7 +135,7 @@ Reedline's default when no edit mode is configured. All four
 | `Ctrl-y` | Paste the cut buffer before the cursor. An empty cut buffer pastes nothing and leaves a selection as it is |
 | `Ctrl-t` | Swap the two graphemes around the cursor |
 | `Ctrl-z` | Undo |
-| `Ctrl-g` | Redo |
+| `Ctrl-g` | Close an open menu, giving back the line it changed; otherwise redo |
 | `Alt-u` | Uppercase the whole word under the cursor |
 | `Alt-l` | Lowercase the whole word under the cursor |
 | `Alt-c` | Capitalize the whole word under the cursor |
@@ -170,7 +170,7 @@ All four [common sets](#common-bindings), plus:
 | Key | Action |
 | --- | --- |
 | `Enter` | Submit the input, or insert a newline if it is incomplete |
-| `Esc` | Switch to normal mode, stepping the cursor back onto the last typed grapheme |
+| `Esc` | Close an open menu and stay in insert; otherwise switch to normal mode, stepping the cursor back onto the last typed grapheme |
 
 The cut and case commands are not bound here: `Ctrl-k`, `Ctrl-u`, `Ctrl-y`,
 `Ctrl-t`, `Alt-d`, `Alt-u`, `Alt-l` and `Alt-c` belong to Emacs mode. Being
