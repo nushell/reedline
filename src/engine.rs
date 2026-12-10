@@ -9972,6 +9972,24 @@ mod tests {
         seam_engine(Box::<crate::Vi>::default()).with_hinter(Box::new(FixedHinter(hint)))
     }
 
+    /// The block caret on the space before `"c d"` covers that space, so `mim`
+    /// takes the parens around it. Searching from the block's right edge took
+    /// the quotes opening just after it.
+    #[rstest]
+    #[case::caret_before_the_quotes("F]l", (6, 17))]
+    #[case::caret_inside_the_quotes("bbb", (13, 16))]
+    fn helix_mim_takes_the_pair_around_the_block_caret(
+        #[case] keys: &str,
+        #[case] selected: (usize, usize),
+    ) {
+        let mut rl = seam_engine(Box::<crate::Helix>::default());
+        rl.run_edit_commands(&[EditCommand::InsertString("echo (a [b] \"c d\")".into())]);
+        drive(&mut rl, &[key(KeyCode::Esc)]);
+        let keys: Vec<KeyEvent> = keys.chars().chain("mim".chars()).map(ch).collect();
+        type_each(&mut rl, &keys);
+        assert_eq!(rl.editor.get_selection(), Some(selected));
+    }
+
     fn helix_with_hint(hint: &'static str) -> Reedline {
         seam_engine(Box::<crate::Helix>::default()).with_hinter(Box::new(FixedHinter(hint)))
     }

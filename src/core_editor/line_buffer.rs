@@ -869,13 +869,18 @@ impl LineBuffer {
             )
         };
 
+        // From the caret, not the head: a block caret's head is the right
+        // edge of the grapheme it covers, and searching from there would take
+        // a pair opening just after the caret for one around it.
+        let caret = self.insertion_point();
         // First try to find pair from current cursor position
-        find_range_between_pair_at_position(self.cursor.head()).or_else(|| {
-            // Second try, if cursor is positioned just before an opening character,
-            // treat it as being "inside" that pair and try from the next position
-            self.grapheme_right()
+        find_range_between_pair_at_position(caret).or_else(|| {
+            // Second try, if the caret is on an opening character, treat it as
+            // being "inside" that pair and try from the next position
+            let after = self.grapheme_right_index_from_pos(caret);
+            self.lines[caret..after]
                 .starts_with(open_char)
-                .then(|| find_range_between_pair_at_position(self.grapheme_right_index()))
+                .then(|| find_range_between_pair_at_position(after))
                 .flatten()
         })
     }
