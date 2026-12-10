@@ -1,0 +1,142 @@
+//! Lend the terminal to the buffer editor and take it back
+//!
+//! An editor suspended with Ctrl+Z stops its whole process group: vim with
+//! `SIGTSTP`, neovim with `SIGSTOP`, which nothing can ignore. In the host's
+//! group that stops the host too, and a shell such as nushell that ignores
+//! `SIGTSTP` is left waiting on an editor that never runs again (#1054).
+//!
+//! So the editor gets a process group of its own, and the terminal while it
+//! runs. When it stops it carries on at once: nothing could bring it back
+//! later, since the host has no job control for it.
+
+use std::{io, process::Command};
+
+#[cfg(unix)]
+use rustix::{
+    io::Errno,
+    process::{getpgrp, kill_process_group, setpgid, waitpid, Pid, Signal, WaitOptions},
+    termios::{tcgetpgrp, tcsetpgrp},
+};
+
+use super::tty_mode::TtyModeGuard;
+
+/// Runs `command` to the end, resuming it whenever it stops, and puts the
+/// terminal back as the editor found it, whatever mode it leaves behind.
+#[cfg(unix)]
+pub(crate) fn run(command: &mut Command) -> io::Result<()> {
+    use std::os::unix::process::CommandExt;
+
+    // Dropped after the handover: only the foreground group may set the mode.
+    let mode = TtyModeGuard::save();
+    let child = command.process_group(0).spawn()?;
+    let group = Pid::from_child(&child);
+    let _handover = mode.as_ref().and_then(|mode| Handover::to(mode, group));
+
+    loop {
+        match waitpid(Some(group), WaitOptions::UNTRACED) {
+            Ok(Some((_, status))) if status.stopped() => kill_process_group(group, Signal::CONT)?,
+            Ok(_) => return Ok(()),
+            Err(Errno::INTR) => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn run(command: &mut Command) -> io::Result<()> {
+    let _mode = TtyModeGuard::save();
+    command.spawn()?.wait().map(drop)
+}
+
+/// The terminal handed to the editor's group, taken back for the host's on
+/// drop. Only made while the host's group has the terminal.
+#[cfg(unix)]
+struct Handover<'a> {
+    mode: &'a TtyModeGuard,
+    host: Pid,
+}
+
+#[cfg(unix)]
+impl<'a> Handover<'a> {
+    fn to(mode: &'a TtyModeGuard, group: Pid) -> Option<Self> {
+        let host = getpgrp();
+        if tcgetpgrp(mode.tty()).ok()? != host {
+            return None;
+        }
+        // Also set from here, as the child may not have joined it yet.
+        let _ = setpgid(Some(group), Some(group));
+        let _ = tcsetpgrp(mode.tty(), group);
+        Some(Self { mode, host })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Handover<'_> {
+    fn drop(&mut self) {
+        // The host's group is in the background here, and changing the
+        // terminal from there raises `SIGTTOU`, which stops it unless blocked.
+        //
+        // SAFETY: the signal sets are initialized by `sigemptyset` and
+        // `pthread_sigmask` before use, and only this thread's mask changes,
+        // put back as it was below.
+        unsafe {
+            let mut ttou = std::mem::zeroed();
+            libc::sigemptyset(&mut ttou);
+            libc::sigaddset(&mut ttou, libc::SIGTTOU);
+            let mut old = std::mem::zeroed();
+            libc::pthread_sigmask(libc::SIG_BLOCK, &ttou, &mut old);
+            let _ = tcsetpgrp(self.mode.tty(), self.host);
+            libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, thread, time::Duration};
+
+    /// Runs `script` as the editor on another thread, so a wait that never
+    /// returns fails the test instead of hanging it.
+    fn run_script(script: &str) -> io::Result<()> {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        let (done, ran) = mpsc::channel();
+        thread::spawn(move || done.send(run(&mut command)));
+        ran.recv_timeout(Duration::from_secs(10))
+            .expect("the editor was never resumed")
+    }
+
+    /// Ctrl+Z in vim stops vim. It carries on at once rather than leave the
+    /// host waiting on a stopped process with its prompt gone.
+    #[test]
+    fn a_stopped_editor_carries_on() {
+        run_script("kill -STOP $$; exit 3").unwrap();
+    }
+
+    /// neovim stops its whole process group, which must not be the host's.
+    /// Checked by the group's id, since a stop that reached the host's group
+    /// would stop the tests themselves.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_editor_runs_in_a_group_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let group = dir.path().join("group");
+        // The fifth field of `stat` is the process group.
+        run_script(&format!(
+            "cut -d' ' -f5 /proc/$$/stat > '{}'",
+            group.display()
+        ))
+        .unwrap();
+
+        let editor_group: i32 = std::fs::read_to_string(group)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_ne!(
+            editor_group,
+            rustix::process::getpgrp().as_raw_nonzero().get()
+        );
+    }
+}
