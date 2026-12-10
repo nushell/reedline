@@ -408,6 +408,15 @@ fn complete_pending(pending: Pending, count: usize, key: KeyEvent) -> Outcome {
         }
         Pending::MatchStepOne => {
             let target = match ch {
+                // A count would only bounce between the two brackets, so
+                // helix ignores it.
+                'm' => {
+                    return exec(
+                        1,
+                        Verb::CollapsingMotion(MotionTarget::MatchingBracket),
+                        None,
+                    )
+                }
                 'a' => MatchAction::Around,
                 'i' => MatchAction::Inner,
                 's' => MatchAction::Set,
@@ -418,20 +427,22 @@ fn complete_pending(pending: Pending, count: usize, key: KeyEvent) -> Outcome {
             Outcome::Absorb(Pending::MatchStepTwo(target))
         }
         Pending::MatchStepTwo(action) => {
-            let Some(text_object) = TextObjectType::from_char(ch) else {
+            // `m` names the closest pair, except after `ms`, which has to know
+            // what to insert and takes it as a literal `m` pair, as upstream.
+            let text_object = if ch == 'm' && !matches!(action, MatchAction::Set) {
+                Some(TextObjectType::AnyPair)
+            } else {
+                TextObjectType::from_char(ch)
+            };
+            let Some(text_object) = text_object else {
                 return Outcome::Reject;
             };
+            let edits_pair = !matches!(action, MatchAction::Inner | MatchAction::Around);
+            if edits_pair && !text_object.is_pair() {
+                return Outcome::Reject;
+            }
             if matches!(action, MatchAction::Replace) {
                 return Outcome::Absorb(Pending::MatchReplace(text_object));
-            }
-            if matches!(
-                (action, text_object),
-                (
-                    MatchAction::Set | MatchAction::Delete | MatchAction::Replace,
-                    TextObjectType::Word | TextObjectType::BigWord
-                )
-            ) {
-                return Outcome::Reject;
             }
             exec(
                 count,
@@ -444,7 +455,9 @@ fn complete_pending(pending: Pending, count: usize, key: KeyEvent) -> Outcome {
             )
         }
         Pending::MatchReplace(old) => {
-            let Some(new) = TextObjectType::from_char(ch) else {
+            // The new pair is inserted, so it needs its characters.
+            let Some(new) = TextObjectType::from_char(ch).filter(|new| new.to_chars().is_some())
+            else {
                 return Outcome::Reject;
             };
 
@@ -938,6 +951,19 @@ mod test {
     #[case("ms(", EditCommand::AddTextObject{text_object: TextObjectType::Brackets(TextObjectBracket::Parenthesis)})]
     #[case("md(", EditCommand::RemoveTextObject{text_object: TextObjectType::Brackets(TextObjectBracket::Parenthesis)})]
     #[case("mr([", EditCommand::ReplaceTextObject{old: TextObjectType::Brackets(TextObjectBracket::Parenthesis), new: TextObjectType::Brackets(TextObjectBracket::SquareBracket)})]
+    #[case("mim", EditCommand::SelectTextObject(TextObject {
+        scope: TextObjectScope::Inner,
+        object_type: TextObjectType::AnyPair,
+        check_next: false,
+    }))]
+    #[case("mam", EditCommand::SelectTextObject(TextObject {
+        scope: TextObjectScope::Around,
+        object_type: TextObjectType::AnyPair,
+        check_next: false,
+    }))]
+    #[case("mdm", EditCommand::RemoveTextObject{text_object: TextObjectType::AnyPair})]
+    #[case("mrm[", EditCommand::ReplaceTextObject{old: TextObjectType::AnyPair, new: TextObjectType::Brackets(TextObjectBracket::SquareBracket)})]
+    #[case("msm", EditCommand::AddTextObject{text_object: TextObjectType::Pair { left: 'm', right: 'm' }})]
     fn match_in_normal_mode(#[case] inputs: &str, #[case] expected_event: EditCommand) {
         let mut helix = normal();
         for c in inputs[0..inputs.len() - 1].chars() {
@@ -949,6 +975,22 @@ mod test {
         assert_eq!(
             helix.parse_event(chr(c)),
             ReedlineEvent::Edit(vec![expected_event])
+        );
+    }
+
+    #[rstest]
+    #[case("msw")]
+    #[case("mdw")]
+    #[case("mrw")]
+    #[case("mr(w")]
+    fn match_rejects_a_word_where_it_edits_a_pair(#[case] inputs: &str) {
+        let mut helix = normal();
+        let events: Vec<_> = inputs.chars().map(|c| helix.parse_event(chr(c))).collect();
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event, ReedlineEvent::Edit(_))),
+            "{inputs} produced {events:?}"
         );
     }
 
@@ -1125,6 +1167,22 @@ mod test {
         assert_eq!(
             helix.parse_event(key(KeyCode::Left, KeyModifiers::NONE)),
             ReedlineEvent::UntilFound(vec![ReedlineEvent::MenuLeft, ReedlineEvent::Left])
+        );
+    }
+
+    #[test]
+    fn mm_moves_to_the_matching_bracket_and_extends_in_select_mode() {
+        let mut helix = normal();
+        let _ = helix.parse_event(chr('m'));
+        assert_eq!(
+            helix.parse_event(chr('m')),
+            ReedlineEvent::Edit(vec![EditCommand::Move(MotionTarget::MatchingBracket)])
+        );
+        let _ = helix.parse_event(chr('v'));
+        let _ = helix.parse_event(chr('m'));
+        assert_eq!(
+            helix.parse_event(chr('m')),
+            ReedlineEvent::Edit(vec![EditCommand::Extend(MotionTarget::MatchingBracket)])
         );
     }
 
