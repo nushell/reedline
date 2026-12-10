@@ -464,22 +464,20 @@ impl Drop for EditorFile {
 /// [`MenuCancel`](ReedlineEvent::MenuCancel) puts back.
 ///
 /// Set when a menu opens and moved forward on every edit the user makes while it is
-/// open, so it always holds the line as the user left it. `left` is the line as the
-/// menu left it after its last splice: a cancel restores only while the line is still
-/// that, since anything else changed it after the menu did.
+/// open, so `line` always holds the line as the user left it. `left` is the line as
+/// the menu left it after its last splice, `None` while it has spliced nothing: a
+/// cancel restores only while the line is still that, since anything else changed it
+/// after the menu did.
 struct MenuOrigin {
-    line: String,
-    cursor: usize,
-    left: String,
+    line: LineBuffer,
+    left: Option<String>,
 }
 
 impl MenuOrigin {
     fn of(editor: &Editor) -> Self {
-        let line = editor.get_buffer().to_string();
         Self {
-            left: line.clone(),
-            line,
-            cursor: editor.insertion_point(),
+            line: editor.line_buffer().clone(),
+            left: None,
         }
     }
 }
@@ -1709,9 +1707,6 @@ impl Reedline {
         // Values were just refreshed above, so the menu must not re-fetch them.
         let accept_lone_value =
             owed && !still_provisional && self.decide_menu_completion(menu_index, true);
-        if owed && !accept_lone_value {
-            self.note_menu_splice();
-        }
 
         // Spent once a final answer had its say, so it cannot act on a later one.
         // Provisional results decided nothing, so the arm outlives them.
@@ -1757,16 +1752,34 @@ impl Reedline {
             false
         };
 
-        if !accept_lone_value && self.partial_completions {
-            menu.can_partially_complete(
-                values_updated || self.quick_completions,
-                &mut self.editor,
-                self.completer.as_mut(),
-                self.history.as_ref(),
-            );
+        if !accept_lone_value {
+            self.partially_complete(menu_index, values_updated || self.quick_completions);
         }
 
         accept_lone_value
+    }
+
+    /// Splice the prefix the menu's values share into the line, when partial
+    /// completions are on, and note it as the menu's for a
+    /// [`MenuCancel`](ReedlineEvent::MenuCancel) to take back. Every partial
+    /// completion goes through here, so none is missed. Returns whether the line
+    /// changed.
+    fn partially_complete(&mut self, menu_index: usize, values_updated: bool) -> bool {
+        if !self.partial_completions {
+            return false;
+        }
+        let spliced = self.menus[menu_index].can_partially_complete(
+            values_updated,
+            &mut self.editor,
+            self.completer.as_mut(),
+            self.history.as_ref(),
+        );
+        if spliced {
+            if let Some(origin) = &mut self.menu_origin {
+                origin.left = Some(self.editor.get_buffer().to_string());
+            }
+        }
+        spliced
     }
 
     fn process_input_batch(
@@ -2146,7 +2159,6 @@ impl Reedline {
                         if self.decide_menu_completion(index, false) {
                             return self.handle_editor_event(prompt, ReedlineEvent::Enter);
                         }
-                        self.note_menu_splice();
 
                         // A final answer already had its say above, so only a
                         // provisional one leaves anything owed. With neither option set
@@ -2190,21 +2202,21 @@ impl Reedline {
                 }
                 let origin = self.menu_origin.take();
                 self.deactivate_menus();
-                if let Some(origin) = origin {
-                    let changed_by_the_menu = origin.left != origin.line;
-                    if changed_by_the_menu && self.editor.get_buffer() == origin.left {
+                if let Some(MenuOrigin {
+                    line,
+                    left: Some(left),
+                }) = origin
+                {
+                    if self.editor.get_buffer() == left {
                         self.editor
-                            .set_buffer(origin.line, UndoBehavior::CreateUndoPoint);
-                        self.editor.edit_buffer(
-                            |buf| buf.set_insertion_point(origin.cursor),
-                            UndoBehavior::MoveCursor,
-                        );
+                            .set_line_buffer(line, UndoBehavior::CreateUndoPoint);
                     }
                 }
                 Ok(EventStatus::Handled)
             }
             ReedlineEvent::MenuNext => {
-                if let Some(menu) = self.menus.iter_mut().find(|menu| menu.is_active()) {
+                if let Some(index) = self.menus.iter().position(|menu| menu.is_active()) {
+                    let menu = &self.menus[index];
                     // The second route to the lone-value accept, so it carries the same
                     // provisional guard as `decide_menu_completion`: accepting a lone
                     // *stale* value is refused downstream, but the `Enter` would still
@@ -2216,16 +2228,8 @@ impl Reedline {
                     {
                         self.handle_editor_event(prompt, ReedlineEvent::Enter)
                     } else {
-                        if self.partial_completions {
-                            menu.can_partially_complete(
-                                self.quick_completions,
-                                &mut self.editor,
-                                self.completer.as_mut(),
-                                self.history.as_ref(),
-                            );
-                        }
-                        menu.menu_event(MenuEvent::NextElement);
-                        self.note_menu_splice();
+                        self.partially_complete(index, self.quick_completions);
+                        self.menus[index].menu_event(MenuEvent::NextElement);
                         Ok(EventStatus::Handled)
                     }
                 } else {
@@ -2414,10 +2418,6 @@ impl Reedline {
                 };
 
                 let status = self.run_edit_commands_with_status(&commands);
-                // What the user typed with a menu open is theirs, which a cancel keeps.
-                if status == EditCommandStatus::Applied && self.active_menu().is_some() {
-                    self.menu_origin = Some(MenuOrigin::of(&self.editor));
-                }
 
                 // Ahead of everything below, which would otherwise ask a
                 // completer about a word the user has already left, or return
@@ -2435,7 +2435,8 @@ impl Reedline {
                     }
                 }
 
-                if let Some(menu) = self.menus.iter_mut().find(|menu| menu.is_active()) {
+                if let Some(index) = self.menus.iter().position(|menu| menu.is_active()) {
+                    let menu = &mut self.menus[index];
                     let quick_complete = self.quick_completions && menu.can_quick_complete();
                     // Dismissing a menu handles the event even when the cursor didn't move.
                     if quick_complete
@@ -2453,6 +2454,10 @@ impl Reedline {
                     if status == EditCommandStatus::Inapplicable {
                         return Ok(EventStatus::Inapplicable);
                     }
+                    // What the user typed with a menu open is theirs, which a cancel
+                    // keeps.
+                    self.menu_origin = Some(MenuOrigin::of(&self.editor));
+                    let menu = &mut self.menus[index];
                     if quick_complete {
                         menu.menu_event(MenuEvent::Edit(self.quick_completions));
                         menu.update_values(
@@ -2463,19 +2468,12 @@ impl Reedline {
                         if let Some(&EditCommand::Complete) = commands.first() {
                             if menu.get_values().len() == 1 {
                                 return self.handle_editor_event(prompt, ReedlineEvent::Enter);
-                            } else if self.partial_completions
-                                && menu.can_partially_complete(
-                                    self.quick_completions,
-                                    &mut self.editor,
-                                    self.completer.as_mut(),
-                                    self.history.as_ref(),
-                                )
-                            {
-                                self.note_menu_splice();
+                            } else if self.partially_complete(index, self.quick_completions) {
                                 return Ok(EventStatus::Handled);
                             }
                         }
                     }
+                    let menu = &mut self.menus[index];
                     if !self.persistent_menus && self.editor.line_buffer().get_buffer().is_empty() {
                         menu.menu_event(MenuEvent::Deactivate);
                     } else {
@@ -2723,14 +2721,6 @@ impl Reedline {
 
     fn active_menu(&mut self) -> Option<&mut ReedlineMenu> {
         self.menus.iter_mut().find(|menu| menu.is_active())
-    }
-
-    /// Record the line as the open menu just left it, after a splice of its own,
-    /// see [`MenuOrigin`].
-    fn note_menu_splice(&mut self) {
-        if let Some(origin) = &mut self.menu_origin {
-            origin.left = self.editor.get_buffer().to_string();
-        }
     }
 
     fn deactivate_menus(&mut self) {
@@ -8927,26 +8917,35 @@ mod tests {
     /// Engine with a completion menu open over "th" and partial completions on, so
     /// `MenuNext` reaches the completer through `can_partially_complete`.
     fn engine_with_partial_completion_menu() -> Reedline {
+        engine_with_partial_menu_over(&["this", "that"], "th", Box::<crate::Emacs>::default())
+    }
+
+    /// Engine in `edit_mode` with a completion menu over `words` opened on `typed`,
+    /// partial completions on.
+    fn engine_with_partial_menu_over(
+        words: &[&str],
+        typed: &str,
+        edit_mode: Box<dyn EditMode>,
+    ) -> Reedline {
         let completer = Box::new(DefaultCompleter::new_with_wordlen(
-            vec![String::from("this"), String::from("that")],
+            words.iter().map(|word| word.to_string()).collect(),
             1,
         ));
         let completion_menu = ReedlineMenu::EngineCompleter(Box::new(
             ColumnarMenu::default().with_name("completion_menu"),
         ));
         let mut reedline = Reedline::create()
+            .with_edit_mode(edit_mode)
             .with_completer(completer)
             .with_menu(completion_menu)
             .with_partial_completions(true);
 
-        reedline.run_edit_commands(&[EditCommand::InsertString(String::from("th"))]);
-        reedline
-            .handle_event(
-                &DefaultPrompt::default(),
-                ReedlineEvent::Menu(String::from("completion_menu")),
-            )
-            .unwrap();
-        assert!(menu_is_active(&reedline));
+        reedline.run_edit_commands(&[EditCommand::InsertString(typed.into())]);
+        send(
+            &mut reedline,
+            ReedlineEvent::Menu(String::from("completion_menu")),
+        );
+        assert!(menu_is_active(&reedline), "setup");
         reedline
     }
 
@@ -9717,30 +9716,14 @@ mod tests {
     /// A completion menu opened over `typed` with partial completions on, by a
     /// completer whose words share the prefix `fooba`.
     fn engine_with_partial_menu(typed: &str) -> Reedline {
-        engine_with_partial_menu_in(typed, Box::new(crate::Emacs::default()))
+        engine_with_partial_menu_in(typed, Box::<crate::Emacs>::default())
     }
 
-    /// [`engine_with_partial_menu`] in `edit_mode`.
+    /// [`engine_with_partial_menu`] in `edit_mode`, anchored so keys can be
+    /// driven through a paint.
     fn engine_with_partial_menu_in(typed: &str, edit_mode: Box<dyn EditMode>) -> Reedline {
-        let completer = Box::new(DefaultCompleter::new_with_wordlen(
-            vec![String::from("foobar"), String::from("foobaz")],
-            1,
-        ));
-        let completion_menu = ReedlineMenu::EngineCompleter(Box::new(
-            ColumnarMenu::default().with_name("completion_menu"),
-        ));
-        let mut reedline = Reedline::create()
-            .with_edit_mode(edit_mode)
-            .with_completer(completer)
-            .with_menu(completion_menu)
-            .with_partial_completions(true);
+        let mut reedline = engine_with_partial_menu_over(&["foobar", "foobaz"], typed, edit_mode);
         reedline.painter.force_prompt_anchored_for_test(0);
-        reedline.run_edit_commands(&[EditCommand::InsertString(typed.into())]);
-        send(
-            &mut reedline,
-            ReedlineEvent::Menu(String::from("completion_menu")),
-        );
-        assert!(menu_is_active(&reedline), "setup");
         reedline
     }
 
@@ -9809,7 +9792,7 @@ mod tests {
 
     #[test]
     fn emacs_ctrl_g_cancels_a_menu_and_redoes_without_one() {
-        let ctrl_g = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL);
+        let ctrl_g = ctrl('g');
         let mut reedline = engine_with_partial_menu("echo f");
 
         drive_until_signal(&mut reedline, &[ctrl_g]);
@@ -9817,7 +9800,7 @@ mod tests {
         assert!(!menu_is_active(&reedline));
         assert_eq!(reedline.current_buffer_contents(), "echo f");
 
-        let ctrl_z = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL);
+        let ctrl_z = ctrl('z');
         drive_until_signal(&mut reedline, &[ctrl_z]);
         let undone = reedline.current_buffer_contents().to_string();
         assert_ne!(undone, "echo f", "setup: the undo changed the line");

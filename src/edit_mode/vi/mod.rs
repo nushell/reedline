@@ -256,7 +256,14 @@ impl Vi {
                         }
                     })
             }
-            (ViMode::Insert, KeyModifiers::NONE, KeyCode::Esc) => self.escape_insert(),
+            // Over an open menu, insert's `Esc` closes it and stays in insert
+            // (#767). The parser decides this, not an event the engine runs
+            // later, since the keys after `Esc` in one batch are parsed before
+            // any event runs and have to be read in the mode `Esc` left.
+            (ViMode::Insert, KeyModifiers::NONE, KeyCode::Esc) if self.menu_open => {
+                self.cache.clear();
+                ReedlineEvent::Multiple(vec![ReedlineEvent::MenuCancel, ReedlineEvent::Repaint])
+            }
             (_, KeyModifiers::NONE, KeyCode::Esc) => ReedlineEvent::Multiple(self.escape()),
             (ViMode::Normal | ViMode::Visual, _, _) => {
                 match self.keybindings().find_binding(modifiers, code) {
@@ -317,22 +324,6 @@ impl Vi {
         }
         events.push(ReedlineEvent::Repaint);
         events
-    }
-
-    /// `Esc` in insert mode: over an open menu it closes the menu and stays in
-    /// insert (#767), otherwise it leaves for normal mode as
-    /// [`escape`](Self::escape) does.
-    ///
-    /// The mode is decided here, as every key's is, and not by an event the
-    /// engine runs later: the keys after `Esc` in the same batch are parsed
-    /// before any event runs, and have to be read in the mode `Esc` left.
-    fn escape_insert(&mut self) -> ReedlineEvent {
-        if self.menu_open {
-            self.cache.clear();
-            ReedlineEvent::Multiple(vec![ReedlineEvent::MenuCancel, ReedlineEvent::Repaint])
-        } else {
-            ReedlineEvent::Multiple(self.escape())
-        }
     }
 
     /// `Alt-<char>` as `Esc` then `<char>`, the meta convention of readline
