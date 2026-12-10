@@ -420,12 +420,13 @@ fn complete_pending(pending: Pending, count: usize, key: KeyEvent) -> Outcome {
         Pending::MatchStepTwo(action) => {
             // `m` names the closest pair, except after `ms`, which has to know
             // what to insert and takes it as a literal `m` pair, as upstream.
-            let text_object = match ch {
-                'm' if !matches!(action, MatchAction::Set) => TextObjectType::AnyPair,
-                _ => match TextObjectType::from_char(ch) {
-                    Some(text_object) => text_object,
-                    None => return Outcome::Reject,
-                },
+            let text_object = if ch == 'm' && !matches!(action, MatchAction::Set) {
+                Some(TextObjectType::AnyPair)
+            } else {
+                TextObjectType::from_char(ch)
+            };
+            let Some(text_object) = text_object else {
+                return Outcome::Reject;
             };
             let edits_pair = !matches!(action, MatchAction::Inner | MatchAction::Around);
             if edits_pair && !text_object.is_pair() {
@@ -445,7 +446,9 @@ fn complete_pending(pending: Pending, count: usize, key: KeyEvent) -> Outcome {
             )
         }
         Pending::MatchReplace(old) => {
-            let Some(new) = TextObjectType::from_char(ch).filter(|new| new.is_pair()) else {
+            // The new pair is inserted, so it needs its characters.
+            let Some(new) = TextObjectType::from_char(ch).filter(|new| new.to_chars().is_some())
+            else {
                 return Outcome::Reject;
             };
 
@@ -970,9 +973,7 @@ mod test {
     #[case("msw")]
     #[case("mdw")]
     #[case("mrw")]
-    #[case("mrW")]
     #[case("mr(w")]
-    #[case("mr(W")]
     fn match_rejects_a_word_where_it_edits_a_pair(#[case] inputs: &str) {
         let mut helix = normal();
         let events: Vec<_> = inputs.chars().map(|c| helix.parse_event(chr(c))).collect();

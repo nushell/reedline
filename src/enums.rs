@@ -141,7 +141,10 @@ impl TextObjectType {
     /// Whether the object is delimited by a pair of characters, known or
     /// found in the buffer, as opposed to a word
     pub(crate) fn is_pair(self) -> bool {
-        !matches!(self, Self::Word | Self::BigWord)
+        match self {
+            Self::Word | Self::BigWord => false,
+            Self::Brackets(_) | Self::Quotes(_) | Self::Pair { .. } | Self::AnyPair => true,
+        }
     }
 
     /// Returns the pair of character if any is associated

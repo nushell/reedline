@@ -23,8 +23,7 @@ use std::ops::{DerefMut, Range};
 /// overflows.
 const MAX_PASTE_COUNT: usize = u16::MAX as usize;
 
-const BRACKET_PAIRS: &[(char, char)] = &[('(', ')'), ('[', ']'), ('{', '}'), ('<', '>')];
-const QUOTE_PAIRS: &[(char, char)] = &[('\'', '\''), ('"', '"'), ('`', '`')];
+/// The brackets, then the quotes. `AnyPair` searches all of them.
 const ANY_PAIRS: &[(char, char)] = &[
     ('(', ')'),
     ('[', ']'),
@@ -34,6 +33,8 @@ const ANY_PAIRS: &[(char, char)] = &[
     ('"', '"'),
     ('`', '`'),
 ];
+const BRACKET_PAIRS: &[(char, char)] = ANY_PAIRS.split_at(4).0;
+const QUOTE_PAIRS: &[(char, char)] = ANY_PAIRS.split_at(4).1;
 
 /// Stateful editor executing changes to the underlying [`LineBuffer`]
 ///
@@ -2005,21 +2006,24 @@ impl Editor {
     }
 
     /// The range inside the pair around the cursor and the byte lengths of its
-    /// two characters. The lengths come from the buffer, since `AnyPair` and
-    /// the `All` groups only know which pair they matched once it is found.
+    /// two delimiters, or `None` for a word. The lengths come from the buffer,
+    /// since `AnyPair` and the `All` groups only know which pair they matched
+    /// once it is found.
     fn surrounding_pair(
         &self,
         text_object: TextObjectType,
     ) -> Option<(Range<usize>, usize, usize)> {
-        let range = self.text_object_range(TextObject {
+        if !text_object.is_pair() {
+            return None;
+        }
+        let inner = self.text_object_range(TextObject {
             scope: TextObjectScope::Inner,
             object_type: text_object,
             check_next: false,
         })?;
-        let buffer = self.line_buffer.get_buffer();
-        let left = buffer[..range.start].chars().next_back()?;
-        let right = buffer[range.end..].chars().next()?;
-        Some((range, left.len_utf8(), right.len_utf8()))
+        let outer = self.expand_range_to_include_pair(inner.clone())?;
+        let (left_len, right_len) = (inner.start - outer.start, outer.end - inner.end);
+        Some((inner, left_len, right_len))
     }
 
     fn cut_text_object(&mut self, text_object: TextObject) {
@@ -2051,15 +2055,24 @@ impl Editor {
     }
 
     fn remove_text_object(&mut self, text_object: TextObjectType) {
-        if !text_object.is_pair() {
-            return;
-        }
         let cursor = self.line_buffer.cursor();
         self.line_buffer.set_cursor(Cursor::point(cursor.head()));
         let Some((range, left_len, right_len)) = self.surrounding_pair(text_object) else {
             self.line_buffer.set_cursor(cursor);
             return;
         };
+        self.remove_pair_at(cursor, range, left_len, right_len);
+    }
+
+    /// Deletes the delimiters around `range`, the inside of a pair, and keeps
+    /// `cursor` on the same text.
+    fn remove_pair_at(
+        &mut self,
+        cursor: Cursor,
+        range: Range<usize>,
+        left_len: usize,
+        right_len: usize,
+    ) {
         let range = range.start - left_len..range.end;
         self.line_buffer
             .clear_range(range.end..range.end + right_len);
@@ -2084,9 +2097,6 @@ impl Editor {
         self.place(new_cursor);
     }
     fn replace_text_object(&mut self, old: TextObjectType, new: TextObjectType) {
-        if !old.is_pair() {
-            return;
-        }
         let Some((new_left_len, new_right_len)) =
             new.to_chars().map(|(l, r)| (l.len_utf8(), r.len_utf8()))
         else {
@@ -2098,7 +2108,12 @@ impl Editor {
             self.line_buffer.set_cursor(cursor);
             return;
         };
-        self.remove_text_object(old);
+        self.remove_pair_at(
+            Cursor::point(cursor.head()),
+            range.clone(),
+            old_left_len,
+            old_right_len,
+        );
         self.line_buffer.set_cursor(Cursor::new(
             range.start - old_left_len,
             range.end - old_left_len,
