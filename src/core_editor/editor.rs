@@ -6088,6 +6088,27 @@ mod test {
             assert_eq!(editor.insertion_point(), 1);
         }
 
+        // --- `mm` (goto matching bracket) ---
+
+        #[test]
+        fn helix_move_matching_bracket_jumps_both_ways() {
+            let mut editor = helix_editor("f(a(b)c)");
+            editor.move_to_position(1, false);
+            let mm = EditCommand::Move(MotionTarget::MatchingBracket);
+            editor.run_edit_command(&mm);
+            assert_eq!(editor.insertion_point(), 7);
+            editor.run_edit_command(&mm);
+            assert_eq!(editor.insertion_point(), 1);
+        }
+
+        #[test]
+        fn helix_extend_matching_bracket_covers_both_brackets() {
+            let mut editor = helix_select_editor("f(a)b");
+            editor.move_to_position(1, false);
+            editor.run_edit_command(&EditCommand::Extend(MotionTarget::MatchingBracket));
+            assert_eq!(editor.get_selection(), Some((1, 4)));
+        }
+
         // --- operations that keep the selection ---
 
         #[test]

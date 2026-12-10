@@ -307,6 +307,10 @@ pub enum MotionTarget {
     /// A byte position, clamped into the buffer — measured from the buffer
     /// start, not a displacement from the cursor.
     Position(usize),
+    /// The bracket that pairs with the one under the cursor, counting nesting
+    /// (helix `mm`). Off a bracket, or on one without its partner, the motion
+    /// stays put.
+    MatchingBracket,
 }
 
 impl MotionTarget {
@@ -344,6 +348,7 @@ impl MotionTarget {
             // cursor, so callers resolve first and compare after.
             MotionTarget::Position(_) => None,
             MotionTarget::LineStartNonBlank => None,
+            MotionTarget::MatchingBracket => None,
         }
     }
 }

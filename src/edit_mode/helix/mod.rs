@@ -407,6 +407,13 @@ fn complete_pending(pending: Pending, count: usize, key: KeyEvent) -> Outcome {
             exec(count, Verb::CollapsingMotion(target), None)
         }
         Pending::MatchStepOne => {
+            if ch == 'm' {
+                return exec(
+                    count,
+                    Verb::CollapsingMotion(MotionTarget::MatchingBracket),
+                    None,
+                );
+            }
             let target = match ch {
                 'a' => MatchAction::Around,
                 'i' => MatchAction::Inner,
@@ -1158,6 +1165,22 @@ mod test {
         assert_eq!(
             helix.parse_event(key(KeyCode::Left, KeyModifiers::NONE)),
             ReedlineEvent::UntilFound(vec![ReedlineEvent::MenuLeft, ReedlineEvent::Left])
+        );
+    }
+
+    #[test]
+    fn mm_moves_to_the_matching_bracket_and_extends_in_select_mode() {
+        let mut helix = normal();
+        let _ = helix.parse_event(chr('m'));
+        assert_eq!(
+            helix.parse_event(chr('m')),
+            ReedlineEvent::Edit(vec![EditCommand::Move(MotionTarget::MatchingBracket)])
+        );
+        let _ = helix.parse_event(chr('v'));
+        let _ = helix.parse_event(chr('m'));
+        assert_eq!(
+            helix.parse_event(chr('m')),
+            ReedlineEvent::Edit(vec![EditCommand::Extend(MotionTarget::MatchingBracket)])
         );
     }
 

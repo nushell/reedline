@@ -441,6 +441,7 @@ pastes three copies. Reedline has a single selection, so upstream's `Space y`
 | `ms<pair>` | Surround the selection with a pair |
 | `md<pair>` | Delete the nearest surrounding pair |
 | `mr<old><new>` | Replace the nearest surrounding pair with another |
+| `mm` | Go to the bracket matching the one under the cursor; extends in select mode |
 
 An object is `w` or `W` for a word, or a pair: either bracket of `()`, `[]`,
 `{}` and `<>`, a character that pairs with itself, such as `"`, `'` or `|`, or
@@ -449,5 +450,7 @@ An object is `w` or `W` for a word, or a pair: either bracket of `()`, `[]`,
 
 ### Not yet available
 
-`;`, `,`, `J`, `G`, `X`, `>`, `<`, the `/` `n` `N` search family, `mm`, and the
+`;`, `,`, `J`, `G`, `X`, `>`, `<`, the `/` `n` `N` search family and the
 multi-cursor commands, so no match command works across several selections.
+Without a syntax tree `mm` acts only on a bracket under the cursor, not on the
+nearest pair around it.
