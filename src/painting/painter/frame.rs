@@ -6,7 +6,17 @@
 
 use crate::MenuPlacement;
 use nu_ansi_term::Style;
-use std::{borrow::Cow, ops::Range};
+use std::{
+    borrow::Cow,
+    ops::Range,
+    time::{Duration, Instant},
+};
+
+/// How long the prompt goes without a paint before the next one asks the
+/// terminal where the cursor is, see [`Painter::check_screen_after_a_pause`].
+/// Long enough that typing never waits on a query, short enough that the
+/// keystroke after a clear done in the terminal finds it.
+pub(super) const IDLE_BEFORE_SCREEN_CHECK: Duration = Duration::from_secs(1);
 
 use crate::painting::frame::{
     any_may_run_over, click_offset, layout, make_room, rows_above_cursor_after_reflow, rows_drawn,
@@ -60,6 +70,9 @@ pub(super) struct PaintedFrame {
     room: u16,
     /// What `W::writes` said when the paint was flushed.
     writes: u64,
+    /// When the paint was flushed, or last found still on screen. See
+    /// [`Painter::check_screen_after_a_pause`].
+    flushed: Instant,
     /// Whether the terminal was resized since and has laid the rows out
     /// again on its own. The cells are then no longer where the paint put
     /// them, even on a screen that is back to the size it was drawn on.
@@ -699,8 +712,9 @@ impl Painter {
                 anchor: room.anchor,
                 size: (width, height),
                 reported: self.stdout.size(),
-                // Set once the paint is flushed, below.
+                // Both set once the paint is flushed, below.
                 writes: 0,
+                flushed: Instant::now(),
                 reflowed: false,
                 pen,
                 in_history,
@@ -724,7 +738,10 @@ impl Painter {
         let painted = painted.and(ended);
         // A paint that failed left the screen as nobody knows.
         match (&painted, &mut self.painted_frame) {
-            (Ok(()), Some(frame)) => frame.writes = self.stdout.writes(),
+            (Ok(()), Some(frame)) => {
+                frame.writes = self.stdout.writes();
+                frame.flushed = Instant::now();
+            }
             _ => {
                 self.painted_frame = None;
                 // Nor is the cursor where the paint would have left it.
@@ -856,6 +873,65 @@ impl Painter {
                     .is_none_or(|(width, _)| width == painted.size.0)
                 && self.stdout.writes() == painted.writes
         })
+    }
+
+    /// Ask the terminal where the cursor is when the prompt went without a
+    /// paint for [`IDLE_BEFORE_SCREEN_CHECK`], and start the prompt again
+    /// from there if it is not where the last paint left it.
+    ///
+    /// A clear done in the terminal, as Konsole's `Ctrl+Shift+K` or a tmux
+    /// `send-keys -R`, reaches reedline as nothing, and the frame paint
+    /// after it would write only the cells that changed onto a blank screen
+    /// (#1328). Such a clear comes from the user, so after a pause, and it
+    /// sends the cursor home, where a prompt rarely leaves it. Typing never
+    /// waits on the query, and a terminal that does not answer is not asked
+    /// (see [`Painter::measure_cursor_position`]), so its paints go on as
+    /// before.
+    ///
+    /// A prompt drawn from the cursor has no screen row to compare, so only
+    /// the column and that the cursor is at least as far down as it is
+    /// below the prompt's first row are checked.
+    pub(super) fn check_screen_after_a_pause(&mut self) {
+        let Some(painted) = &self.painted_frame else {
+            return;
+        };
+        if painted.flushed.elapsed() < IDLE_BEFORE_SCREEN_CHECK || !self.frame_is_still_on_screen()
+        {
+            return;
+        }
+        let left = painted.cursor();
+        let anchor = painted.anchor;
+        let still_there = |(column, row): (u16, u16), start: PromptStartRow| {
+            column == left.col
+                && match start {
+                    PromptStartRow::Verified(_) => row == anchor.saturating_add(left.row),
+                    _ => row >= left.row,
+                }
+        };
+        match self.measure_cursor_position() {
+            Ok(Some(found)) if !still_there(found, self.prompt_start_row) => {
+                // Whatever the screen shows now, it is not the frame. The
+                // prompt starts again where the cursor is, as a new one does.
+                self.painted_frame = None;
+                self.remark_prompt();
+                if self.start_prompt_at_the_cursor().is_err() {
+                    self.prompt_start_row.invalidate();
+                }
+            }
+            Ok(Some(_)) => {
+                if let Some(painted) = &mut self.painted_frame {
+                    painted.flushed = Instant::now();
+                }
+            }
+            // No answer says nothing: the paint goes on as it would have.
+            Ok(None) | Err(_) => {}
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn age_painted_frame_for_test(&mut self, by: Duration) {
+        let painted = self.painted_frame.as_mut().expect("a frame was painted");
+        painted.flushed -= by;
     }
 
     /// Keep a prompt drawn from the cursor so through a resize, and say

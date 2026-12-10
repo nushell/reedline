@@ -1,6 +1,7 @@
 //! Painter tests asserting on what reaches the screen, through
 //! [`TestScreen`], rather than on the bytes the painter emits.
 
+use super::frame::IDLE_BEFORE_SCREEN_CHECK;
 use super::*;
 use crate::painting::test_screen::TestScreen;
 use crate::PromptHistorySearch;
@@ -3891,6 +3892,56 @@ fn a_prompt_drawn_from_the_cursor_asks_once_its_cursor_is_in_doubt() {
     assert!(sent.contains("> ab"), "{sent:?}");
     assert_eq!(s.screen.rows()[..3], ["out", "> ab", "cd"]);
     assert_eq!(s.screen.cursor(), (2, 2));
+}
+
+/// A clear the terminal does on its own, as Konsole's `Ctrl+Shift+K` or a
+/// tmux `send-keys -R`, reaches reedline as nothing. The first paint after
+/// a pause asks where the cursor is, finds it is not where the frame left
+/// it, and draws the prompt in full from there (#1328).
+#[rstest::rstest]
+#[case::drawn_from_the_cursor(true)]
+#[case::with_a_known_row(false)]
+fn the_first_paint_after_a_pause_redraws_a_prompt_the_terminal_cleared(#[case] from_cursor: bool) {
+    let prompt = FixedPrompt::new("> ", "");
+    let mut s = if from_cursor {
+        from_the_cursor(20, 6, &["out"], "")
+    } else {
+        let mut s = Session::after_output(20, 6, &["out"]);
+        s.painter.set_paints_frames(true);
+        s
+    };
+    s.paint(&prompt, "ab\ncd", "");
+    let queries = s.painter.cursor_queries_for_test();
+
+    s.host_output(b"\x1b[2J\x1b[H");
+    s.painter
+        .age_painted_frame_for_test(IDLE_BEFORE_SCREEN_CHECK);
+    s.paint(&prompt, "ab\ncde", "");
+
+    assert_eq!(s.painter.cursor_queries_for_test(), queries + 1);
+    assert_eq!(s.screen.rows()[..3], ["> ab", "cde", ""]);
+    assert_eq!(s.screen.cursor(), (3, 1));
+}
+
+/// A pause with nothing changed on screen costs the one query, and the
+/// paint after it still sends only what differs.
+#[test]
+fn a_pause_with_the_frame_still_on_screen_keeps_writing_only_what_differs() {
+    let prompt = FixedPrompt::new("> ", "");
+    let mut s = from_the_cursor(20, 6, &["out"], "");
+    s.paint(&prompt, "ab\ncd", "");
+
+    s.painter
+        .age_painted_frame_for_test(IDLE_BEFORE_SCREEN_CHECK);
+    let sent = sent_by(&mut s, |s| s.paint(&prompt, "ab\ncde", ""));
+
+    assert_eq!(s.painter.cursor_queries_for_test(), 1);
+    assert!(!sent.contains("> ab"), "{sent:?}");
+    assert_eq!(s.screen.rows()[..3], ["out", "> ab", "cde"]);
+
+    // Fresh again after the check: the next keystroke asks nothing.
+    s.paint(&prompt, "ab\ncdef", "");
+    assert_eq!(s.painter.cursor_queries_for_test(), 1);
 }
 
 /// The rows a suspended prompt is on are counted from the cursor the

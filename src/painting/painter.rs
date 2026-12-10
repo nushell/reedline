@@ -1556,6 +1556,9 @@ impl Painter {
         // Whichever painter draws this paint, the frame of the one before is
         // not what the screen shows after it. Until then it is what a frame
         // paint writes over, as long as the screen still shows it.
+        if self.paints_frames {
+            self.check_screen_after_a_pause();
+        }
         if !self.paints_frames || !self.frame_is_still_on_screen() {
             self.painted_frame = None;
         }
