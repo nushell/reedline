@@ -124,6 +124,39 @@ jobs:
             exit 1
           fi
 
+  # Feature combinations stay on Linux; here every feature at once is linted
+  # and tested where the cfg(windows) and macOS terminal code actually runs.
+  platform:
+    name: platform (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            runner: windows-latest
+          - name: macOS
+            runner: macos-latest
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          components: clippy
+
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-nextest
+
+      - name: Clippy
+        run: cargo clippy --locked --all-features --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo nextest run --locked --all-features
+
+      - name: Doctests
+        run: cargo test --locked --doc --all-features
+
   # Guards the `rust-version` claim in Cargo.toml, compiling the library as a
   # consumer on the MSRV would. Kept as a CI job instead of a rust-toolchain.toml
   # on purpose; everything else floats on stable.
@@ -166,7 +199,7 @@ jobs:
   # here without touching repository settings.
   ci-ok:
     if: always()
-    needs: [lint, features, test, msrv]
+    needs: [lint, features, test, platform, msrv]
     runs-on: ubuntu-latest
     steps:
       # Asks for `success` instead of listing the bad results: a job that never
