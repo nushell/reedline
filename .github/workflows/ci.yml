@@ -1,93 +1,179 @@
+name: continuous-integration
+
 on:
   pull_request:
-  push: # Run CI on the main branch after every merge. This is important to fill the GitHub Actions cache in a way that pull requests can see it
+  # Runs on main after every merge, which fills the Actions cache in a way
+  # pull requests can see it.
+  push:
     branches:
       - main
 
-name: continuous-integration
+permissions:
+  contents: read
 
+concurrency:
+  # By number, not branch name: two forks can both open a pull request from a
+  # branch called `patch-1`. Runs on main never cancel each other.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Each check sits on the axis it depends on: formatting, spelling and the lock
+# file are checked once; lints and docs once per feature; the test suite with
+# no features and with all of them.
 jobs:
-  build-lint-test:
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: [ubuntu-latest]
-        rust:
-          - stable
-        # Define the feature sets that will be built here (for caching you define a separate name)
-        style: [bashisms, default, sqlite, basqlite, external_printer, system_clipboard]
-        include:
-          - style: bashisms
-            flags: "--features bashisms"
-          - style: external_printer
-            flags: "--features external_printer"
-          - style: default
-            flags: ""
-          - style: sqlite
-            flags: "--features sqlite"
-          - style: basqlite
-            flags: "--features bashisms,sqlite"
-          - style: system_clipboard
-            flags: "--features system_clipboard"
-
-
-    runs-on: ${{ matrix.platform }}
-
+  lint:
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v1
+      - name: Check spelling
+        uses: crate-ci/typos@530a344fe896d73d3051f14d9985d10463c95fba # v1.53.0
+
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
-            components: clippy, rustfmt
-
-      - name: Setup nextest
-        uses: taiki-e/install-action@nextest
+          components: clippy, rustfmt
+          target: x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc, aarch64-apple-darwin
 
       - name: Rustfmt
         run: cargo fmt --all -- --check
 
-      - name: Clippy
-        run: cargo clippy ${{ matrix.flags }} --all-targets --all -- -D warnings
+      - name: Clippy (all features)
+        run: cargo clippy --locked --all-features --all-targets -- -D warnings
+
+      # Compiles the cfg(windows) and cfg(target_os = "macos") code without a
+      # runner of that platform. sqlite stays out: its bundled build script
+      # needs the target's C compiler.
+      - name: Clippy (Windows)
+        run: >-
+          cargo clippy --locked --target x86_64-pc-windows-msvc
+          --features bashisms,external_printer,system_clipboard --all-targets -- -D warnings
+
+      - name: Clippy (macOS)
+        run: >-
+          cargo clippy --locked --target aarch64-apple-darwin
+          --features bashisms,external_printer,system_clipboard --all-targets -- -D warnings
+
+  features:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          components: clippy
+
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-hack
+
+      # One run per feature on its own, so a feature that only compiles next
+      # to another one fails here. `_sqlite` is internal and never enabled
+      # alone.
+      - name: Clippy (each feature)
+        run: >-
+          cargo hack clippy --locked --each-feature --exclude-features _sqlite
+          --all-targets -- -D warnings
+
+      - name: Docs (each feature)
+        run: cargo hack doc --locked --each-feature --exclude-features _sqlite --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+      # The feature set under `package.metadata.docs.rs` in Cargo.toml.
+      - name: Docs (as on docs.rs)
+        run: cargo doc --locked --features bashisms,sqlite --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  test:
+    name: test (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: default features
+            flags: ""
+          - name: all features
+            flags: --all-features
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache-key: ${{ matrix.name }}
+
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-nextest
 
       - name: Tests
-        run: cargo nextest run --all ${{ matrix.flags }}
+        run: cargo nextest run --locked ${{ matrix.flags }}
 
-      - name: Check for clean repo
+      - name: Doctests
+        run: cargo test --locked --doc ${{ matrix.flags }}
+
+      - name: Check the tests left the repo clean
         shell: bash
         run: |
           if [ -n "$(git status --porcelain)" ]; then
-            echo "there are changes";
             git status --porcelain
             exit 1
-          else
-            echo "no changes in working directory";
           fi
-
-      - name: Check lockfile
-        run: cargo check --locked ${{ matrix.flags }} --all-targets --all
-
-      - name: Doctests
-        run: cargo test --doc ${{ matrix.flags }}
-
-      - name: Docs
-        run: cargo doc --no-deps ${{ matrix.flags }}
-        env:
-          RUSTDOCFLAGS: -D warnings
 
   # Guards the `rust-version` claim in Cargo.toml, compiling the library as a
   # consumer on the MSRV would. Kept as a CI job instead of a rust-toolchain.toml
   # on purpose; everything else floats on stable.
-  msrv-check:
+  msrv:
     runs-on: ubuntu-latest
-
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup Rust toolchain (MSRV)
-        uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           toolchain: "1.95"
 
       - name: Check the library builds on the MSRV
         run: cargo check --locked --all-features
+
+  # Says whether a pull request breaks the public API against its base, so the
+  # `!` in the title does not rest on someone noticing. Informational: a
+  # breaking change is often intended, so ci-ok does not wait on this.
+  semver:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-semver-checks
+
+      # The checkout is the pull request merged into its base, so the first
+      # parent is the base it was merged into. `pull_request.base.sha` can be
+      # older, which blames the pull request for what landed in between.
+      - name: Check for breaking changes against the base branch
+        run: cargo semver-checks --all-features --baseline-rev "$(git rev-parse HEAD^1)"
+
+  # The one check branch protection needs to require: the job list can change
+  # here without touching repository settings.
+  ci-ok:
+    if: always()
+    needs: [lint, features, test, msrv]
+    runs-on: ubuntu-latest
+    steps:
+      # Asks for `success` instead of listing the bad results: a job that never
+      # got a runner matched none of failure, cancelled and skipped.
+      - name: Fail unless every required job passed
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: |
+          echo "$RESULTS"
+          jq -e 'length > 0 and all(. == "success")' <<< "$RESULTS"
