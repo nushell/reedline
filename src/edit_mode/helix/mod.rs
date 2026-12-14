@@ -195,6 +195,9 @@ pub struct Helix {
     count: Option<usize>,
     /// Prefix key waiting for its argument (`f`/`r`/`g`/`m`/`Space`).
     pending: Option<Pending>,
+    /// Whether a menu was open as this batch of input arrived, see
+    /// [`EditMode::set_menu_open`].
+    menu_open: bool,
 }
 
 impl EditMode for Helix {
@@ -227,6 +230,10 @@ impl EditMode for Helix {
             }
             _ => EventStatus::Inapplicable,
         }
+    }
+
+    fn set_menu_open(&mut self, open: bool) {
+        self.menu_open = open;
     }
 }
 
@@ -346,6 +353,15 @@ impl Helix {
     fn dispatch_insert(&mut self, key: KeyEvent) -> ReedlineEvent {
         // handle esc first since it has to always reach the machine
         if matches!(key.code, KeyCode::Esc) {
+            // Over an open menu it only closes the menu and stays in insert
+            // (#767). Decided here, since the keys after it in one batch are
+            // parsed before any event runs.
+            if self.menu_open {
+                return ReedlineEvent::Multiple(vec![
+                    ReedlineEvent::MenuCancel,
+                    ReedlineEvent::Repaint,
+                ]);
+            }
             self.mode = HelixMode::Normal;
             return ReedlineEvent::Multiple(vec![ReedlineEvent::Esc, ReedlineEvent::Repaint]);
         }
@@ -373,6 +389,7 @@ impl Default for Helix {
             mode: HelixMode::Insert,
             count: None,
             pending: None,
+            menu_open: false,
         }
     }
 }

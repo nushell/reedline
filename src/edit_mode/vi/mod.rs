@@ -48,6 +48,9 @@ pub struct Vi {
     previous: Option<ReedlineEvent>,
     // last f, F, t, T motion for ; and ,
     last_char_search: Option<MotionTarget>,
+    // Whether a menu was open as this batch of input arrived, see
+    // `EditMode::set_menu_open`
+    menu_open: bool,
 }
 
 impl Default for Vi {
@@ -82,6 +85,7 @@ impl Vi {
             mode: ViMode::Insert,
             previous: None,
             last_char_search: None,
+            menu_open: false,
         }
     }
 
@@ -126,6 +130,10 @@ impl EditMode for Vi {
             }
             _ => EventStatus::Inapplicable,
         }
+    }
+
+    fn set_menu_open(&mut self, open: bool) {
+        self.menu_open = open;
     }
 }
 
@@ -248,6 +256,14 @@ impl Vi {
                         }
                     })
             }
+            // Over an open menu, insert's `Esc` closes it and stays in insert
+            // (#767). The parser decides this, not an event the engine runs
+            // later, since the keys after `Esc` in one batch are parsed before
+            // any event runs and have to be read in the mode `Esc` left.
+            (ViMode::Insert, KeyModifiers::NONE, KeyCode::Esc) if self.menu_open => {
+                self.cache.clear();
+                ReedlineEvent::Multiple(vec![ReedlineEvent::MenuCancel, ReedlineEvent::Repaint])
+            }
             (_, KeyModifiers::NONE, KeyCode::Esc) => ReedlineEvent::Multiple(self.escape()),
             (ViMode::Normal | ViMode::Visual, _, _) => {
                 match self.keybindings().find_binding(modifiers, code) {
@@ -365,10 +381,7 @@ mod test {
         // `Vi::default()` starts in insert, so this also covers the
         // leaving-insert cursor step-back.
         let mut vi = Vi::default();
-        let esc =
-            ReedlineRawEvent::try_from(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)))
-                .unwrap();
-        let result = vi.parse_event(esc);
+        let result = vi.parse_event(key(KeyCode::Esc, KeyModifiers::NONE));
 
         assert_eq!(
             result,
@@ -381,6 +394,20 @@ mod test {
             ])
         );
         assert!(matches!(vi.mode, ViMode::Normal));
+    }
+
+    #[test]
+    fn esc_in_insert_over_a_menu_cancels_it_and_stays_in_insert() {
+        let mut vi = Vi::default();
+        vi.set_menu_open(true);
+
+        let result = vi.parse_event(key(KeyCode::Esc, KeyModifiers::NONE));
+
+        assert_eq!(
+            result,
+            ReedlineEvent::Multiple(vec![ReedlineEvent::MenuCancel, ReedlineEvent::Repaint])
+        );
+        assert!(matches!(vi.mode, ViMode::Insert));
     }
 
     #[test]

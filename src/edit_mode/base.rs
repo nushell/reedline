@@ -43,4 +43,15 @@ pub trait EditMode: Send {
     fn handle_mode_specific_event(&mut self, _event: ReedlineEvent) -> EventStatus {
         EventStatus::Inapplicable
     }
+
+    /// Told before a batch of input is parsed whether a menu is open, for a
+    /// mode whose keys mean something else over one, as vi's insert-mode `Esc`,
+    /// which closes the menu and stays in insert.
+    ///
+    /// The state is the one from before the batch: a menu an earlier key of
+    /// the same batch opens or closes is not seen, as the mode a key leaves is
+    /// seen by the next one only because the mode decides it while parsing.
+    ///
+    /// The default ignores it.
+    fn set_menu_open(&mut self, _open: bool) {}
 }
