@@ -19,10 +19,15 @@
 //! likely to exit on that error, so poll alone is not trusted with it.
 //! Where the two disagree the watch retires and crossterm waits as before.
 //!
-//! What this cannot close: a hangup that lands while crossterm is having its
-//! look. With `use-dev-tty` that costs the rest of the look. crossterm's default
-//! source never leaves its read loop, so there the spin is still possible, in
-//! a window of a millisecond per wakeup.
+//! What this cannot close: a hangup that lands while crossterm is reading for
+//! reedline. With `use-dev-tty` that costs the rest of the read. crossterm's
+//! default source never leaves its read loop, so there the spin is still
+//! possible. Two reads open that window:
+//!
+//! - The look after each wakeup, a millisecond.
+//! - `crossterm::cursor::position`, from the query until the terminal answers
+//!   it: one round trip, longer over ssh, and up to crossterm's 2s timeout on
+//!   a terminal that never answers, until the painter stops asking it.
 //!
 //! Elsewhere, and on unix when the tty cannot be polled (macOS `poll` rejects
 //! some devices with `POLLNVAL`), these are crossterm's own functions.
