@@ -1,5 +1,6 @@
 use crate::{
     core_editor::{
+        editor::BRACKET_PAIRS,
         graphemes::{next_grapheme_boundary, prev_grapheme_boundary},
         line, recohere,
         word::{self, categorize_char, CharClass},
@@ -112,6 +113,10 @@ pub(crate) fn resolve_motion(
         // on a blank line is `resolve_motion` being total, not a special case.
         MotionTarget::LineStartNonBlank => {
             span(line::first_non_blank(buf, origin).unwrap_or(origin), false)
+        }
+        // Exclusive for the same reason as `LineStartNonBlank`.
+        MotionTarget::MatchingBracket => {
+            span(matching_bracket(buf, origin).unwrap_or(origin), false)
         }
         MotionTarget::LineEdge(Direction::Backward) => {
             span(line::start_of_line(buf, origin), false)
@@ -240,6 +245,44 @@ fn word_boundary_at_origin(
     is_boundary && class_ok
 }
 
+/// Byte offset of the bracket that pairs with the one at `origin`, counting
+/// nesting, or `None` off a bracket or for one without its partner. Brackets
+/// only: a quote does not say which way its partner lies.
+fn matching_bracket(buf: &str, origin: usize) -> Option<usize> {
+    let ch = buf.get(origin..)?.chars().next()?;
+    let (pairs_with, forward) = BRACKET_PAIRS.iter().find_map(|&(open, close)| {
+        if ch == open {
+            Some((close, true))
+        } else if ch == close {
+            Some((open, false))
+        } else {
+            None
+        }
+    })?;
+    let mut depth = 0usize;
+    let mut step = |(at, c): (usize, char)| {
+        if c == ch {
+            depth += 1;
+        } else if c == pairs_with {
+            depth -= 1;
+            if depth == 0 {
+                return Some(at);
+            }
+        }
+        None
+    };
+    if forward {
+        buf[origin..]
+            .char_indices()
+            .find_map(|(i, c)| step((origin + i, c)))
+    } else {
+        buf[..origin + ch.len_utf8()]
+            .char_indices()
+            .rev()
+            .find_map(step)
+    }
+}
+
 /// Byte offset for a `f`/`t`/`F`/`T` search, or `None` if `ch` isn't found in
 /// the search direction. `FindStop::Before` (`t`/`T`) backs off one grapheme.
 fn find_char(
@@ -320,6 +363,27 @@ mod tests {
                     "origin {origin}, {geometry:?}"
                 );
             }
+        }
+    }
+
+    #[rstest]
+    #[case::open_to_close("f(a(b)c)", 1, 7)]
+    #[case::close_to_open("f(a(b)c)", 7, 1)]
+    #[case::inner_pair("f(a(b)c)", 3, 5)]
+    #[case::mixed_kinds("{[a]}", 0, 4)]
+    #[case::across_lines("(a\nb)", 0, 4)]
+    #[case::after_a_wide_char("é(a)", 2, 4)]
+    #[case::off_a_bracket("f(a)", 0, 0)]
+    #[case::without_its_partner("f(a", 1, 1)]
+    #[case::a_quote_stays("\"a\"", 0, 0)]
+    fn resolve_motion_matching_bracket(
+        #[case] buf: &str,
+        #[case] origin: usize,
+        #[case] head: usize,
+    ) {
+        for geometry in [CaretGeometry::Block, CaretGeometry::Bar] {
+            let m = resolve_motion(buf, origin, MotionTarget::MatchingBracket, geometry);
+            assert_eq!(m, ResolvedMotion { head, op_end: head }, "{geometry:?}");
         }
     }
 

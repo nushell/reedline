@@ -432,7 +432,25 @@ Each returns to normal mode. A count goes before the `Space`: `3 Space p`
 pastes three copies. Reedline has a single selection, so upstream's `Space y`
 (all selections) and `Space Y` (main selection) are the same command.
 
+#### Match
+
+| Key | Action |
+| --- | --- |
+| `mi<object>` | Select inside a text object |
+| `ma<object>` | Select around a text object |
+| `ms<pair>` | Surround the selection with a pair |
+| `md<pair>` | Delete the nearest surrounding pair |
+| `mr<old><new>` | Replace the nearest surrounding pair with another |
+| `mm` | Go to the bracket matching the one under the cursor; extends in select mode |
+
+An object is `w` or `W` for a word, or a pair: either bracket of `()`, `[]`,
+`{}` and `<>`, a character that pairs with itself, such as `"`, `'` or `|`, or
+`m` for the closest bracket or quote pair around the cursor. `ms`, `md` and
+`mr` take a pair only, and `ms` reads `m` as a literal `m`.
+
 ### Not yet available
 
-`;`, `,`, `J`, `G`, `X`, `>`, `<`, the `/` `n` `N` search family, the `m` match
-mode and the multi-cursor commands.
+`;`, `,`, `J`, `G`, `X`, `>`, `<`, the `/` `n` `N` search family and the
+multi-cursor commands, so no match command works across several selections.
+Without a syntax tree `mm` acts only on a bracket under the cursor, not on the
+nearest pair around it.
