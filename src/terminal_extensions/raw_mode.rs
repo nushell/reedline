@@ -10,11 +10,22 @@
 //!
 //! Leaving raw mode needs nothing extra: crossterm writes back the whole
 //! terminal mode it saved on entry.
+//!
+//! On Windows the console input mode belongs to the console, not to a
+//! process, so a program that exits with `ENABLE_VIRTUAL_TERMINAL_INPUT`
+//! still set leaves it set for the editor and for every later process in
+//! that console. crossterm's raw mode leaves the flag alone, yet its event
+//! reader expects key events, not VT sequences, so entering raw mode clears
+//! it.
 
 use std::io;
 
+/// The console input flag that sends keys as VT sequences
+#[cfg(windows)]
+const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
+
 /// Enables raw mode with `OPOST` and `ONLCR` on, so a bare `\n` still starts
-/// a new line
+/// a new line, and on Windows with virtual terminal input off
 pub(crate) fn enable() -> io::Result<()> {
     crossterm::terminal::enable_raw_mode()?;
     #[cfg(unix)]
@@ -22,7 +33,19 @@ pub(crate) fn enable() -> io::Result<()> {
         // Without it the editor still works; only stray output staircases.
         let _ = keep_output_processing(&tty);
     }
+    #[cfg(windows)]
+    if let Some(console) = super::tty_mode::console() {
+        // Failing here leaves the console as it was: no worse than before.
+        let _ = disable_virtual_terminal_input(&console);
+    }
     Ok(())
+}
+
+/// Clears `ENABLE_VIRTUAL_TERMINAL_INPUT` on `console`, so keys arrive as
+/// key events crossterm can decode
+#[cfg(windows)]
+fn disable_virtual_terminal_input(console: &crossterm_winapi::ConsoleMode) -> io::Result<()> {
+    console.set_mode(console.mode()? & !ENABLE_VIRTUAL_TERMINAL_INPUT)
 }
 
 /// Turns output processing back on for `tty`, with `\n` written as `\r\n`
@@ -91,5 +114,39 @@ mod tests {
     #[test]
     fn kept_output_processing_writes_a_newline_as_crlf() {
         assert_eq!(newline_through_raw_pty(true), b"a\r\nb");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::{enable, ENABLE_VIRTUAL_TERMINAL_INPUT};
+    use crate::terminal_extensions::tty_mode::{console, TtyModeGuard};
+
+    // One test only: the console mode belongs to the whole process, so a
+    // second test running beside it would see this one's changes.
+    #[test]
+    fn raw_mode_clears_virtual_terminal_input_and_leaves_it_off() {
+        let (Some(console), Some(_restore)) = (console(), TtyModeGuard::save()) else {
+            eprintln!("skipped: no console attached");
+            return;
+        };
+        let mode = console.mode().unwrap();
+        // What gopass leaves behind in nushell/nushell#19775
+        if console
+            .set_mode(mode | ENABLE_VIRTUAL_TERMINAL_INPUT)
+            .is_err()
+        {
+            eprintln!("skipped: this console has no virtual terminal input");
+            return;
+        }
+
+        enable().unwrap();
+        let in_raw_mode = console.mode().unwrap();
+        crossterm::terminal::disable_raw_mode().unwrap();
+        let after_raw_mode = console.mode().unwrap();
+
+        assert_eq!(in_raw_mode & ENABLE_VIRTUAL_TERMINAL_INPUT, 0);
+        // Later processes in the console get it back healthy too.
+        assert_eq!(after_raw_mode & ENABLE_VIRTUAL_TERMINAL_INPUT, 0);
     }
 }
