@@ -854,8 +854,19 @@ impl LineBuffer {
     ///
     /// For symmetric characters (e.g. quotes), the search is restricted to the current line only.
     /// For asymmetric characters (e.g. brackets), the search spans the entire buffer.
+    #[cfg(test)]
     pub(crate) fn range_inside_current_pair(
         &self,
+        open_char: char,
+        close_char: char,
+    ) -> Option<Range<usize>> {
+        self.range_inside_pair_at(self.insertion_point(), open_char, close_char)
+    }
+
+    /// [`LineBuffer::range_inside_current_pair`] for a caret at `caret`.
+    pub(crate) fn range_inside_pair_at(
+        &self,
+        caret: usize,
         open_char: char,
         close_char: char,
     ) -> Option<Range<usize>> {
@@ -872,7 +883,6 @@ impl LineBuffer {
         // From the caret, not the head: a block caret's head is the right
         // edge of the grapheme it covers, and searching from there would take
         // a pair opening just after the caret for one around it.
-        let caret = self.insertion_point();
         // First try to find pair from current cursor position
         find_range_between_pair_at_position(caret).or_else(|| {
             // Second try, if the caret is on an opening character, treat it as
@@ -948,12 +958,23 @@ impl LineBuffer {
 
         let start_to_close_char = &self.lines[search_range.start..close_char_index_in_buffer];
 
-        Self::find_index_of_matching_pair(start_to_close_char, open_char, close_char, true).map(
-            |open_char_index_from_start| {
-                let open_char_index_in_buffer = search_range.start + open_char_index_from_start;
-                (open_char_index_in_buffer + open_char.len_utf8())..close_char_index_in_buffer
-            },
-        )
+        let open_char_index_in_buffer = search_range.start
+            + Self::find_index_of_matching_pair(start_to_close_char, open_char, close_char, true)?;
+
+        // A quote opens a string only after an even number of its kind on
+        // the line. Without this, the closing quote of one string and the
+        // opening quote of the next pass for a pair around what lies between.
+        if open_char == close_char
+            && self.lines[search_range.start..open_char_index_in_buffer]
+                .matches(open_char)
+                .count()
+                % 2
+                == 1
+        {
+            return None;
+        }
+
+        Some((open_char_index_in_buffer + open_char.len_utf8())..close_char_index_in_buffer)
     }
 
     /// Find the index of a pair character that matches the nesting depth at the
@@ -1015,10 +1036,20 @@ impl LineBuffer {
         &self,
         matching_pair_group: &[(char, char)],
     ) -> Option<Range<usize>> {
+        self.range_inside_pair_in_group_at(self.insertion_point(), matching_pair_group)
+    }
+
+    /// [`LineBuffer::range_inside_current_pair_in_group`] for a caret at
+    /// `caret`.
+    pub(crate) fn range_inside_pair_in_group_at(
+        &self,
+        caret: usize,
+        matching_pair_group: &[(char, char)],
+    ) -> Option<Range<usize>> {
         matching_pair_group
             .iter()
             .filter_map(|(open_char, close_char)| {
-                self.range_inside_current_pair(*open_char, *close_char)
+                self.range_inside_pair_at(caret, *open_char, *close_char)
             })
             .min_by_key(|range| range.len())
     }

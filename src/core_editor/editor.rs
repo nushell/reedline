@@ -1911,6 +1911,13 @@ impl Editor {
         matching_pair_group: &[(char, char)],
         check_next: bool,
     ) -> Option<Range<usize>> {
+        let scoped = |pair_range: Range<usize>| match text_object_scope {
+            TextObjectScope::Inner => Some(pair_range),
+            TextObjectScope::Around => self.expand_range_to_include_pair(pair_range),
+        };
+        if let Some(selection) = self.selection_wider_than_the_caret() {
+            return self.pair_around_selection(selection, matching_pair_group, scoped);
+        }
         self.line_buffer
             .range_inside_current_pair_in_group(matching_pair_group)
             .or_else(|| {
@@ -1921,10 +1928,45 @@ impl Editor {
                     None
                 }
             })
-            .and_then(|pair_range| match text_object_scope {
-                TextObjectScope::Inner => Some(pair_range),
-                TextObjectScope::Around => self.expand_range_to_include_pair(pair_range),
-            })
+            .and_then(scoped)
+    }
+
+    /// The selection, when it covers more than the grapheme under a block
+    /// caret.
+    fn selection_wider_than_the_caret(&self) -> Option<Range<usize>> {
+        let cursor = self.line_buffer.cursor();
+        let caret = self.line_buffer.insertion_point();
+        let caret_block = caret..self.line_buffer.grapheme_right_index_from_pos(caret);
+        (!cursor.is_empty() && cursor.to_range() != caret_block).then(|| cursor.to_range())
+    }
+
+    /// The innermost pair, as `scoped` makes it, that holds more than
+    /// `selection`. A pair the selection already covers is stepped out of,
+    /// so that selecting a pair again grows the selection to the next one
+    /// around it, as helix and vim visual mode do.
+    fn pair_around_selection(
+        &self,
+        selection: Range<usize>,
+        matching_pair_group: &[(char, char)],
+        scoped: impl Fn(Range<usize>) -> Option<Range<usize>>,
+    ) -> Option<Range<usize>> {
+        let mut from = self.line_buffer.insertion_point();
+        while let Some(inside) = self
+            .line_buffer
+            .range_inside_pair_in_group_at(from, matching_pair_group)
+        {
+            let range = scoped(inside.clone())?;
+            if range.start <= selection.start && selection.end <= range.end && range != selection {
+                return Some(range);
+            }
+            // Past this pair's closing delimiter, inside the one around it.
+            let past = self.line_buffer.grapheme_right_index_from_pos(inside.end);
+            if past <= from {
+                return None;
+            }
+            from = past;
+        }
+        None
     }
 
     /// Returns `Some(Range<usize>)` for range inside brackets (`()`, `[]`, `{}`)
@@ -2056,7 +2098,10 @@ impl Editor {
 
     fn remove_text_object(&mut self, text_object: TextObjectType) {
         let cursor = self.line_buffer.cursor();
-        self.line_buffer.set_cursor(Cursor::point(cursor.head()));
+        // Searched from the caret, as selecting the pair is: the head of a
+        // block caret is past the grapheme it covers.
+        self.line_buffer
+            .set_cursor(Cursor::point(self.line_buffer.insertion_point()));
         let Some((range, left_len, right_len)) = self.surrounding_pair(text_object) else {
             self.line_buffer.set_cursor(cursor);
             return;
@@ -2103,7 +2148,8 @@ impl Editor {
             return;
         };
         let cursor = self.line_buffer.cursor();
-        self.line_buffer.set_cursor(Cursor::point(cursor.head()));
+        self.line_buffer
+            .set_cursor(Cursor::point(self.line_buffer.insertion_point()));
         let Some((range, old_left_len, old_right_len)) = self.surrounding_pair(old) else {
             self.line_buffer.set_cursor(cursor);
             return;
@@ -5051,7 +5097,7 @@ mod test {
     #[case(r#"foo "content"bar"#, 2, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Quotes(TextObjectQuote::All), ..Default::default() }, "foo \"\"bar", 5, "content")] // jump to non-empty quotes
     // Cursor between pairs should jump to next pair
     #[case(r#"(first) (second)"#, 8, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Brackets(TextObjectBracket::All), ..Default::default() }, "(first) ()", 9, "second")] // between brackets
-    #[case(r#""first" "second""#, 8, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Quotes(TextObjectQuote::All), ..Default::default() }, "\"first\"\"second\"", 7, " ")] // between quotes
+    #[case(r#""first" "second""#, 8, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Quotes(TextObjectQuote::All), ..Default::default() }, "\"first\" \"\"", 9, "second")] // on a string's opening quote
     // Around scope should include the pair characters
     #[case(r#"foo (bar)"#, 2, TextObject { scope: TextObjectScope::Around, object_type: TextObjectType::Brackets(TextObjectBracket::All), ..Default::default() }, "foo ", 4, "(bar)")] // around includes parentheses
     #[case(r#"foo "bar""#, 2, TextObject { scope: TextObjectScope::Around, object_type: TextObjectType::Quotes(TextObjectQuote::All), ..Default::default() }, "foo ", 4, "\"bar\"")] // around includes quotes
@@ -5144,7 +5190,7 @@ mod test {
     #[case(r#"foo"bar"baz"#, 2, TextObjectScope::Around, TextObjectQuote::All, Some(3..8))] // around next quotes
     #[case(r#"foo""bar"#, 4, TextObjectScope::Around, TextObjectQuote::All, Some(3..5))] // around empty quotes
     #[case(r#"foo""bar"#, 1, TextObjectScope::Around, TextObjectQuote::All, Some(3..5))] // around empty quotes
-    #[case(r#""nested"inner"outer""#, 8, TextObjectScope::Around, TextObjectQuote::All, Some(7..14))] // nested around includes delimiters
+    #[case(r#""nested"inner"outer""#, 8, TextObjectScope::Around, TextObjectQuote::All, Some(13..20))] // between two strings, the next one: the quotes around `inner` belong to two strings
     #[case(r#"start"nested'inner'outer""#, 2, TextObjectScope::Around, TextObjectQuote::All, Some(5..25))] // Next outer nested pair
     #[case(
         "no quotes here",
