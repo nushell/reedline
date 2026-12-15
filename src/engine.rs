@@ -385,6 +385,7 @@ impl BufferEditor {
         {
             command.0.arg(&temp_file);
         }
+        editor_job::prepare(&mut command.0);
 
         BufferEditor { command, temp_file }
     }
@@ -409,6 +410,7 @@ impl BufferEditor {
             line_buffer.col() + 1,
         );
         rendered.args(args);
+        editor_job::prepare(&mut rendered);
 
         rendered
     }
@@ -3483,20 +3485,23 @@ impl Reedline {
         };
         editor_job::run(command)?;
 
+        let res = editor_file.read()?;
+        self.editor.set_buffer(res, UndoBehavior::CreateUndoPoint);
+
+        // The terminal can hang up while the editor has it, and then the
+        // host, in the background, gets no `SIGHUP`. Asking a dead terminal
+        // where the cursor is spins in crossterm until its timeout.
+        input::ensure_tty_alive()?;
+
         // On the success path, re-initialize position and size
         // (covers a resize-during-editor with no SIGWINCH). If
         // the editor moved the cursor out of the prompt's rows
         // (it printed output), a fresh prompt starts below that
         // output. On query failure, the eager invalidate above
-        // is our floor — losing the size refresh is acceptable;
-        // losing the user's edited buffer below is not.
+        // is our floor: losing the size refresh is acceptable.
         let _ = self
             .painter
             .initialize_prompt_position(Some(&suspended_state));
-
-        let res = editor_file.read()?;
-
-        self.editor.set_buffer(res, UndoBehavior::CreateUndoPoint);
 
         Ok(())
     }
@@ -10210,6 +10215,52 @@ mod tests {
         let keys: Vec<KeyEvent> = keys.chars().chain("mim".chars()).map(ch).collect();
         type_each(&mut rl, &keys);
         assert_eq!(rl.editor.get_selection(), Some(selected));
+    }
+
+    fn helix_after(buffer: &str, keys: &str) -> Reedline {
+        let mut rl = seam_engine(Box::<crate::Helix>::default());
+        rl.run_edit_commands(&[EditCommand::InsertString(buffer.into())]);
+        drive(&mut rl, &[key(KeyCode::Esc)]);
+        let keys: Vec<KeyEvent> = keys.chars().map(ch).collect();
+        type_each(&mut rl, &keys);
+        rl
+    }
+
+    /// `md` and `mr` take the pair `mi` would select: the one around the
+    /// grapheme under the block caret, not one opening just after it.
+    #[rstest]
+    #[case::delete("F]lmdm", "echo a [b] \"c d\"")]
+    #[case::replace("F]lmrm{", "echo {a [b] \"c d\"}")]
+    fn helix_md_and_mr_take_the_pair_around_the_block_caret(
+        #[case] keys: &str,
+        #[case] buffer: &str,
+    ) {
+        let rl = helix_after("echo (a [b] \"c d\")", keys);
+        assert_eq!(rl.editor.get_buffer(), buffer);
+    }
+
+    /// Selecting a pair again takes the pair around that one. `Fbhl` leaves
+    /// the block caret alone on `b`.
+    #[rstest]
+    #[case::around_once("Fbhlma(", (5, 9))]
+    #[case::around_twice("Fbhlma(ma(", (2, 12))]
+    #[case::around_any_pair_twice("Fbhlmammam", (2, 12))]
+    #[case::inside_once("Fbhlmi(", (6, 8))]
+    #[case::inside_twice("Fbhlmi(mi(", (3, 11))]
+    fn helix_selecting_a_pair_again_grows_the_selection(
+        #[case] keys: &str,
+        #[case] selected: (usize, usize),
+    ) {
+        let rl = helix_after("x (a (bc) d)", keys);
+        assert_eq!(rl.editor.get_selection(), Some(selected));
+    }
+
+    /// The closing quote of one string and the opening quote of the next
+    /// are no pair.
+    #[test]
+    fn helix_mdm_between_two_strings_leaves_their_quotes() {
+        let rl = helix_after("ls \"a\" | x \"b\"", "F|mdm");
+        assert_eq!(rl.editor.get_buffer(), "ls \"a\" | x \"b\"");
     }
 
     fn helix_with_hint(hint: &'static str) -> Reedline {

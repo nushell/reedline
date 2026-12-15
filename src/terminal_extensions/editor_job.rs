@@ -20,8 +20,77 @@ use rustix::{
 
 use super::tty_mode::TtyModeGuard;
 
-/// Runs `command` to the end, resuming it whenever it stops, and puts the
-/// terminal back as the editor found it, whatever mode it leaves behind.
+/// Sets `command` up to run as the editor: in a group of its own, which takes
+/// the terminal before the editor starts when the host has it.
+///
+/// Call it once per command: each call adds another step to its spawn.
+#[cfg(unix)]
+pub(crate) fn prepare(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    command.process_group(0);
+    // SAFETY: `take_the_terminal` makes only async-signal-safe calls.
+    unsafe {
+        command.pre_exec(|| {
+            take_the_terminal();
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn prepare(_command: &mut Command) {}
+
+/// In the editor's process, between fork and exec: take the terminal for its
+/// group if the host has it, so the editor never runs in the background.
+///
+/// The host hands it over too, but only once the spawn returned, after the
+/// exec. An editor that reads the terminal before that is stopped by
+/// `SIGTTIN`, or, as a host such as nushell ignores it and the editor
+/// inherits that, fails the read with `EIO` and quits. For the same reason
+/// the job control signals get their default handling back, as a shell gives
+/// the programs it runs in the foreground.
+#[cfg(unix)]
+fn take_the_terminal() {
+    use libc::{SIGTSTP, SIGTTIN, SIGTTOU, SIG_DFL, STDIN_FILENO};
+
+    // SAFETY: each call is async-signal-safe, and the signal sets are
+    // initialized by `sigemptyset` and `sigprocmask` before use.
+    unsafe {
+        if libc::isatty(STDIN_FILENO) != 1 {
+            return;
+        }
+        let own = libc::getpgrp();
+        let foreground = libc::tcgetpgrp(STDIN_FILENO);
+        if foreground != own {
+            if foreground != libc::getpgid(libc::getppid()) {
+                // The host is in the background itself: nothing to take.
+                return;
+            }
+            // From a background group this raises `SIGTTOU`, which would
+            // stop the editor before it runs.
+            let mut ttou = std::mem::zeroed();
+            libc::sigemptyset(&mut ttou);
+            libc::sigaddset(&mut ttou, SIGTTOU);
+            let mut old = std::mem::zeroed();
+            libc::sigprocmask(libc::SIG_BLOCK, &ttou, &mut old);
+            libc::tcsetpgrp(STDIN_FILENO, own);
+            libc::sigprocmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+        }
+        for signal in [SIGTSTP, SIGTTIN, SIGTTOU] {
+            libc::signal(signal, SIG_DFL);
+        }
+    }
+}
+
+/// Runs `command`, set up by [`prepare`], to the end, resuming it whenever
+/// it stops, and puts the terminal back as the editor found it, whatever
+/// mode it leaves behind.
+///
+/// Only the editor's own stops are seen. An `$EDITOR` that is a wrapper
+/// script ignoring `SIGTSTP` and running the editor as its child is not
+/// covered: the editor is no child of the host, so no wait of the host's
+/// reports its stop.
 #[cfg(unix)]
 pub(crate) fn run(command: &mut Command) -> io::Result<()> {
     use std::os::unix::process::CommandExt;
@@ -60,7 +129,9 @@ struct Handover<'a> {
 impl<'a> Handover<'a> {
     fn to(mode: &'a TtyModeGuard, group: Pid) -> Option<Self> {
         let host = getpgrp();
-        if tcgetpgrp(mode.tty()).ok()? != host {
+        // The editor may have taken it already, in `take_the_terminal`.
+        let foreground = tcgetpgrp(mode.tty()).ok()?;
+        if foreground != host && foreground != group {
             return None;
         }
         // Also set from here, as the child may not have joined it yet.
@@ -101,6 +172,7 @@ mod tests {
     fn run_script(script: &str) -> io::Result<()> {
         let mut command = Command::new("sh");
         command.args(["-c", script]);
+        prepare(&mut command);
         let (done, ran) = mpsc::channel();
         thread::spawn(move || done.send(run(&mut command)));
         ran.recv_timeout(Duration::from_secs(10))

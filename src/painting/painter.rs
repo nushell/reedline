@@ -1390,6 +1390,13 @@ impl Painter {
     fn anchor_prompt(&mut self, suspended_state: Option<&PainterSuspendedState>) -> Result<()> {
         // A new prompt, wherever it lands.
         self.remark_prompt();
+        // A new prompt gets a query of its own again, unless the terminal
+        // went silent and no probe is due. Also for a prompt drawn from the
+        // cursor, which asks nothing here but may after a pause: without it
+        // one slow answer there would keep the frame painter from asking
+        // for the rest of the session, and a terminal that never answers
+        // would never count as silent.
+        self.query_strikes.new_prompt();
         if self.paints_frames && suspended_state.is_none() && !self.term_is_dumb {
             return self.start_prompt_at_the_cursor();
         }
@@ -1402,10 +1409,6 @@ impl Painter {
         // buffer until then.
         self.hide_cursor()?;
         self.stdout.flush()?;
-
-        // A new prompt gets a query of its own again, unless the terminal
-        // went silent and no probe is due.
-        self.query_strikes.new_prompt();
 
         // The terminal may not answer the cursor-position query in time
         // (crossterm gives it a fixed 2s): a terminal busy repainting, a
@@ -3423,6 +3426,35 @@ mod tests {
             painter.anchor_prompt(None).unwrap();
             painter.reconcile_stale_anchor();
         }
+
+        assert_eq!(painter.cursor_queries_for_test(), 2);
+        assert!(painter.query_strikes.is_silent());
+    }
+
+    /// The frame painter asks nothing when it anchors a prompt, only later,
+    /// after a pause. A query that went unanswered there must not keep every
+    /// later prompt from asking, and prompts without an answer must add up
+    /// to a silent terminal as they do for the streaming painter.
+    #[test]
+    fn a_prompt_drawn_from_the_cursor_gets_a_query_of_its_own() {
+        let mut painter = Painter::new(W::sink());
+        painter.term_is_dumb = false;
+        painter.terminal_size = (20, 10);
+        painter.set_paints_frames(true);
+
+        painter.anchor_prompt(None).unwrap();
+        assert!(painter.measure_cursor_position().is_err());
+        assert!(
+            !painter.query_strikes.should_ask(),
+            "resting after the stall"
+        );
+
+        painter.anchor_prompt(None).unwrap();
+        assert!(
+            painter.query_strikes.should_ask(),
+            "asked again next prompt"
+        );
+        assert!(painter.measure_cursor_position().is_err());
 
         assert_eq!(painter.cursor_queries_for_test(), 2);
         assert!(painter.query_strikes.is_silent());
