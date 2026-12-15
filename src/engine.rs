@@ -385,6 +385,7 @@ impl BufferEditor {
         {
             command.0.arg(&temp_file);
         }
+        editor_job::prepare(&mut command.0);
 
         BufferEditor { command, temp_file }
     }
@@ -409,6 +410,7 @@ impl BufferEditor {
             line_buffer.col() + 1,
         );
         rendered.args(args);
+        editor_job::prepare(&mut rendered);
 
         rendered
     }
@@ -3483,20 +3485,23 @@ impl Reedline {
         };
         editor_job::run(command)?;
 
+        let res = editor_file.read()?;
+        self.editor.set_buffer(res, UndoBehavior::CreateUndoPoint);
+
+        // The terminal can hang up while the editor has it, and then the
+        // host, in the background, gets no `SIGHUP`. Asking a dead terminal
+        // where the cursor is spins in crossterm until its timeout.
+        input::ensure_tty_alive()?;
+
         // On the success path, re-initialize position and size
         // (covers a resize-during-editor with no SIGWINCH). If
         // the editor moved the cursor out of the prompt's rows
         // (it printed output), a fresh prompt starts below that
         // output. On query failure, the eager invalidate above
-        // is our floor — losing the size refresh is acceptable;
-        // losing the user's edited buffer below is not.
+        // is our floor: losing the size refresh is acceptable.
         let _ = self
             .painter
             .initialize_prompt_position(Some(&suspended_state));
-
-        let res = editor_file.read()?;
-
-        self.editor.set_buffer(res, UndoBehavior::CreateUndoPoint);
 
         Ok(())
     }
