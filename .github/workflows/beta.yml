@@ -16,12 +16,14 @@ env:
 
 jobs:
   beta:
-    runs-on: ubuntu-latest
+    # As in ci.yml: a re-run or a fork goes to GitHub's runners.
+    runs-on: ${{ github.repository_owner == 'nushell' && github.run_attempt == 1 && 'incredibuild-ubuntu-2204' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
+          cache-key: ${{ runner.environment }}
           toolchain: beta
           components: clippy
 
