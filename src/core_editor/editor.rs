@@ -4027,7 +4027,7 @@ mod test {
         use super::*;
         #[test]
         fn test_cut_selection_system() {
-            let mut editor = editor_with("This is a test!");
+            let mut editor = with_local_system_clipboard(editor_with("This is a test!"), "");
             // Build the whole-buffer selection head-first: under the unified
             // Cursor model, anchoring where the head already sits makes an empty
             // cursor that the next head move would collapse, so move the head to
@@ -4042,7 +4042,7 @@ mod test {
         #[test]
         fn test_copypaste_selection_system() {
             let s = "This is a test!";
-            let mut editor = editor_with(s);
+            let mut editor = with_local_system_clipboard(editor_with(s), "");
             // Head-first selection build; see `test_cut_selection_system`.
             editor.line_buffer.set_insertion_point(0);
             editor
