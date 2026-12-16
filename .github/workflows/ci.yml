@@ -126,18 +126,9 @@ jobs:
 
   # Feature combinations stay on Linux; here every feature at once is linted
   # and tested where the cfg(windows) and macOS terminal code actually runs.
-  platform:
-    name: platform (${{ matrix.name }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Windows
-            runner: windows-latest
-          - name: macOS
-            runner: macos-latest
-    runs-on: ${{ matrix.runner }}
-    steps:
+  windows:
+    runs-on: windows-latest
+    steps: &platform-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
@@ -156,6 +147,12 @@ jobs:
 
       - name: Doctests
         run: cargo test --locked --doc --all-features
+
+  # Informational, since GitHub is short on macOS runners: a job can wait for
+  # hours or be dropped without one, so ci-ok does not wait on this.
+  macos:
+    runs-on: macos-latest
+    steps: *platform-steps
 
   # Guards the `rust-version` claim in Cargo.toml, compiling the library as a
   # consumer on the MSRV would. Kept as a CI job instead of a rust-toolchain.toml
@@ -199,7 +196,7 @@ jobs:
   # here without touching repository settings.
   ci-ok:
     if: always()
-    needs: [lint, features, test, platform, msrv]
+    needs: [lint, features, test, windows, msrv]
     runs-on: ubuntu-latest
     steps:
       # Asks for `success` instead of listing the bad results: a job that never
