@@ -3144,17 +3144,16 @@ impl Reedline {
         if !self.hints_active() || self.active_menu().is_some() {
             return EventStatus::Inapplicable;
         }
-        // The hinter holds the hint the last paint showed, and that is the one
-        // to accept, even if the history has changed since. But the keys of
-        // one batch are all handled before its paint: when an earlier one has
-        // changed the line or moved the cursor, even by accepting this very
-        // hint, the hint is looked up for the line as it is now.
+        // Reuse the last lookup even if shared history has changed. An
+        // earlier key in this batch may have changed the text or cursor
+        // before the next repaint. The lookup alone does not mean the hint
+        // was visible: trailing closers still have to be checked below.
         let asking = (self.hinted_text(), self.editor.insertion_point());
-        let shown = self
+        let same_input = self
             .hinted
             .as_ref()
             .is_some_and(|(text, cursor)| (text.as_str(), *cursor) == asking);
-        if !shown {
+        if !same_input {
             self.look_up_hint(self.effective_ansi_coloring());
         }
         let Some(hinter) = self.hinter.as_ref() else {
@@ -3273,7 +3272,11 @@ impl Reedline {
         if self.painter.catch_up_with_terminal() {
             self.last_render_snapshot = None;
         }
-        // Repainting
+        // A paint without hints supersedes the previous lookup. In particular,
+        // Esc and Right can leave search and accept before the next paint.
+        if !self.hints_active() {
+            self.hinted = None;
+        }
         if self.input_mode == InputMode::HistorySearch {
             self.history_search_paint(prompt)
         } else {
@@ -10744,6 +10747,24 @@ mod tests {
         drive(&mut rl, &keys);
 
         assert_eq!(buffer_and_cursor(&rl), ("hello world more", 16));
+    }
+
+    #[test]
+    fn leaving_history_search_and_accepting_in_one_batch_refreshes_the_hint() {
+        let mut rl = seam_engine(Box::<crate::Emacs>::default())
+            .with_hinter(Box::new(crate::DefaultHinter::default()));
+        rl.history
+            .save(HistoryItem::from_command_line("hello world"))
+            .unwrap();
+        drive(&mut rl, &[ch('h'), ch('e'), ch('l')]);
+        drive(&mut rl, &[ctrl('r')]);
+
+        // Another session adds a match while the search prompt is on screen.
+        rl.history
+            .save(HistoryItem::from_command_line("help me"))
+            .unwrap();
+        drive(&mut rl, &[key(KeyCode::Esc), key(KeyCode::Right)]);
+        assert_eq!(buffer_and_cursor(&rl), ("help me", 7));
     }
 
     // The exit path reprints what follows the cursor. While the hint is drawn
