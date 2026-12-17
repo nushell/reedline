@@ -2,9 +2,11 @@ use {
     super::{menu_functions::parse_selection_char, Menu, MenuBuilder, MenuEvent, MenuSettings},
     crate::{
         core_editor::Editor,
-        menu_functions::{escape_suggestions, replace_in_buffer, resolve_completer_input},
+        menu_functions::{
+            escape_suggestions, replace_in_buffer, resolve_completer_input, CompletionPhase,
+        },
         painting::{estimate_single_line_wraps, Painter},
-        Completer, Suggestion, Suggestions,
+        Completer, CompletionResult, Suggestion, Suggestions,
     },
     nu_ansi_term::ansi::RESET,
     std::{fmt::Write, iter::Sum},
@@ -58,6 +60,8 @@ pub struct ListMenu {
     page_size: usize,
     /// Menu active status
     active: bool,
+    /// Whether this activation has received its first final answer.
+    phase: CompletionPhase,
     /// Cached values collected when querying the completer.
     /// When collecting chronological values, the menu only caches at least
     /// page_size records.
@@ -93,6 +97,7 @@ impl Default for ListMenu {
                 .with_only_buffer_difference(true),
             page_size: 10,
             active: false,
+            phase: CompletionPhase::default(),
             values: Suggestions::default(),
             row_position: 0,
             page: 0,
@@ -369,8 +374,25 @@ impl Menu for ListMenu {
         self.input = None;
     }
 
+    fn on_activate(&mut self) {
+        // The previous rows and pagination belong to a different activation.
+        self.values = Suggestions::default();
+        self.query_size = None;
+        self.reset_position();
+        self.phase.on_activate();
+    }
+
     /// Handle menu event
     fn menu_event(&mut self, event: MenuEvent) {
+        // Navigation must not overwrite the activation or edit that fetches the first rows.
+        if self.is_awaiting_first_answer()
+            && !matches!(
+                event,
+                MenuEvent::Activate(_) | MenuEvent::Edit(_) | MenuEvent::Deactivate
+            )
+        {
+            return;
+        }
         self.handle_menu_event(&event);
         self.event = Some(event);
     }
@@ -393,7 +415,7 @@ impl Menu for ListMenu {
             self.reset_position();
         }
 
-        if parsed.remainder.is_empty() {
+        let result = if parsed.remainder.is_empty() {
             let skip = self
                 .pages
                 .iter()
@@ -408,17 +430,29 @@ impl Menu for ListMenu {
 
             let (total, page) = completer.paged_completions(&input, pos, skip, take);
             self.query_size = Some(total);
-            self.values = escape_suggestions(page);
+            CompletionResult::fresh(page)
         } else {
             self.query_size = None;
+            completer.complete(&input, pos)
+        };
 
-            // `into_shared` yields `None` for a `Pending` result (a background
-            // completion is still in flight with nothing to show yet), so we keep
-            // the current suggestions rather than blanking the menu.
-            if let Some(values) = completer.complete(&input, pos).into_shared() {
-                self.values = escape_suggestions(values);
-            }
+        self.phase.note(&result);
+        // A stale answer belongs to another line. Only an already open menu can reuse it.
+        if self.is_awaiting_first_answer() {
+            return;
         }
+        // A pending answer leaves the current suggestions in place.
+        if let Some(values) = result.into_shared() {
+            self.values = escape_suggestions(values);
+        }
+    }
+
+    fn results_are_provisional(&self) -> bool {
+        self.phase.provisional()
+    }
+
+    fn is_awaiting_first_answer(&self) -> bool {
+        self.phase.awaiting_first_answer()
     }
 
     /// Gets values from cached values that will be displayed in the menu
@@ -499,23 +533,9 @@ impl Menu for ListMenu {
     ) {
         if let Some(event) = self.event.clone() {
             match event {
-                MenuEvent::Activate(_) => {
-                    self.reset_position();
-
-                    self.update_values(editor, completer);
-
-                    self.pages.push(Page {
-                        size: self.printable_entries(painter),
-                        full: false,
-                    });
-                }
                 MenuEvent::Deactivate => {}
-                MenuEvent::Edit(_) => {
+                MenuEvent::Activate(_) | MenuEvent::Edit(_) => {
                     self.update_values(editor, completer);
-                    self.pages.push(Page {
-                        size: self.printable_entries(painter),
-                        full: false,
-                    });
                 }
                 MenuEvent::NextElement | MenuEvent::MoveDown | MenuEvent::MoveRight => {
                     let new_pos = self.row_position + 1;
@@ -608,6 +628,15 @@ impl Menu for ListMenu {
             }
 
             self.event = None;
+        }
+
+        // A background answer can arrive between repaints without a new menu event.
+        // Size the first page only once there is a final answer to measure.
+        if self.pages.is_empty() && self.is_visible() {
+            self.pages.push(Page {
+                size: self.printable_entries(painter),
+                full: false,
+            });
         }
     }
 
@@ -723,7 +752,7 @@ fn count_digits(mut n: usize) -> u16 {
 
 #[cfg(test)]
 mod tests {
-    use crate::{painting::W, CompletionResult, Span};
+    use crate::{painting::W, InputMode, Span, UndoBehavior};
 
     use super::*;
     use rstest::rstest;
@@ -863,6 +892,7 @@ mod tests {
         menu.menu_event(MenuEvent::Activate(false));
         menu.update_values(&mut editor, &mut completer);
         assert_eq!(completer.complete_calls, 1);
+        assert!(menu.is_visible(), "an empty answer ends the wait");
 
         menu.menu_event(MenuEvent::Edit(false));
         menu.update_values(&mut editor, &mut completer);
@@ -894,6 +924,74 @@ mod tests {
                     .collect::<Vec<_>>(),
             )
         }
+    }
+
+    #[rstest]
+    #[case::paged("")]
+    #[case::search("search")]
+    fn reopening_waits_for_fresh_rows(#[case] query: &str) {
+        let mut menu = ListMenu::default().with_input_mode(InputMode::FullBuffer);
+        let mut editor = Editor::default();
+        editor.set_buffer(query.to_string(), UndoBehavior::CreateUndoPoint);
+        let mut painter = Painter::new(W::sink());
+        painter.handle_resize(80, 24);
+
+        menu.menu_event(MenuEvent::Activate(false));
+        assert!(menu.is_active());
+        assert!(menu.is_awaiting_first_answer());
+        assert!(!menu.is_visible());
+        menu.update_working_details(&mut editor, &mut FakeCompleter::new(&["old"]), &painter);
+        assert!(menu.is_visible());
+        assert_eq!(menu.get_values()[0].value, "old");
+
+        menu.menu_event(MenuEvent::Deactivate);
+        menu.menu_event(MenuEvent::Activate(false));
+        assert!(menu.get_values().is_empty());
+        assert!(!menu.is_visible());
+
+        // Navigation before the first repaint must leave the opening fetch queued.
+        menu.menu_event(MenuEvent::NextElement);
+        menu.update_working_details(&mut editor, &mut FakeCompleter::new(&["new"]), &painter);
+        assert!(menu.is_visible());
+        assert_eq!(menu.get_values().len(), 1);
+        assert_eq!(menu.get_values()[0].value, "new");
+    }
+
+    #[rstest]
+    #[case::pending(vec![])]
+    #[case::stale(vec![Suggestion::default()])]
+    fn delayed_first_answer_populates_the_page(#[case] fallback: Vec<Suggestion>) {
+        struct Deferred(Suggestions);
+        impl Completer for Deferred {
+            fn complete(&mut self, _line: &str, _pos: usize) -> CompletionResult {
+                CompletionResult::stale_or_pending(
+                    self.0.clone(),
+                    crate::CompletionOrigin::new("", 0),
+                )
+            }
+        }
+
+        let mut menu = ListMenu::default().with_input_mode(InputMode::FullBuffer);
+        let mut editor = Editor::default();
+        editor.set_buffer("f".into(), UndoBehavior::CreateUndoPoint);
+        let painter = setup_menu(
+            &mut menu,
+            &mut editor,
+            &mut Deferred(fallback.into()),
+            (80, 24),
+        );
+        assert!(menu.results_are_provisional());
+        assert!(!menu.is_visible());
+        assert!(menu.get_values().is_empty());
+
+        // The engine delivers a background result before repainting, without a new event.
+        let mut completer = FakeCompleter::new(&["first", "fourth"]);
+        menu.update_values(&mut editor, &mut completer);
+        menu.update_working_details(&mut editor, &mut completer, &painter);
+        assert!(menu.is_visible());
+        assert!(!menu.results_are_provisional());
+        assert_eq!(menu.get_values().len(), 2);
+        assert!(menu.menu_string(24, false).contains("fourth"));
     }
 
     /// The deprecated defaults answer from `paged_completions`, so a completer
