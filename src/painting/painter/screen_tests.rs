@@ -4252,3 +4252,85 @@ fn a_grow_without_reflow_after_a_wrapped_row_leaves_no_row_behind() {
     assert_eq!(s.screen.rows()[..4], ["o1", "> abcdefghijk", "x", ""]);
     assert_eq!(s.painter.cursor_queries_for_test(), 0);
 }
+
+#[rstest::rstest]
+#[case::multiline_prompt_right_first(
+    FixedPrompt::new("~/dir\ndemo ", "> ").with_right("RIGHT", false),
+    "cmd",
+    "~/dir         \r\n RIGHT\r\ndemo > cmd",
+    &["o1", "o2", "~/dir    RIGHT", "demo > cmd", ""],
+    (10, 3),
+)]
+#[case::multiline_buffer_right_last(
+    FixedPrompt::new("> ", "").with_right("RIGHT", true),
+    "ab\ncd",
+    "> ab          \r\n RIGHT\r\ncd",
+    &["o1", "o2", "> ab     RIGHT", "cd", ""],
+    (2, 3),
+)]
+#[case::trailing_newline_prompt_right_first(
+    FixedPrompt::new("~/dir\n", "> ").with_right("RIGHT", false),
+    "long cmd",
+    "~/dir         \r\n RIGHT\r\n> long cmd",
+    &["o1", "o2", "~/dir", "> long cmd", ""],
+    (10, 3),
+)]
+fn streaming_shrink_with_right_prompt_above_cursor_leaves_no_residue(
+    #[case] prompt: FixedPrompt,
+    #[case] before: &str,
+    #[case] reflowed: &str,
+    #[case] expected: &[&str],
+    #[case] cursor: (u16, u16),
+) {
+    let mut s = Session::after_output(20, 8, &["o1", "o2"]);
+    s.paint(&prompt, before, "");
+
+    s.screen.resize(14, 8);
+    s.painter.stdout.terminal_screen().resize(14, 8);
+    s.host_output(format!("\x1b[3;1H\x1b[J{reflowed}").as_bytes());
+    s.painter.stdout.terminal_is_now((14, 8));
+    s.painter.handle_resize(14, 8);
+    s.paint(&prompt, before, "");
+
+    assert_eq!(s.screen.rows()[..expected.len()], *expected);
+    assert_eq!(s.screen.cursor(), cursor);
+}
+
+#[test]
+fn streaming_shrink_without_reflow_with_right_prompt_keeps_output_above() {
+    let prompt = FixedPrompt::new("~/dir\ndemo ", "> ").with_right("RIGHT", false);
+    let mut s = Session::after_output(20, 8, &["o1", "o2"]);
+    s.painter.term_reflows = false;
+    s.paint(&prompt, "cmd", "");
+
+    s.screen.resize(14, 8);
+    s.painter.stdout.terminal_screen().resize(14, 8);
+    s.painter.stdout.terminal_is_now((14, 8));
+    s.painter.handle_resize(14, 8);
+    s.paint(&prompt, "cmd", "");
+
+    assert_eq!(
+        s.screen.rows()[..5],
+        ["o1", "o2", "~/dir    RIGHT", "demo > cmd", ""]
+    );
+    assert_eq!(s.screen.cursor(), (10, 3));
+}
+
+#[rstest::rstest]
+fn right_prompt_disables_line_wrap_while_printing(#[values(false, true)] frames: bool) {
+    let prompt = FixedPrompt::new("~/dir\n", "> ").with_right("RIGHT", false);
+    let mut s = Session::after_output(20, 8, &["o1"]);
+    s.painter.set_paints_frames(frames);
+
+    let paint_bytes = sent_by(&mut s, |s| s.paint(&prompt, "cmd", ""));
+    assert!(
+        paint_bytes.contains("\x1b[?7lRIGHT\x1b[?7h"),
+        "{paint_bytes:?}"
+    );
+
+    let exit_bytes = sent_by(&mut s, |s| s.painter.move_cursor_to_end().unwrap());
+    assert!(
+        exit_bytes.contains("\x1b[?7lRIGHT\x1b[?7h"),
+        "{exit_bytes:?}"
+    );
+}

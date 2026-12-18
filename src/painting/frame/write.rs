@@ -9,7 +9,7 @@ use unicode_width::UnicodeWidthChar;
 use crossterm::{
     cursor::{MoveDown, MoveTo, MoveToColumn, MoveUp},
     style::Print,
-    terminal::{Clear, ClearType},
+    terminal::{Clear, ClearType, DisableLineWrap, EnableLineWrap},
     QueueableCommand,
 };
 
@@ -247,17 +247,21 @@ pub(crate) fn write_frame(
     // before it is written, which takes what ran onto it along. Moves
     // counted from the cursor would be a row off there, and are not made.
     let mut ran_over = false;
+    let ends_with_newline = |i: u16, row_erased: bool, ran_over: bool| {
+        row_erased && i + 1 < visible && !wraps(i + 1) && !ran_over
+    };
     for i in 0..visible {
         if std::mem::take(&mut ran_over) && !wraps(i) {
             moves.to(0, i, out)?;
             out.queue(Clear(ClearType::UntilNewLine))?;
             erased[usize::from(i)] = true;
         }
+        let row_erased = erased[usize::from(i)];
         let row = row_at(i);
         // What the screen shows on this row: nothing where it was erased,
         // and below the rows that were drawn.
         let before = on_screen
-            .filter(|_| !erased[usize::from(i)])
+            .filter(|_| !row_erased)
             .and_then(|screen| screen.row(i))
             .unwrap_or(&blank);
         let through_wrap = std::mem::take(&mut pending) && wraps(i);
@@ -266,6 +270,9 @@ pub(crate) fn write_frame(
         if !row.asides.is_empty() {
             write_row_with_asides(row, before, above(), &mut pen, (&mut moves, i), width, out)?;
             ran_over = !moves.relative && may_run_over(row, width);
+            if ends_with_newline(i, row_erased, ran_over) {
+                moves.newline(i, out)?;
+            }
             continue;
         }
 
@@ -301,6 +308,10 @@ pub(crate) fn write_frame(
                 out.queue(Print(styled.take_plain()))?;
                 pending = first.width == width;
             }
+            if ends_with_newline(i, row_erased, false) {
+                moves.newline(i, out)?;
+                pending = false;
+            }
             continue;
         };
         // A mark of a row above that is due is sent ahead of the row, not
@@ -327,10 +338,18 @@ pub(crate) fn write_frame(
         let cells = &row.cells[from..];
         pen.tell(last_mark(&row.cells[..from]).or_else(&above), cells, out)?;
         styled.put(cells);
+        ran_over = !moves.relative && may_run_over(row, width);
+        let newline = ends_with_newline(i, row_erased, ran_over);
+        let disable_wrap = row.width() >= width && !wraps(i + 1) && !newline;
+        if disable_wrap {
+            out.queue(DisableLineWrap)?;
+        }
         out.queue(Print(styled.take_plain()))?;
+        if disable_wrap {
+            out.queue(EnableLineWrap)?;
+        }
         pen.wrote(cells);
         moves.wrote(Some(i));
-        ran_over = !moves.relative && may_run_over(row, width);
         // Right of the row the screen is blank already, unless what it
         // showed was wider. A row that fills the width is not cleared to
         // its end: the cursor still sits on its last cell, and the clear
@@ -338,7 +357,12 @@ pub(crate) fn write_frame(
         if row.width() < width && plain.is_none_or(|before| before.width() > row.width()) {
             out.queue(Clear(ClearType::UntilNewLine))?;
         }
-        pending = true;
+        if newline {
+            moves.newline(i, out)?;
+            pending = false;
+        } else {
+            pending = true;
+        }
     }
 
     // Below a paint the screen is blank, so there is something to clear
@@ -416,6 +440,17 @@ impl Moves {
         }
         self.row = Some(row);
         self.column = Some(column);
+        Ok(())
+    }
+
+    /// Emit `\r\n` so ConPTY clears a stale soft-wrap flag (`EL`/`ED` do not).
+    fn newline(&mut self, row: u16, out: &mut impl Write) -> Result<()> {
+        if self.row != Some(row) {
+            self.to(0, row, out)?;
+        }
+        out.queue(Print("\r\n"))?;
+        self.row = Some(row.saturating_add(1));
+        self.column = Some(0);
         Ok(())
     }
 
@@ -802,10 +837,17 @@ fn write_row_with_asides(
         let cells = &stretch.cells[from..];
         pen.tell(said, cells, out)?;
         styled.put(cells);
+        let disable_wrap = stretch.end() >= width;
+        if disable_wrap {
+            out.queue(DisableLineWrap)?;
+        }
         out.queue(Print(match stretch.aside {
             Some(_) => styled.take_plain(),
             None => styled.take(),
         }))?;
+        if disable_wrap {
+            out.queue(EnableLineWrap)?;
+        }
         pen.wrote(cells);
         moves.column = Some(stretch.end()).filter(|end| *end < width);
         wrote = true;
