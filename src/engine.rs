@@ -237,6 +237,9 @@ pub struct Reedline {
     // Showcase hints based on various strategies (history, language-completion, spellcheck, etc)
     hinter: Option<Box<dyn Hinter>>,
     hide_hints: bool,
+    // The text and cursor the hinter was last asked about, whose hint it
+    // holds. Its buffer is reused from one lookup to the next.
+    hinted: Option<(String, usize)>,
 
     // Commentary on the line, drawn below it (errors, signatures, types).
     // Hidden with the hints on submit, but kept in history traversal.
@@ -643,6 +646,7 @@ impl Reedline {
             visual_selection_cursor_style: None,
             hinter,
             hide_hints: false,
+            hinted: None,
             status_line: None,
             validator,
             use_ansi_coloring: true,
@@ -3137,6 +3141,21 @@ impl Reedline {
     /// cursor: the closers it closes, as the highlighter says, are replaced by
     /// the ones it contains, and the others stay after the cursor.
     fn accept_history_hint(&mut self, whole: bool) -> EventStatus {
+        if !self.hints_active() || self.active_menu().is_some() {
+            return EventStatus::Inapplicable;
+        }
+        // Reuse the last lookup even if shared history has changed. An
+        // earlier key in this batch may have changed the text or cursor
+        // before the next repaint. The lookup alone does not mean the hint
+        // was visible: trailing closers still have to be checked below.
+        let asking = (self.hinted_text(), self.editor.insertion_point());
+        let same_input = self
+            .hinted
+            .as_ref()
+            .is_some_and(|(text, cursor)| (text.as_str(), *cursor) == asking);
+        if !same_input {
+            self.look_up_hint(self.effective_ansi_coloring());
+        }
         let Some(hinter) = self.hinter.as_ref() else {
             return EventStatus::Inapplicable;
         };
@@ -3146,7 +3165,7 @@ impl Reedline {
         } else {
             hinter.next_hint_token()
         };
-        if !self.hints_active() || accepted.is_empty() || self.active_menu().is_some() {
+        if accepted.is_empty() {
             return EventStatus::Inapplicable;
         }
 
@@ -3184,6 +3203,45 @@ impl Reedline {
         }
     }
 
+    /// The text the hinter is asked about. With only auto-pair closers after
+    /// the cursor, as in `(gs|)`, a hinter that continues the text before the
+    /// cursor is asked about that text alone, else about the whole line.
+    fn hinted_text(&self) -> &str {
+        let buffer = self.editor.get_buffer();
+        match self.trailing_closers_for_hint() {
+            Some(_) => &buffer[..self.editor.insertion_point()],
+            None => buffer,
+        }
+    }
+
+    /// Asks the hinter for the hint at the cursor about
+    /// [`Self::hinted_text`], styled as it is drawn, or `None` without a
+    /// hinter.
+    ///
+    /// The hinter keeps this hint for accepting it, so a hint is looked up
+    /// for each paint and again before it is accepted, if the text or the
+    /// cursor has changed since.
+    fn look_up_hint(&mut self, use_ansi_coloring: bool) -> Option<String> {
+        let cursor = self.editor.insertion_point();
+        let line = &self.editor.get_buffer()[..self.hinted_text().len()];
+        let hinter = self.hinter.as_mut()?;
+        match &mut self.hinted {
+            Some((text, at)) => {
+                text.clear();
+                text.push_str(line);
+                *at = cursor;
+            }
+            None => self.hinted = Some((line.to_owned(), cursor)),
+        }
+        let cwd = self.cwd.clone().unwrap_or_else(|| {
+            std::env::current_dir()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string()
+        });
+        Some(hinter.handle(line, cursor, self.history.as_ref(), use_ansi_coloring, &cwd))
+    }
+
     /// The text after the cursor when it is nothing but closers of the
     /// configured auto-pairs, like the `)` in `(gs|)`.
     fn trailing_auto_pair_closers(&self) -> Option<&str> {
@@ -3214,7 +3272,11 @@ impl Reedline {
         if self.painter.catch_up_with_terminal() {
             self.last_render_snapshot = None;
         }
-        // Repainting
+        // A paint without hints supersedes the previous lookup. In particular,
+        // Esc and Right can leave search and accept before the next paint.
+        if !self.hints_active() {
+            self.hinted = None;
+        }
         if self.input_mode == InputMode::HistorySearch {
             self.history_search_paint(prompt)
         } else {
@@ -3569,6 +3631,13 @@ impl Reedline {
     /// Includes the highlighting and hinting calls.
     fn buffer_paint(&mut self, prompt: &dyn Prompt) -> Result<()> {
         let use_ansi_coloring = self.effective_ansi_coloring();
+        // Looked up first, as the hinter is asked through `self` and the
+        // buffer is borrowed for the rest of the paint.
+        let looked_up_hint = if self.hints_active() {
+            self.look_up_hint(use_ansi_coloring)
+        } else {
+            None
+        };
         let cursor_position_in_buffer = self.editor.insertion_point();
         let buffer_to_paint = self.editor.get_buffer();
 
@@ -3612,10 +3681,6 @@ impl Reedline {
         // its hint is drawn in place of the closers. A hint the highlighter
         // does not see closing them would drop them on accept, so none shows.
         let trailing_closers = self.trailing_closers_for_hint().map(str::to_owned);
-        let hinted_line = match trailing_closers {
-            Some(_) => &buffer_to_paint[..cursor_position_in_buffer],
-            None => buffer_to_paint,
-        };
 
         // Decided from the hint this paint looked up, never a stale one: the
         // paint that submit makes with hints hidden must draw the closers.
@@ -3623,20 +3688,8 @@ impl Reedline {
         // Escaped here rather than in each hinter, so a host's own hinter is
         // covered too. SGR is kept only while coloring is on: hinters style
         // their own output, and with coloring off any SGR came from history.
-        let hint: String = if self.hints_active() {
-            self.hinter.as_mut().map_or_else(String::new, |hinter| {
-                let hint = hinter.handle(
-                    hinted_line,
-                    cursor_position_in_buffer,
-                    self.history.as_ref(),
-                    use_ansi_coloring,
-                    &self.cwd.clone().unwrap_or_else(|| {
-                        std::env::current_dir()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .to_string()
-                    }),
-                );
+        let hint: String = if let Some(hint) = looked_up_hint {
+            self.hinter.as_ref().map_or_else(String::new, |hinter| {
                 let hint = if use_ansi_coloring {
                     escape_control_keep_sgr(&hint).into_owned()
                 } else {
@@ -10578,6 +10631,140 @@ mod tests {
         accept_hint(&mut rl, false);
 
         assert_eq!(buffer_and_cursor(&rl), ("(gs)", 3));
+    }
+
+    /// Closes each closer with the next character of the hint that is that
+    /// closer, as a highlighter that finds no strings or comments in it would.
+    struct FirstMatchingClosers;
+    impl Highlighter for FirstMatchingClosers {
+        fn highlight(&self, line: &str, _cursor: usize) -> crate::StyledText {
+            let mut text = crate::StyledText::new();
+            text.push((nu_ansi_term::Style::new(), line.to_string()));
+            text
+        }
+
+        fn hint_closer_offsets(
+            &self,
+            _: &str,
+            _: usize,
+            candidate: &str,
+            closers: &str,
+        ) -> Option<Vec<usize>> {
+            let mut from = 0;
+            closers
+                .chars()
+                .map(|closer| {
+                    let at = from + candidate[from..].find(closer)?;
+                    from = at + closer.len_utf8();
+                    Some(at)
+                })
+                .collect()
+        }
+    }
+
+    // Keys read together are handled before the one paint of their batch,
+    // which is where the hint used to be looked up. A later key must accept
+    // the hint for the line as the earlier keys left it, not the one an
+    // earlier key already accepted: two keys behave the same whether they
+    // come in one batch or in two.
+    #[rstest]
+    #[case::whole_at_the_end("hello world more", "hel", KeyModifiers::NONE, "hello world more", 16)]
+    // The second word is a new hint: one that was only dropped would leave
+    // the second key nothing to accept.
+    #[case::word_at_the_end("hello world more", "hel", KeyModifiers::CONTROL, "hello world", 11)]
+    #[case::whole_before_closers("f(hello)", "f(hel", KeyModifiers::NONE, "f(hello)", 8)]
+    #[case::word_before_closers("f(hello)", "f(hel", KeyModifiers::CONTROL, "f(hello)", 8)]
+    fn history_hint_accepted_twice_in_one_batch(
+        #[case] history: &str,
+        #[case] typed: &str,
+        #[case] modifiers: KeyModifiers,
+        #[case] buffer: &str,
+        #[case] cursor: usize,
+    ) {
+        for batched in [false, true] {
+            let mut rl = seam_engine(Box::<crate::Emacs>::default())
+                .with_auto_pairs(AutoPairs::new([('(', ')')]))
+                .with_highlighter(Box::new(FirstMatchingClosers))
+                .with_hinter(Box::new(crate::DefaultHinter::default()));
+            rl.history
+                .save(HistoryItem::from_command_line(history))
+                .unwrap();
+            drive(&mut rl, &typed.chars().map(ch).collect::<Vec<_>>());
+
+            let right = KeyEvent::new(KeyCode::Right, modifiers);
+            if batched {
+                drive(&mut rl, &[right, right]);
+            } else {
+                drive(&mut rl, &[right]);
+                drive(&mut rl, &[right]);
+            }
+
+            assert_eq!(
+                buffer_and_cursor(&rl),
+                (buffer, cursor),
+                "batched: {batched}"
+            );
+        }
+    }
+
+    // Accepting takes the hint on the screen, even when the history it came
+    // from has changed since, as one shared with another session does. Only
+    // when an earlier key of the same batch has left a different line or
+    // cursor than that paint saw is the hint looked up again.
+    #[rstest]
+    #[case::history_changed_after_the_paint(&["hello world more"], &["help me"], vec![])]
+    #[case::changed_nothing_in_the_same_batch(
+        &["hello world more"],
+        &["help me"],
+        vec![key(KeyCode::Delete)]
+    )]
+    #[case::edited_back_in_the_same_batch(
+        &["hello world more"],
+        &["help me"],
+        vec![ch('x'), key(KeyCode::Backspace)]
+    )]
+    #[case::typed_in_the_same_batch(&["hello world more", "help me"], &[], vec![ch('l')])]
+    fn history_hint_accepted_as_shown(
+        #[case] before: &[&str],
+        #[case] after: &[&str],
+        #[case] mut keys: Vec<KeyEvent>,
+    ) {
+        let mut rl = seam_engine(Box::<crate::Emacs>::default())
+            .with_hinter(Box::new(crate::DefaultHinter::default()));
+        for line in before {
+            rl.history
+                .save(HistoryItem::from_command_line(*line))
+                .unwrap();
+        }
+        drive(&mut rl, &[ch('h'), ch('e'), ch('l')]);
+        for line in after {
+            rl.history
+                .save(HistoryItem::from_command_line(*line))
+                .unwrap();
+        }
+
+        keys.push(key(KeyCode::Right));
+        drive(&mut rl, &keys);
+
+        assert_eq!(buffer_and_cursor(&rl), ("hello world more", 16));
+    }
+
+    #[test]
+    fn leaving_history_search_and_accepting_in_one_batch_refreshes_the_hint() {
+        let mut rl = seam_engine(Box::<crate::Emacs>::default())
+            .with_hinter(Box::new(crate::DefaultHinter::default()));
+        rl.history
+            .save(HistoryItem::from_command_line("hello world"))
+            .unwrap();
+        drive(&mut rl, &[ch('h'), ch('e'), ch('l')]);
+        drive(&mut rl, &[ctrl('r')]);
+
+        // Another session adds a match while the search prompt is on screen.
+        rl.history
+            .save(HistoryItem::from_command_line("help me"))
+            .unwrap();
+        drive(&mut rl, &[key(KeyCode::Esc), key(KeyCode::Right)]);
+        assert_eq!(buffer_and_cursor(&rl), ("help me", 7));
     }
 
     // The exit path reprints what follows the cursor. While the hint is drawn
