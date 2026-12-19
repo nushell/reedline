@@ -23,9 +23,15 @@ env:
 # Each check sits on the axis it depends on: formatting, spelling and the lock
 # file are checked once; lints and docs once per feature; the test suite with
 # no features and with all of them.
+#
+# The first attempt runs on IncrediBuild, a re-run on GitHub's own runners, and so
+# does a fork's own CI. If IncrediBuild is down, cancel the run and re-run it.
+#
+# The cache keys carry the kind of runner: the two differ in Ubuntu version, and
+# build scripts cached on the newer one may not find their glibc on the older.
 jobs:
   lint:
-    runs-on: ubuntu-latest
+    runs-on: &linux ${{ github.repository_owner == 'nushell' && github.run_attempt == 1 && 'incredibuild-ubuntu-2204' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -34,6 +40,7 @@ jobs:
 
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
+          cache-key: ${{ runner.environment }}
           components: clippy, rustfmt
           target: x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc, aarch64-apple-darwin
 
@@ -57,12 +64,13 @@ jobs:
           --features bashisms,external_printer,system_clipboard --all-targets -- -D warnings
 
   features:
-    runs-on: ubuntu-latest
+    runs-on: *linux
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
+          cache-key: ${{ runner.environment }}
           components: clippy
 
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
@@ -98,13 +106,13 @@ jobs:
             flags: ""
           - name: all features
             flags: --all-features
-    runs-on: ubuntu-latest
+    runs-on: *linux
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
-          cache-key: ${{ matrix.name }}
+          cache-key: ${{ matrix.name }}-${{ runner.environment }}
 
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
@@ -127,12 +135,13 @@ jobs:
   # Feature combinations stay on Linux; here every feature at once is linted
   # and tested where the cfg(windows) and macOS terminal code actually runs.
   windows:
-    runs-on: windows-latest
+    runs-on: ${{ github.repository_owner == 'nushell' && github.run_attempt == 1 && 'incredibuild-windows-2022' || 'windows-latest' }}
     steps: &platform-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
+          cache-key: ${{ runner.environment }}
           components: clippy
 
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
@@ -148,22 +157,23 @@ jobs:
       - name: Doctests
         run: cargo test --locked --doc --all-features
 
-  # Informational, since GitHub is short on macOS runners: a job can wait for
-  # hours or be dropped without one, so ci-ok does not wait on this.
+  # Informational, since macOS runners are the scarcest: on GitHub's a job can
+  # wait for hours or be dropped, so ci-ok does not wait on this.
   macos:
-    runs-on: macos-latest
+    runs-on: ${{ github.repository_owner == 'nushell' && github.run_attempt == 1 && 'incredibuild-macos-latest' || 'macos-latest' }}
     steps: *platform-steps
 
   # Guards the `rust-version` claim in Cargo.toml, compiling the library as a
   # consumer on the MSRV would. Kept as a CI job instead of a rust-toolchain.toml
   # on purpose; everything else floats on stable.
   msrv:
-    runs-on: ubuntu-latest
+    runs-on: *linux
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
+          cache-key: ${{ runner.environment }}
           toolchain: "1.95"
 
       - name: Check the library builds on the MSRV
@@ -174,13 +184,15 @@ jobs:
   # breaking change is often intended, so ci-ok does not wait on this.
   semver:
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: *linux
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache-key: ${{ runner.environment }}
 
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
