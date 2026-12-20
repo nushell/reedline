@@ -74,7 +74,7 @@ pub(super) fn console() -> Option<crossterm_winapi::ConsoleMode> {
 
 #[cfg(windows)]
 impl TtyModeGuard {
-    pub fn save() -> Option<Self> {
+    pub(crate) fn save() -> Option<Self> {
         let console = console()?;
         let mode = console.mode().ok()?;
         Some(Self { console, mode })
