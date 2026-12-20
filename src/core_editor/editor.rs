@@ -38,10 +38,10 @@ const ANY_PAIRS: &[(char, char)] = &[
 pub(super) const BRACKET_PAIRS: &[(char, char)] = ANY_PAIRS.split_at(4).0;
 const QUOTE_PAIRS: &[(char, char)] = ANY_PAIRS.split_at(4).1;
 
-/// Stateful editor executing changes to the underlying [`LineBuffer`]
+/// The line being edited: its text, the cursor and any selection
 ///
-/// In comparison to the state-less [`LineBuffer`] the [`Editor`] keeps track of
-/// the undo/redo history and has facilities for cut/copy/yank/paste
+/// The [`Editor`] also keeps the undo/redo history and has facilities for
+/// cut/copy/yank/paste
 pub struct Editor {
     line_buffer: LineBuffer,
     cut_buffer: Box<dyn Clipboard>,
