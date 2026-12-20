@@ -160,9 +160,6 @@ impl Editor {
             EditCommand::MoveBigWordRightStart { select } => {
                 self.move_big_word_right_start(*select)
             }
-            // Deprecated alias: the same word-end target as `MoveWordRight` (#766).
-            #[allow(deprecated)]
-            EditCommand::MoveWordRightEnd { select } => self.move_word_right(*select),
             EditCommand::MoveBigWordRightEnd { select } => self.move_big_word_right_end(*select),
             EditCommand::Move(t) => {
                 let head = self.resolve_head(*t);
@@ -3441,11 +3438,10 @@ mod test {
         #[case] big: bool,
         #[case] expected: usize,
     ) {
-        #[allow(deprecated)] // `MoveWordRightEnd` keeps working until it is removed
         let command = if big {
             EditCommand::MoveBigWordRightEnd { select: false }
         } else {
-            EditCommand::MoveWordRightEnd { select: false }
+            EditCommand::MoveWordRight { select: false }
         };
         let mut editor = vi_editor("this is some/cmd", mode);
         editor.run_edit_command(&EditCommand::MoveToPosition {
@@ -3457,13 +3453,12 @@ mod test {
     }
 
     #[test]
-    #[allow(deprecated)]
-    fn visual_move_word_right_end_select_covers_last_grapheme() {
+    fn visual_move_word_right_select_covers_last_grapheme() {
         // #9: a selecting word-end motion must cover the word's last grapheme
         // (inclusive block geometry), not stop one grapheme short.
         let mut editor = vi_editor("foo bar", PromptViMode::Visual);
         editor.run_edit_command(&EditCommand::MoveToStart { select: false });
-        editor.run_edit_command(&EditCommand::MoveWordRightEnd { select: true });
+        editor.run_edit_command(&EditCommand::MoveWordRight { select: true });
         assert_eq!(selected_text(&editor), "foo");
     }
 
@@ -7114,7 +7109,6 @@ mod test {
     /// across a sweep of positions — catching the position-dependent skips that
     /// the hand-picked single-position tests above missed.
     #[test]
-    #[allow(deprecated)] // still pins `MoveWordRightEnd` until it is removed
     fn word_commands_match_legacy_spec_at_every_position() {
         let buffers = [
             "foo bar baz",
@@ -7159,10 +7153,6 @@ mod test {
                     }),
                     (EditCommand::MoveBigWordRightStart { select: false }, |lb| {
                         wb(lb, WordKind::LongWord, WordEdge::Start, true)
-                    }),
-                    // the same target as MoveWordRight, see #766
-                    (EditCommand::MoveWordRightEnd { select: false }, |lb| {
-                        wb(lb, WordKind::Unicode, WordEdge::End, true)
                     }),
                     (EditCommand::MoveBigWordRightEnd { select: false }, |lb| {
                         wb(lb, WordKind::LongWord, WordEdge::End, true)

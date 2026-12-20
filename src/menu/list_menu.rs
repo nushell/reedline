@@ -896,23 +896,6 @@ mod tests {
         }
     }
 
-    /// The deprecated defaults answer from `paged_completions`, so a completer
-    /// overriding only that still serves callers on the old methods.
-    #[test]
-    #[allow(deprecated)]
-    fn deprecated_paging_defaults_follow_paged_completions() {
-        let mut completer = FakeCompleter {
-            completions: vec!["a".into(), "b".into(), "c".into()],
-        };
-
-        assert_eq!(completer.total_completions("", 0), 3);
-        let page = completer.partial_complete("", 0, 1, 1);
-        assert_eq!(
-            page.iter().map(|s| s.value.as_str()).collect::<Vec<_>>(),
-            ["b"]
-        );
-    }
-
     fn setup_menu(
         menu: &mut ListMenu,
         editor: &mut Editor,
