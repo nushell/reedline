@@ -17,7 +17,10 @@ pub(crate) struct HistoryCursor {
 }
 
 impl HistoryCursor {
-    pub(crate) fn new(query: HistoryNavigationQuery, session: Option<HistorySessionId>) -> HistoryCursor {
+    pub(crate) fn new(
+        query: HistoryNavigationQuery,
+        session: Option<HistorySessionId>,
+    ) -> HistoryCursor {
         HistoryCursor {
             query,
             current: None,
