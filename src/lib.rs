@@ -256,7 +256,7 @@
 #![warn(missing_docs)]
 // #![deny(warnings)]
 mod core_editor;
-pub use core_editor::{Editor, LineBuffer};
+pub use core_editor::Editor;
 
 mod auto_pairs;
 pub use auto_pairs::{AutoPairAction, AutoPairContext, AutoPairs};
@@ -291,8 +291,8 @@ mod history;
 pub use history::SqliteBackedHistory;
 pub use history::{
     CommandLineSearch, FileBackedHistory, History, HistoryItem, HistoryItemExtraInfo,
-    HistoryItemId, HistoryNavigationQuery, HistorySessionId, HistoryTimestamp, IgnoreAllExtraInfo,
-    JsonFilterValue, SearchDirection, SearchFilter, SearchQuery, HISTORY_SIZE,
+    HistoryItemId, HistorySessionId, HistoryTimestamp, IgnoreAllExtraInfo, JsonFilterValue,
+    SearchDirection, SearchFilter, SearchQuery, HISTORY_SIZE,
 };
 
 mod prompt;

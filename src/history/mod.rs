@@ -7,9 +7,9 @@ mod sqlite_backed;
 #[cfg(feature = "_sqlite")]
 pub use sqlite_backed::SqliteBackedHistory;
 
+pub(crate) use base::HistoryNavigationQuery;
 pub use base::{
-    CommandLineSearch, History, HistoryNavigationQuery, JsonFilterValue, SearchDirection,
-    SearchFilter, SearchQuery,
+    CommandLineSearch, History, JsonFilterValue, SearchDirection, SearchFilter, SearchQuery,
 };
 pub use cursor::HistoryCursor;
 pub use item::{
