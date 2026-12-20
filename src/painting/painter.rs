@@ -139,7 +139,7 @@ fn skip_buffer_lines_range(string: &str, skip: usize, offset: Option<usize>) -> 
 /// sequences onto the real terminal: crossterm writes straight to the file
 /// descriptor, which bypasses libtest's output capture. A capturing test
 /// writer records what a terminal would receive, line breaks as `\r\n`.
-pub struct W {
+pub(crate) struct W {
     output: Output,
     /// Whether the last byte written was a `\r`, so a `\n` opening the next
     /// write is known to be the second half of a `\r\n`.
@@ -461,14 +461,14 @@ impl PainterSuspendedState {
 
 /// Screen bounds of the right prompt when it is visible.
 #[derive(Debug, Clone, Copy)]
-pub struct RightPromptBounds {
+pub(crate) struct RightPromptBounds {
     pub row: u16,
     pub start_col: u16,
     pub end_col: u16,
 }
 
 #[derive(Debug, Clone)]
-pub struct RenderSnapshot {
+pub(crate) struct RenderSnapshot {
     pub screen_width: u16,
     pub screen_height: u16,
     pub prompt_start_row: u16,

@@ -3,7 +3,7 @@ pub(crate) mod editor_job;
 pub(crate) mod input;
 pub(crate) mod kitty;
 pub(crate) mod raw_mode;
-pub mod semantic_prompt;
+pub(crate) mod semantic_prompt;
 pub(crate) mod tty_mode;
 
 /// Return if the terminal supports the kitty keyboard enhancement protocol

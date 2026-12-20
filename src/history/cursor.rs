@@ -9,7 +9,7 @@ use crate::Result;
 
 /// Interface of a stateful navigation via [`HistoryNavigationQuery`].
 #[derive(Debug)]
-pub struct HistoryCursor {
+pub(crate) struct HistoryCursor {
     query: HistoryNavigationQuery,
     current: Option<HistoryItem>,
     skip_dupes: bool,
@@ -17,7 +17,7 @@ pub struct HistoryCursor {
 }
 
 impl HistoryCursor {
-    pub fn new(query: HistoryNavigationQuery, session: Option<HistorySessionId>) -> HistoryCursor {
+    pub(crate) fn new(query: HistoryNavigationQuery, session: Option<HistorySessionId>) -> HistoryCursor {
         HistoryCursor {
             query,
             current: None,
@@ -28,20 +28,20 @@ impl HistoryCursor {
 
     /// This moves the cursor backwards respecting the navigation query that is set
     /// - Results in a no-op if the cursor is at the initial point
-    pub fn back(&mut self, history: &dyn History) -> Result<()> {
+    pub(crate) fn back(&mut self, history: &dyn History) -> Result<()> {
         self.navigate_in_direction(history, SearchDirection::Backward)
     }
 
     /// This moves the cursor forwards respecting the navigation-query that is set
     /// - Results in a no-op if the cursor is at the latest point
-    pub fn forward(&mut self, history: &dyn History) -> Result<()> {
+    pub(crate) fn forward(&mut self, history: &dyn History) -> Result<()> {
         self.navigate_in_direction(history, SearchDirection::Forward)
     }
 
     /// Moves the cursor to the oldest entry the navigation query matches.
     /// Returns whether the cursor moved, so a jump from the oldest entry or
     /// on a history without a match is a no-op.
-    pub fn jump_to_oldest(&mut self, history: &dyn History) -> Result<bool> {
+    pub(crate) fn jump_to_oldest(&mut self, history: &dyn History) -> Result<bool> {
         let mut oldest = history.search(SearchQuery {
             direction: SearchDirection::Forward,
             ..SearchQuery::last_with_search(self.get_query_filter())
@@ -57,7 +57,7 @@ impl HistoryCursor {
     }
 
     /// Moves the cursor past the newest entry, where the navigation started.
-    pub fn past_newest(&mut self) {
+    pub(crate) fn past_newest(&mut self) {
         self.current = None;
     }
 
@@ -114,12 +114,12 @@ impl HistoryCursor {
     }
 
     /// Returns the string (if present) at the cursor
-    pub fn string_at_cursor(&self) -> Option<String> {
+    pub(crate) fn string_at_cursor(&self) -> Option<String> {
         self.current.as_ref().map(|e| e.command_line.to_string())
     }
 
     /// Poll the current [`HistoryNavigationQuery`] mode
-    pub fn get_navigation(&self) -> HistoryNavigationQuery {
+    pub(crate) fn get_navigation(&self) -> HistoryNavigationQuery {
         self.query.clone()
     }
 }

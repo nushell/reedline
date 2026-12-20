@@ -4,14 +4,14 @@ use crate::{edit_mode::vi::ViMode, EditCommand, ReedlineEvent, Vi};
 use std::iter::Peekable;
 
 #[derive(Debug, Clone)]
-pub enum ReedlineOption {
+pub(super) enum ReedlineOption {
     Event(ReedlineEvent),
     Edit(EditCommand),
     Incomplete,
 }
 
 impl ReedlineOption {
-    pub fn into_reedline_event(self) -> Option<ReedlineEvent> {
+    pub(super) fn into_reedline_event(self) -> Option<ReedlineEvent> {
         match self {
             ReedlineOption::Event(event) => Some(event),
             ReedlineOption::Edit(edit) => Some(ReedlineEvent::Edit(vec![edit])),
@@ -21,7 +21,7 @@ impl ReedlineOption {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum ParseResult<T> {
+pub(super) enum ParseResult<T> {
     Valid(T),
     Incomplete,
     Invalid,
@@ -39,7 +39,7 @@ impl<T> ParseResult<T> {
 
 /// The register a `"x` prefix names for the command after it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Register {
+pub(super) enum Register {
     /// No prefix: the cut buffer, vim's unnamed register.
     Unnamed,
     /// `"+` or `"*`: the system clipboard.
@@ -59,7 +59,7 @@ pub enum Register {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct ParsedViSequence {
+pub(super) struct ParsedViSequence {
     multiplier: Option<usize>,
     register: ParseResult<Register>,
     command: Option<Command>,
@@ -68,11 +68,11 @@ pub struct ParsedViSequence {
 }
 
 impl ParsedViSequence {
-    pub fn is_valid(&self) -> bool {
+    pub(super) fn is_valid(&self) -> bool {
         !self.motion.is_invalid() && !self.register.is_invalid()
     }
 
-    pub fn is_complete(&self, mode: ViMode) -> bool {
+    pub(super) fn is_complete(&self, mode: ViMode) -> bool {
         assert!(mode == ViMode::Normal || mode == ViMode::Visual);
         if self.register == ParseResult::Incomplete {
             return false;
@@ -133,7 +133,7 @@ impl ParsedViSequence {
         }
     }
 
-    pub fn changes_mode(&self, mode: ViMode) -> Option<ViMode> {
+    pub(super) fn changes_mode(&self, mode: ViMode) -> Option<ViMode> {
         if self.is_dropped() {
             return None;
         }
@@ -242,7 +242,7 @@ impl ParsedViSequence {
         self.apply_register(self.apply_multiplier(raw_events))
     }
 
-    pub fn to_reedline_event(&self, vi_state: &mut Vi) -> ReedlineEvent {
+    pub(super) fn to_reedline_event(&self, vi_state: &mut Vi) -> ReedlineEvent {
         if self.is_dropped() {
             return ReedlineEvent::None;
         }
@@ -340,7 +340,7 @@ fn on_system_clipboard(event: ReedlineEvent) -> ReedlineEvent {
     }
 }
 
-pub fn parse<'iter, I>(mode: ViMode, input: &mut Peekable<I>) -> ParsedViSequence
+pub(super) fn parse<'iter, I>(mode: ViMode, input: &mut Peekable<I>) -> ParsedViSequence
 where
     I: Iterator<Item = &'iter char>,
 {

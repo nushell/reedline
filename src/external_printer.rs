@@ -11,7 +11,7 @@ use std::{
     sync::mpsc::{sync_channel, Receiver, SendError, SyncSender},
 };
 
-pub const EXTERNAL_PRINTER_DEFAULT_CAPACITY: usize = 20;
+pub(crate) const EXTERNAL_PRINTER_DEFAULT_CAPACITY: usize = 20;
 
 /// An ExternalPrinter allows to print messages of text while editing a line.
 /// The message is printed as a new line, the line-edit will continue below the

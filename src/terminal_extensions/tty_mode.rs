@@ -34,7 +34,7 @@ pub(super) fn tty() -> Option<std::os::fd::OwnedFd> {
 
 #[cfg(unix)]
 impl TtyModeGuard {
-    pub fn save() -> Option<Self> {
+    pub(crate) fn save() -> Option<Self> {
         let tty = tty()?;
         let termios = rustix::termios::tcgetattr(&tty).ok()?;
         Some(Self { tty, termios })

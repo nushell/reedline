@@ -11,7 +11,7 @@ pub use base::{
     CommandLineSearch, History, HistoryNavigationQuery, JsonFilterValue, SearchDirection,
     SearchFilter, SearchQuery,
 };
-pub use cursor::HistoryCursor;
+pub(crate) use cursor::HistoryCursor;
 pub use item::{
     HistoryItem, HistoryItemExtraInfo, HistoryItemId, HistorySessionId, HistoryTimestamp,
     IgnoreAllExtraInfo,
