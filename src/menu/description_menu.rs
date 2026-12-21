@@ -296,7 +296,7 @@ impl DescriptionMenu {
     ) -> String {
         let display_value = suggestion.display_value();
         if use_ansi_coloring {
-            if index == self.index() {
+            if self.settings.selection_shown && index == self.index() {
                 format!(
                     "{}{}{}{:>empty$}{}",
                     self.settings.color.selected_text_style.prefix(),
@@ -320,7 +320,7 @@ impl DescriptionMenu {
         } else {
             // If no ansi coloring is found, then the selection word is
             // the line in uppercase
-            let (marker, empty_space) = if index == self.index() {
+            let (marker, empty_space) = if self.settings.selection_shown && index == self.index() {
                 (">", empty_space.saturating_sub(1))
             } else {
                 ("", empty_space)
@@ -335,7 +335,7 @@ impl DescriptionMenu {
                 empty = empty_space,
             );
 
-            if index == self.index() {
+            if self.settings.selection_shown && index == self.index() {
                 line.to_uppercase()
             } else {
                 line
@@ -413,6 +413,10 @@ impl Menu for DescriptionMenu {
     /// Menu settings
     fn settings(&self) -> &MenuSettings {
         &self.settings
+    }
+
+    fn set_selection_shown(&mut self, shown: bool) {
+        self.settings.selection_shown = shown;
     }
 
     /// Deactivates context menu

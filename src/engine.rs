@@ -215,6 +215,9 @@ pub struct Reedline {
     deferred_menu_completion: Option<DeferredMenuCompletion>,
     // The line before the open menu changed it, for `MenuCancel`
     menu_origin: Option<MenuOrigin>,
+    // Whether the user moved to an entry since the open menu last refiltered.
+    // Until then a menu built `with_preselect(false)` has nothing chosen.
+    menu_navigated: bool,
 
     // Optional host hook that intercepts a lone `PasteSystem` paste
     // (see `crate::PasteInterceptor`). `PasteSystem` only exists under
@@ -637,6 +640,7 @@ impl Reedline {
             persistent_menus: false,
             deferred_menu_completion: None,
             menu_origin: None,
+            menu_navigated: false,
             #[cfg(feature = "system_clipboard")]
             paste_interceptor: None,
             paste_burst: None,
@@ -1726,12 +1730,37 @@ impl Reedline {
         if accept_lone_value {
             // With a menu active this replaces in the buffer and deactivates, rather than
             // submitting the line.
-            self.handle_editor_event(prompt, ReedlineEvent::Enter)?;
+            self.accept_lone_value(prompt)?;
         }
 
         // One paint for every outcome, since painting the menu and then the accepted or
         // extended line would flicker on each completion.
         self.repaint(prompt)
+    }
+
+    /// Accept the active menu's lone suggestion, through the `Enter` that replaces it in
+    /// the buffer and closes the menu. A lone suggestion counts as chosen, so a menu
+    /// built `with_preselect(false)` takes it too instead of submitting the line.
+    fn accept_lone_value(&mut self, prompt: &dyn Prompt) -> io::Result<EventStatus> {
+        self.menu_navigated = true;
+        self.handle_editor_event(prompt, ReedlineEvent::Enter)
+    }
+
+    /// Let the open menu draw its selection only once an entry is chosen. Called
+    /// before each paint.
+    fn sync_menu_selection(&mut self) {
+        let navigated = self.menu_navigated;
+        if let Some(menu) = self.menus.iter_mut().find(|menu| menu.is_active()) {
+            let shown = navigated || menu.settings().preselects();
+            menu.set_selection_shown(shown);
+        }
+    }
+
+    /// Whether the active menu at `index` has no entry chosen: built
+    /// `with_preselect(false)`, and the user has not moved to one since it last
+    /// refiltered.
+    fn menu_choice_pending(&self, index: usize) -> bool {
+        !self.menus[index].settings().preselects() && !self.menu_navigated
     }
 
     /// The completion an opening menu applies to the line: a lone suggestion is accepted
@@ -2155,15 +2184,31 @@ impl Reedline {
         prompt: &dyn Prompt,
         event: ReedlineEvent,
     ) -> io::Result<EventStatus> {
+        // Moving through an open menu chooses an entry; `MenuNext` decides for
+        // itself, as from nothing chosen it moves to the first entry.
+        if matches!(
+            event,
+            ReedlineEvent::MenuPrevious
+                | ReedlineEvent::MenuUp
+                | ReedlineEvent::MenuDown
+                | ReedlineEvent::MenuLeft
+                | ReedlineEvent::MenuRight
+                | ReedlineEvent::MenuPageNext
+                | ReedlineEvent::MenuPagePrevious
+        ) && self.active_menu().is_some()
+        {
+            self.menu_navigated = true;
+        }
         match event {
             ReedlineEvent::Menu(name) => {
                 if self.active_menu().is_none() {
                     if let Some(index) = self.menus.iter().position(|menu| menu.name() == name) {
                         self.menu_origin = Some(MenuOrigin::of(&self.editor));
+                        self.menu_navigated = false;
                         self.menus[index].menu_event(MenuEvent::Activate(self.quick_completions));
 
                         if self.decide_menu_completion(index, false) {
-                            return self.handle_editor_event(prompt, ReedlineEvent::Enter);
+                            return self.accept_lone_value(prompt);
                         }
 
                         // A final answer already had its say above, so only a
@@ -2191,9 +2236,14 @@ impl Reedline {
                 // span belongs to another line, so accepting one would close
                 // the menu over a completion that never happened. Declining
                 // leaves the key to reach the line instead of appearing dead.
+                // A menu built `with_preselect(false)` declines too while the
+                // user has not moved to an entry, so Enter submits the line.
+                let navigated = self.menu_navigated;
                 match self.menus.iter_mut().find(|menu| menu.is_active()) {
                     Some(menu)
-                        if !menu.get_values().is_empty() && !menu.results_are_provisional() =>
+                        if !menu.get_values().is_empty()
+                            && !menu.results_are_provisional()
+                            && (navigated || menu.settings().preselects()) =>
                     {
                         menu.replace_in_buffer(&mut self.editor);
                         menu.menu_event(MenuEvent::Deactivate);
@@ -2232,10 +2282,16 @@ impl Reedline {
                         && menu.can_quick_complete()
                         && !menu.results_are_provisional()
                     {
-                        self.handle_editor_event(prompt, ReedlineEvent::Enter)
+                        self.accept_lone_value(prompt)
                     } else {
                         self.partially_complete(index, self.quick_completions);
-                        self.menus[index].menu_event(MenuEvent::NextElement);
+                        // With nothing chosen yet, the first entry is the next one: it
+                        // is already where the selection rests, and only becomes chosen.
+                        if self.menu_choice_pending(index) {
+                            self.menu_navigated = true;
+                        } else {
+                            self.menus[index].menu_event(MenuEvent::NextElement);
+                        }
                         Ok(EventStatus::Handled)
                     }
                 } else {
@@ -2458,8 +2514,10 @@ impl Reedline {
                         return Ok(EventStatus::Inapplicable);
                     }
                     // What the user typed with a menu open is theirs, which a cancel
-                    // keeps.
+                    // keeps. The menu refilters on it, so an entry chosen before is
+                    // no longer the one under the selection.
                     self.menu_origin = Some(MenuOrigin::of(&self.editor));
+                    self.menu_navigated = false;
                     let menu = &mut self.menus[index];
                     if quick_complete {
                         menu.menu_event(MenuEvent::Edit(self.quick_completions));
@@ -2470,7 +2528,7 @@ impl Reedline {
                         );
                         if let Some(&EditCommand::Complete) = commands.first() {
                             if menu.get_values().len() == 1 {
-                                return self.handle_editor_event(prompt, ReedlineEvent::Enter);
+                                return self.accept_lone_value(prompt);
                             } else if self.partially_complete(index, self.quick_completions) {
                                 return Ok(EventStatus::Handled);
                             }
@@ -3216,6 +3274,7 @@ impl Reedline {
         if self.painter.catch_up_with_terminal() {
             self.last_render_snapshot = None;
         }
+        self.sync_menu_selection();
         // Repainting
         if self.input_mode == InputMode::HistorySearch {
             self.history_search_paint(prompt)
@@ -9882,6 +9941,88 @@ mod tests {
 
         assert!(matches!(status, EventStatus::Inapplicable));
         assert_eq!(reedline.current_buffer_contents(), "th");
+    }
+
+    /// Engine with a completion menu built `with_preselect(false)` opened over
+    /// "th", holding several values.
+    fn engine_with_unpreselected_menu() -> Reedline {
+        let completer = Box::new(DefaultCompleter::new_with_wordlen(
+            vec![
+                String::from("that"),
+                String::from("this"),
+                String::from("there"),
+            ],
+            1,
+        ));
+        let completion_menu = ReedlineMenu::EngineCompleter(Box::new(
+            ColumnarMenu::default()
+                .with_name("completion_menu")
+                .with_preselect(false),
+        ));
+        let mut reedline = Reedline::create()
+            .with_completer(completer)
+            .with_menu(completion_menu)
+            .with_quick_completions(true);
+
+        reedline.run_edit_commands(&[EditCommand::InsertString(String::from("th"))]);
+        send(
+            &mut reedline,
+            ReedlineEvent::Menu(String::from("completion_menu")),
+        );
+        assert!(menu_is_active(&reedline), "setup");
+        assert!(reedline.menus[0].get_values().len() > 1, "setup");
+        reedline
+    }
+
+    // Enter goes through `MenuAccept`, so declining it submits the line as typed.
+    #[test]
+    fn unpreselected_menu_declines_the_accept_until_an_entry_is_chosen() {
+        let mut reedline = engine_with_unpreselected_menu();
+
+        let status = send(&mut reedline, ReedlineEvent::MenuAccept);
+
+        assert!(matches!(status, EventStatus::Inapplicable));
+        assert_eq!(reedline.current_buffer_contents(), "th");
+    }
+
+    #[test]
+    fn unpreselected_menu_chooses_the_first_entry_on_the_first_menu_next() {
+        let mut reedline = engine_with_unpreselected_menu();
+        let first = reedline.menus[0].get_values()[0].value.clone();
+
+        send(&mut reedline, ReedlineEvent::MenuNext);
+        let status = send(&mut reedline, ReedlineEvent::MenuAccept);
+
+        assert!(matches!(status, EventStatus::Handled));
+        assert_eq!(reedline.current_buffer_contents(), first);
+        assert!(!menu_is_active(&reedline));
+    }
+
+    #[test]
+    fn unpreselected_menu_forgets_the_choice_when_typing_refilters_it() {
+        let mut reedline = engine_with_unpreselected_menu();
+
+        send(&mut reedline, ReedlineEvent::MenuNext);
+        send(
+            &mut reedline,
+            ReedlineEvent::Edit(vec![EditCommand::InsertChar('i')]),
+        );
+        let status = send(&mut reedline, ReedlineEvent::MenuAccept);
+
+        assert!(matches!(status, EventStatus::Inapplicable));
+        assert_eq!(reedline.current_buffer_contents(), "thi");
+    }
+
+    #[test]
+    fn unpreselected_menu_shows_no_selection_until_one_is_chosen() {
+        let mut reedline = engine_with_unpreselected_menu();
+
+        reedline.sync_menu_selection();
+        assert!(!reedline.menus[0].settings().selection_shown);
+
+        send(&mut reedline, ReedlineEvent::MenuNext);
+        reedline.sync_menu_selection();
+        assert!(reedline.menus[0].settings().selection_shown);
     }
 
     /// Nothing to splice, so the keypress is not spent on closing the menu; the

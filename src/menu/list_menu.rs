@@ -270,7 +270,7 @@ impl ListMenu {
 
     /// Text style for menu
     fn text_style(&self, index: usize) -> String {
-        if index == self.index() {
+        if self.settings.selection_shown && index == self.index() {
             self.settings.color.selected_text_style.prefix().to_string()
         } else {
             self.settings.color.text_style.prefix().to_string()
@@ -320,7 +320,7 @@ impl ListMenu {
         let description = self.description_text(description, use_ansi_coloring);
         let value = if use_ansi_coloring {
             format!("{}{}{}", self.text_style(index), line, RESET)
-        } else if index == self.index() {
+        } else if self.settings.selection_shown && index == self.index() {
             format!(">{}", line.to_uppercase())
         } else {
             line.to_string()
@@ -338,6 +338,10 @@ impl Menu for ListMenu {
     /// Menu settings
     fn settings(&self) -> &MenuSettings {
         &self.settings
+    }
+
+    fn set_selection_shown(&mut self, shown: bool) {
+        self.settings.selection_shown = shown;
     }
 
     /// Deactivates context menu

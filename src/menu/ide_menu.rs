@@ -602,7 +602,7 @@ impl IdeMenu {
 
             let suggestion_style = suggestion.style.unwrap_or(self.settings.color.text_style);
 
-            let styled_string = if index == self.index() {
+            let styled_string = if self.settings.selection_shown && index == self.index() {
                 style_suggestion(
                     &string,
                     &match_indices,
@@ -630,7 +630,7 @@ impl IdeMenu {
                 RESET,
                 vertical_border,
             )
-        } else if marker_in_value && index == self.index() {
+        } else if marker_in_value && self.settings.selection_shown && index == self.index() {
             // The marker takes its column from the padding right of the
             // value, or from the value when that already fills the row.
             let value_width = max_string_width.saturating_sub(PLAIN_MARKER.width());
@@ -852,6 +852,10 @@ impl Menu for IdeMenu {
     /// Menu settings
     fn settings(&self) -> &MenuSettings {
         &self.settings
+    }
+
+    fn set_selection_shown(&mut self, shown: bool) {
+        self.settings.selection_shown = shown;
     }
 
     /// Active status

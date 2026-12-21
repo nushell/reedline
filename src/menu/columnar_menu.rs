@@ -418,7 +418,7 @@ impl ColumnarMenu {
 
     /// Handles plain-text formatting.
     fn format_plain(&self, suggestion: &Suggestion, index: usize) -> String {
-        let is_selected = index == self.index();
+        let is_selected = self.settings.selection_shown && index == self.index();
         let terminal_width = self.get_width();
         let display_value = suggestion.display_value();
 
@@ -452,7 +452,7 @@ impl ColumnarMenu {
 
     /// Handles ANSI-colored formatting.
     fn format_ansi(&self, suggestion: &Suggestion, index: usize) -> String {
-        let is_selected = index == self.index();
+        let is_selected = self.settings.selection_shown && index == self.index();
         let terminal_width = self.get_width();
         let display_value = suggestion.display_value();
         let display_width = self.display_width(index);
@@ -624,6 +624,10 @@ impl Menu for ColumnarMenu {
     /// Menu settings
     fn settings(&self) -> &MenuSettings {
         &self.settings
+    }
+
+    fn set_selection_shown(&mut self, shown: bool) {
+        self.settings.selection_shown = shown;
     }
 
     /// Active status
