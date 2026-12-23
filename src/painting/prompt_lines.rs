@@ -47,7 +47,7 @@ impl<'prompt> PromptLines<'prompt> {
     /// Splits the strings before and after the cursor as well as the hint
     /// This vector with the str are used to calculate how many lines are
     /// required to print after the prompt
-    pub fn new(
+    pub(crate) fn new(
         prompt: &'prompt dyn Prompt,
         prompt_mode: PromptEditMode,
         history_indicator: Option<PromptHistorySearch>,

@@ -7,7 +7,7 @@ use crate::{
 
 use super::parser::{ParseResult, ReedlineOption};
 
-pub fn parse_motion<'iter, I>(
+pub(super) fn parse_motion<'iter, I>(
     input: &mut Peekable<I>,
     command_char: Option<char>,
 ) -> ParseResult<Motion>
@@ -140,7 +140,7 @@ where
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Motion {
+pub(super) enum Motion {
     Left,
     Right,
     Up,
@@ -248,7 +248,7 @@ impl Motion {
         }
     }
 
-    pub fn to_reedline(&self, vi_state: &mut Vi) -> Vec<ReedlineOption> {
+    pub(super) fn to_reedline(&self, vi_state: &mut Vi) -> Vec<ReedlineOption> {
         let select_mode = vi_state.mode == ViMode::Visual;
         match self {
             // In visual the four direction keys only extend. A hint accepted

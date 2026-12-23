@@ -254,6 +254,7 @@
 //!
 #![warn(rustdoc::missing_crate_level_docs)]
 #![warn(missing_docs)]
+#![warn(unreachable_pub)]
 // #![deny(warnings)]
 mod core_editor;
 pub use core_editor::Editor;

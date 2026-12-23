@@ -3,7 +3,7 @@ use crate::Granularity;
 /// Defines an interface to interact with a Clipboard for cut and paste.
 ///
 /// Mutable reference requirements are stricter than always necessary, but the currently used system clipboard API demands them for exclusive access.
-pub trait Clipboard: Send {
+pub(crate) trait Clipboard: Send {
     fn set(&mut self, content: &str, mode: Granularity);
 
     fn get(&mut self) -> (String, Granularity);
@@ -21,14 +21,14 @@ pub trait Clipboard: Send {
 
 /// Simple buffer that provides a clipboard only usable within the application/library.
 #[derive(Default)]
-pub struct LocalClipboard {
+pub(super) struct LocalClipboard {
     content: String,
     mode: Granularity,
 }
 
 impl LocalClipboard {
     #[allow(dead_code)]
-    pub fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self::default()
     }
 }
@@ -45,16 +45,16 @@ impl Clipboard for LocalClipboard {
 }
 
 /// Creates a local clipboard
-pub fn get_local_clipboard() -> Box<dyn Clipboard> {
+pub(crate) fn get_local_clipboard() -> Box<dyn Clipboard> {
     Box::new(LocalClipboard::new())
 }
 
 #[cfg(feature = "system_clipboard")]
-pub use system_clipboard::SystemClipboard;
+pub(super) use system_clipboard::SystemClipboard;
 
 /// Creates a handle for the OS clipboard
 #[cfg(feature = "system_clipboard")]
-pub fn get_system_clipboard() -> Box<dyn Clipboard> {
+pub(crate) fn get_system_clipboard() -> Box<dyn Clipboard> {
     SystemClipboard::new().map_or_else(
         |_e| Box::new(LocalClipboard::new()) as Box<dyn Clipboard>,
         |cb| Box::new(cb),
@@ -69,14 +69,14 @@ mod system_clipboard {
     /// Wrapper around [`arboard`](https://docs.rs/arboard) crate
     ///
     /// Requires that the feature `system_clipboard` is enabled
-    pub struct SystemClipboard {
+    pub(crate) struct SystemClipboard {
         cb: Arboard,
         local_copy: String,
         mode: Granularity,
     }
 
     impl SystemClipboard {
-        pub fn new() -> Result<Self, arboard::Error> {
+        pub(crate) fn new() -> Result<Self, arboard::Error> {
             Ok(SystemClipboard {
                 cb: Arboard::new()?,
                 local_copy: String::new(),

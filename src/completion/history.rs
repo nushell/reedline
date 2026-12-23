@@ -39,7 +39,7 @@ impl Completer for HistoryCompleter<'_> {
 }
 
 impl<'menu> HistoryCompleter<'menu> {
-    pub fn new(history: &'menu dyn History) -> Self {
+    pub(crate) fn new(history: &'menu dyn History) -> Self {
         Self(history)
     }
 

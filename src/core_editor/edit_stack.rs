@@ -1,5 +1,5 @@
 #[derive(Debug, PartialEq, Eq)]
-pub struct EditStack<T> {
+pub(super) struct EditStack<T> {
     /// States before the current one, oldest first.
     undo: Vec<T>,
     /// The state currently pointed at. Always exists, so no index bounds to check.
@@ -9,7 +9,7 @@ pub struct EditStack<T> {
 }
 
 impl<T> EditStack<T> {
-    pub fn new() -> Self
+    pub(super) fn new() -> Self
     where
         T: Default,
     {
