@@ -429,7 +429,7 @@ fn no_answer() -> std::io::Error {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct PainterSuspendedState {
+pub(crate) struct PainterSuspendedState {
     previous_prompt_rows_range: RangeInclusive<u16>,
     /// Whether the prompt reached the last row of the screen it was captured on.
     /// Recorded here rather than tested at re-use, since by then the screen may have
