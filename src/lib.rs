@@ -357,4 +357,6 @@ pub use utils::{
 // Reexport the key types to be independent from an explicit crossterm dependency.
 pub use crossterm::event::{KeyCode, KeyModifiers};
 pub use external_printer::{ExternalOutput, ExternalPrinter};
-pub use nu_ansi_term::Color;
+// Both appear in public signatures; reexported so a host needs no `nu-ansi-term`
+// dependency of the matching version to name them.
+pub use nu_ansi_term::{Color, Style};
