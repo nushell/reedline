@@ -4574,6 +4574,72 @@ mod test {
         }
     }
 
+    /// Counted vi cuts typed as key events, on the plain cut buffer.
+    mod typed_counted_cut {
+        use super::*;
+        use crate::{EditMode, ReedlineEvent, ReedlineRawEvent, Vi};
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        use pretty_assertions::assert_eq;
+
+        fn run(editor: &mut Editor, event: ReedlineEvent) {
+            match event {
+                ReedlineEvent::Edit(commands) => commands.iter().for_each(|command| {
+                    editor.run_edit_command(command);
+                }),
+                ReedlineEvent::Multiple(events) => events.into_iter().for_each(|e| run(editor, e)),
+                _ => {}
+            }
+        }
+
+        /// Type `keys` in vi normal mode at the start of `buffer`.
+        fn typed(buffer: &str, keys: &str) -> Editor {
+            let mut editor = vi_editor(buffer, PromptViMode::Normal);
+            editor.move_to_position(0, false);
+            editor.cut_buffer.set("reg", Granularity::CharWise);
+            let mut vi = Vi::default();
+            for code in std::iter::once(KeyCode::Esc).chain(keys.chars().map(KeyCode::Char)) {
+                let modifiers = match code {
+                    KeyCode::Char('A'..='Z') => KeyModifiers::SHIFT,
+                    _ => KeyModifiers::NONE,
+                };
+                let key = Event::Key(KeyEvent::new(code, modifiers));
+                let event = vi.parse_event(ReedlineRawEvent::try_from(key).unwrap());
+                editor.sync_edit_mode(vi.edit_mode());
+                run(&mut editor, event);
+                editor.set_edit_mode(vi.edit_mode());
+            }
+            editor
+        }
+
+        #[rstest]
+        #[case::chars("abcdef", "3x", "abc", "def")]
+        #[case::chars_to_the_left("abcdef", "$3X", "cde", "abf")]
+        #[case::words("one two three four", "3dw", "one two three ", "four")]
+        #[case::text_objects("one two three", "2daw", "one two ", "three")]
+        #[case::a_change("one two three", "2cw", "one two", " three")]
+        #[case::dot_cuts_the_count_again("a b c d e", "2dw.", "c d ", "e")]
+        #[case::undo_takes_back_one_piece("a b c d", "3dwu", "a b c ", "c d")]
+        #[case::nothing_to_cut("abc", "3X", "reg", "abc")]
+        fn the_cut_buffer_holds_all_of_it(
+            #[case] buffer: &str,
+            #[case] keys: &str,
+            #[case] cut: &str,
+            #[case] rest: &str,
+        ) {
+            let mut editor = typed(buffer, keys);
+
+            assert_eq!(editor.cut_buffer.get().0, cut);
+            assert_eq!(editor.get_buffer(), rest);
+        }
+
+        #[rstest]
+        #[case::words("one two three four", "3dwP")]
+        #[case::lines("a\nb\nc", "2ddP")]
+        fn a_paste_puts_it_back(#[case] buffer: &str, #[case] keys: &str) {
+            assert_eq!(typed(buffer, keys).get_buffer(), buffer);
+        }
+    }
+
     /// [`EditCommand::Repeat`] on the plain cut buffer.
     mod repeat {
         use super::*;
