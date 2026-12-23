@@ -3,7 +3,9 @@ use super::{
 };
 #[cfg(feature = "system_clipboard")]
 use crate::core_editor::get_system_clipboard;
-use crate::core_editor::graphemes::{next_grapheme_boundary, prev_grapheme_boundary};
+use crate::core_editor::graphemes::{
+    ensure_grapheme_boundary_prev, next_grapheme_boundary, prev_grapheme_boundary,
+};
 use crate::core_editor::resolve::resolve_selection;
 use crate::core_editor::{commit, line, operator_span, resolve_motion, RestPolicy};
 use crate::enums::{
@@ -36,10 +38,10 @@ const ANY_PAIRS: &[(char, char)] = &[
 pub(super) const BRACKET_PAIRS: &[(char, char)] = ANY_PAIRS.split_at(4).0;
 const QUOTE_PAIRS: &[(char, char)] = ANY_PAIRS.split_at(4).1;
 
-/// Stateful editor executing changes to the underlying [`LineBuffer`]
+/// The line being edited: its text, the cursor and any selection
 ///
-/// In comparison to the state-less [`LineBuffer`] the [`Editor`] keeps track of
-/// the undo/redo history and has facilities for cut/copy/yank/paste
+/// The [`Editor`] also keeps the undo/redo history and has facilities for
+/// cut/copy/yank/paste
 pub struct Editor {
     line_buffer: LineBuffer,
     cut_buffer: Box<dyn Clipboard>,
@@ -109,7 +111,7 @@ impl Default for Editor {
 
 impl Editor {
     /// Get the current [`LineBuffer`]
-    pub const fn line_buffer(&self) -> &LineBuffer {
+    pub(crate) const fn line_buffer(&self) -> &LineBuffer {
         &self.line_buffer
     }
 
@@ -592,8 +594,9 @@ impl Editor {
     fn update_selection_anchor(&mut self, select: bool) {
         if select {
             if self.line_buffer.selection_anchor().is_none() {
+                let head = self.line_buffer.cursor().head();
                 self.line_buffer
-                    .set_selection_anchor(Some(self.insertion_point()));
+                    .set_cursor(Cursor::new(self.insertion_point(), head));
             }
         } else {
             self.clear_selection();
@@ -664,7 +667,14 @@ impl Editor {
     /// so selections get the inclusive anchor-flip.
     #[cfg(test)]
     fn move_to_position(&mut self, position: usize, select: bool) {
-        self.line_buffer.move_head(position, select);
+        // Extending from a point plants the anchor at the old head, which is
+        // what opens the selection.
+        let cursor = if select {
+            self.line_buffer.cursor().move_head(position)
+        } else {
+            Cursor::point(position)
+        };
+        self.line_buffer.set_cursor(cursor);
     }
 
     /// Resolve a motion target to the byte the caret should land on.
@@ -833,13 +843,13 @@ impl Editor {
         }
     }
 
-    /// Get the text of the current [`LineBuffer`]
+    /// Get the text of the buffer
     pub fn get_buffer(&self) -> &str {
         self.line_buffer.get_buffer()
     }
 
     /// Edit the [`LineBuffer`] in an undo-safe manner.
-    pub fn edit_buffer<F>(&mut self, func: F, undo_behavior: UndoBehavior)
+    pub(crate) fn edit_buffer<F>(&mut self, func: F, undo_behavior: UndoBehavior)
     where
         F: FnOnce(&mut LineBuffer),
     {
@@ -847,9 +857,9 @@ impl Editor {
         func(&mut self.line_buffer);
     }
 
-    /// Set the text of the current [`LineBuffer`] given the specified [`UndoBehavior`]
-    /// Insertion point update to the end of the buffer.
-    pub(crate) fn set_buffer(&mut self, buffer: String, undo_behavior: UndoBehavior) {
+    /// Replace the text of the buffer and put the cursor at its end, with the
+    /// given [`UndoBehavior`].
+    pub fn set_buffer(&mut self, buffer: String, undo_behavior: UndoBehavior) {
         self.line_buffer.set_buffer(buffer);
         // History navigation replaces the buffer outside the command path, so
         // normalize the cursor here too (e.g. Vi normal must not sit past the end).
@@ -857,7 +867,18 @@ impl Editor {
         self.update_undo_state(undo_behavior);
     }
 
-    pub(crate) fn insertion_point(&self) -> usize {
+    /// Move the cursor to the byte offset `offset`, dropping any selection.
+    ///
+    /// An offset past the end of the buffer or inside a grapheme moves back to
+    /// the nearest grapheme boundary, and the edit mode may adjust it further:
+    /// a block cursor never rests past the last grapheme of a line.
+    pub fn set_insertion_point(&mut self, offset: usize) {
+        let offset = ensure_grapheme_boundary_prev(self.line_buffer.get_buffer(), offset);
+        self.place(Cursor::point(offset));
+    }
+
+    /// The byte offset of the cursor in the buffer: where an insertion lands.
+    pub fn insertion_point(&self) -> usize {
         // The visible / edit position is policy-dependent: a `Between` (bar)
         // cursor sits at the head; a `Block` cursor sits at the caret (its left
         // edge). This is the one place that distinction lives — motions, edits
@@ -2571,6 +2592,48 @@ mod test {
         assert_eq!(editor.selection_head_cell(), Some((1, 2)));
     }
 
+    // --- set_insertion_point: the cursor setter a host gets ------------------
+
+    #[test]
+    fn set_insertion_point_moves_the_cursor() {
+        let mut editor = editor_with("hello world");
+        editor.set_insertion_point(5);
+        assert_eq!(editor.insertion_point(), 5);
+    }
+
+    #[test]
+    fn set_insertion_point_stops_at_the_end_of_the_buffer() {
+        let mut editor = editor_with("hello");
+        editor.set_insertion_point(42);
+        assert_eq!(editor.insertion_point(), 5);
+    }
+
+    #[test]
+    fn set_insertion_point_moves_back_out_of_a_grapheme() {
+        // The thumbs-up is four bytes, from 1 to 5.
+        let mut editor = editor_with("a\u{1f44d}b");
+        editor.set_insertion_point(3);
+        assert_eq!(editor.insertion_point(), 1);
+        assert!(editor.line_buffer.is_valid());
+    }
+
+    #[test]
+    fn set_insertion_point_drops_a_selection() {
+        let mut editor = editor_with("hello world");
+        editor.run_edit_command(&EditCommand::MoveLeft { select: true });
+        assert!(editor.get_selection().is_some(), "setup");
+        editor.set_insertion_point(2);
+        assert_eq!(editor.get_selection(), None);
+        assert_eq!(editor.insertion_point(), 2);
+    }
+
+    #[test]
+    fn set_insertion_point_keeps_a_block_cursor_on_the_last_grapheme() {
+        let mut editor = vi_editor("hello", PromptViMode::Normal);
+        editor.set_insertion_point(5);
+        assert_eq!(editor.insertion_point(), 4);
+    }
+
     #[test]
     fn head_cell_is_grapheme_wide() {
         let mut editor = vi_editor("a\u{1f44d}b", PromptViMode::Normal);
@@ -4023,14 +4086,9 @@ mod test {
         #[test]
         fn test_cut_selection_system() {
             let mut editor = with_local_system_clipboard(editor_with("This is a test!"), "");
-            // Build the whole-buffer selection head-first: under the unified
-            // Cursor model, anchoring where the head already sits makes an empty
-            // cursor that the next head move would collapse, so move the head to
-            // the start first, then drop the anchor at the end.
-            editor.line_buffer.set_insertion_point(0);
-            editor
-                .line_buffer
-                .set_selection_anchor(Some(editor.line_buffer.len()));
+            // Select the whole buffer backward: anchor at the end, head at the start.
+            let end = editor.line_buffer.len();
+            editor.line_buffer.set_cursor(Cursor::new(end, 0));
             editor.run_edit_command(&EditCommand::CutSelectionSystem);
             assert!(editor.line_buffer.get_buffer().is_empty());
         }
@@ -4038,11 +4096,9 @@ mod test {
         fn test_copypaste_selection_system() {
             let s = "This is a test!";
             let mut editor = with_local_system_clipboard(editor_with(s), "");
-            // Head-first selection build; see `test_cut_selection_system`.
-            editor.line_buffer.set_insertion_point(0);
-            editor
-                .line_buffer
-                .set_selection_anchor(Some(editor.line_buffer.len()));
+            // The whole buffer, selected backward as in `test_cut_selection_system`.
+            let end = editor.line_buffer.len();
+            editor.line_buffer.set_cursor(Cursor::new(end, 0));
             editor.run_edit_command(&EditCommand::CopySelectionSystem);
             editor.run_edit_command(&EditCommand::PasteSystem);
             pretty_assertions::assert_eq!(editor.line_buffer.len(), s.len() * 2);

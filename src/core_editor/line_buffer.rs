@@ -24,7 +24,7 @@ use {
 /// the `line` and `word` modules and the rest policies). Do not drop those
 /// guards on the assumption that the buffer is CR-free.
 #[derive(Debug, PartialEq, Eq, Clone, Default)]
-pub struct LineBuffer {
+pub(crate) struct LineBuffer {
     lines: String,
     /// The cursor as a (possibly empty) range. An empty cursor (anchor == head)
     /// is a plain insertion point; a wider one carries the active selection.
@@ -50,17 +50,6 @@ impl LineBuffer {
     /// Check to see if the line buffer is empty
     pub fn is_empty(&self) -> bool {
         self.lines.is_empty()
-    }
-
-    /// Check if the line buffer is valid utf-8 and the cursor sits on a valid grapheme boundary
-    pub fn is_valid(&self) -> bool {
-        self.lines.is_char_boundary(self.insertion_point())
-            && (self
-                .lines
-                .grapheme_indices(true)
-                .any(|(i, _)| i == self.insertion_point())
-                || self.insertion_point() == self.lines.len())
-            && std::str::from_utf8(self.lines.as_bytes()).is_ok()
     }
 
     #[cfg(test)]
@@ -134,15 +123,6 @@ impl LineBuffer {
         (!self.cursor.is_empty()).then(|| self.cursor.anchor())
     }
 
-    /// Sets the selection anchor without moving the cursor head.
-    pub fn set_selection_anchor(&mut self, anchor: Option<usize>) {
-        let head = self.cursor.head();
-        self.cursor = match anchor {
-            Some(anchor) => Cursor::new(anchor, head),
-            None => Cursor::point(head),
-        };
-    }
-
     /// Clears any active selection. The cursor head is unchanged.
     pub fn clear_selection(&mut self) {
         self.cursor = Cursor::point(self.cursor.head());
@@ -185,23 +165,6 @@ impl LineBuffer {
         }
     }
 
-    /// Moves the cursor head to `pos`. If `select` is true, preserves any
-    /// existing selection anchor (or plants one at the current head if none
-    /// exists). If `select` is false, clears the selection.
-    ///
-    /// ## Unicode safety:
-    /// Not checked, improper use may cause panics in following operations
-    pub fn move_head(&mut self, pos: usize, select: bool) {
-        // `select` on a point uses `move_head`, which plants the anchor at the
-        // old head (the degenerate anchor) and so opens a selection — exactly
-        // the old "plant anchor at insertion_point if none" behavior.
-        self.cursor = if select {
-            self.cursor.move_head(pos)
-        } else {
-            Cursor::point(pos)
-        };
-    }
-
     /// Output the current line in the multiline buffer
     pub fn get_buffer(&self) -> &str {
         &self.lines
@@ -227,16 +190,6 @@ impl LineBuffer {
         self.lines[self.line_start_index()..self.cursor.head()]
             .grapheme_indices(true)
             .count()
-    }
-
-    /// Counts the number of lines in the buffer
-    pub fn num_lines(&self) -> usize {
-        self.lines.split('\n').count()
-    }
-
-    /// Checks to see if the buffer ends with a given character
-    pub fn ends_with(&self, c: char) -> bool {
-        self.lines.ends_with(c)
     }
 
     /// Reset the insertion point to the start of the buffer
@@ -271,19 +224,6 @@ impl LineBuffer {
     /// Move the cursor before the first non whitespace character of the line
     pub fn move_to_line_non_blank_start(&mut self) {
         self.set_head(self.line_non_blank_start_index());
-    }
-
-    /// Move cursor position to the end of the line
-    ///
-    /// Insertion will append to the line.
-    /// Cursor on top of the potential `\n` or `\r` of `\r\n`
-    pub fn move_to_line_end(&mut self) {
-        self.set_head(self.find_current_line_end());
-    }
-
-    /// Set the insertion point *behind* the last character.
-    pub fn move_to_end(&mut self) {
-        self.set_head(self.lines.len());
     }
 
     /// Get the length of the buffer
@@ -733,20 +673,6 @@ impl LineBuffer {
         ))
     }
 
-    /// Moves one line up, preserving the caret's column.
-    pub fn move_line_up(&mut self) {
-        if let Some(target) = self.line_up_target() {
-            self.set_head(target);
-        }
-    }
-
-    /// Moves one line down, preserving the caret's column.
-    pub fn move_line_down(&mut self) {
-        if let Some(target) = self.line_down_target() {
-            self.set_head(target);
-        }
-    }
-
     /// Checks to see if the cursor is on the first line of the buffer
     pub fn is_cursor_at_first_line(&self) -> bool {
         !self.get_buffer()[0..self.insertion_point()].contains('\n')
@@ -777,43 +703,6 @@ impl LineBuffer {
             0..self.insertion_point()
         };
         self.lines[range.clone()].rfind(c).map(|i| i + range.start)
-    }
-
-    /// Moves the insertion point until the next char to the right
-    pub fn move_right_until(&mut self, c: char, current_line: bool) -> usize {
-        if let Some(index) = self.find_char_right(c, current_line) {
-            self.set_head(index);
-        }
-
-        self.cursor.head()
-    }
-
-    /// Moves the insertion point before the next char to the right
-    pub fn move_right_before(&mut self, c: char, current_line: bool) -> usize {
-        if let Some(index) = self.find_char_right(c, current_line) {
-            self.set_head(index);
-            self.set_head(self.grapheme_left_index());
-        }
-
-        self.cursor.head()
-    }
-
-    /// Moves the insertion point until the next char to the left of offset
-    pub fn move_left_until(&mut self, c: char, current_line: bool) -> usize {
-        if let Some(index) = self.find_char_left(c, current_line) {
-            self.set_head(index);
-        }
-
-        self.cursor.head()
-    }
-
-    /// Moves the insertion point before the next char to the left of offset
-    pub fn move_left_before(&mut self, c: char, current_line: bool) -> usize {
-        if let Some(index) = self.find_char_left(c, current_line) {
-            self.set_head(index + c.len_utf8());
-        }
-
-        self.cursor.head()
     }
 
     /// Deletes until first character to the right of offset
@@ -1132,6 +1021,19 @@ mod test {
     use crate::core_editor::word::locate_word;
     use pretty_assertions::assert_eq;
     use rstest::rstest;
+
+    impl LineBuffer {
+        /// Whether the cursor sits on a grapheme boundary of the buffer.
+        pub(crate) fn is_valid(&self) -> bool {
+            self.lines.is_char_boundary(self.insertion_point())
+                && (self
+                    .lines
+                    .grapheme_indices(true)
+                    .any(|(i, _)| i == self.insertion_point())
+                    || self.insertion_point() == self.lines.len())
+                && std::str::from_utf8(self.lines.as_bytes()).is_ok()
+        }
+    }
 
     fn buffer_with(content: &str) -> LineBuffer {
         let mut line_buffer = LineBuffer::new();
@@ -1460,7 +1362,9 @@ mod test {
         let mut line_buffer = buffer_with(input);
         line_buffer.set_insertion_point(in_location);
 
-        line_buffer.move_line_up();
+        if let Some(target) = line_buffer.line_up_target() {
+            line_buffer.set_insertion_point(target);
+        }
 
         let mut expected = buffer_with(input);
         expected.set_insertion_point(out_location);
@@ -1488,7 +1392,9 @@ mod test {
         let mut line_buffer = buffer_with(input);
         line_buffer.set_insertion_point(in_location);
 
-        line_buffer.move_line_down();
+        if let Some(target) = line_buffer.line_down_target() {
+            line_buffer.set_insertion_point(target);
+        }
 
         let mut expected = buffer_with(input);
         expected.set_insertion_point(out_location);
@@ -1536,50 +1442,27 @@ mod test {
     }
 
     #[rstest]
-    #[case("abc def ghi", 0, 'c', true, 2)]
-    #[case("abc def ghi", 0, 'a', true, 0)]
-    #[case("abc def ghi", 0, 'z', true, 0)]
-    #[case("a😇c", 0, 'c', true, 5)]
-    #[case("😇bc", 0, 'c', true, 5)]
-    #[case("abc\ndef", 0, 'f', true, 0)]
-    #[case("abc\ndef", 3, 'f', true, 3)]
-    #[case("abc\ndef", 0, 'f', false, 6)]
-    #[case("abc\ndef", 3, 'f', false, 6)]
-    fn test_move_right_until(
+    #[case("abc def ghi", 0, 'c', true, Some(2))]
+    // The grapheme under the cursor is skipped.
+    #[case("abc def ghi", 0, 'a', true, None)]
+    #[case("abc def ghi", 0, 'z', true, None)]
+    #[case("a😇c", 0, 'c', true, Some(5))]
+    #[case("😇bc", 0, 'c', true, Some(5))]
+    #[case("abc\ndef", 0, 'f', true, None)]
+    #[case("abc\ndef", 3, 'f', true, None)]
+    #[case("abc\ndef", 0, 'f', false, Some(6))]
+    #[case("abc\ndef", 3, 'f', false, Some(6))]
+    fn test_find_char_right(
         #[case] input: &str,
         #[case] position: usize,
         #[case] c: char,
         #[case] current_line: bool,
-        #[case] expected: usize,
+        #[case] expected: Option<usize>,
     ) {
         let mut line_buffer = buffer_with(input);
         line_buffer.set_insertion_point(position);
 
-        line_buffer.move_right_until(c, current_line);
-
-        assert_eq!(line_buffer.insertion_point(), expected);
-        line_buffer.assert_valid();
-    }
-
-    #[rstest]
-    #[case("abc def ghi", 0, 'd', true, 3)]
-    #[case("abc def ghi", 3, 'd', true, 3)]
-    #[case("a😇c", 0, 'c', true, 1)]
-    #[case("😇bc", 0, 'c', true, 4)]
-    fn test_move_right_before(
-        #[case] input: &str,
-        #[case] position: usize,
-        #[case] c: char,
-        #[case] current_line: bool,
-        #[case] expected: usize,
-    ) {
-        let mut line_buffer = buffer_with(input);
-        line_buffer.set_insertion_point(position);
-
-        line_buffer.move_right_before(c, current_line);
-
-        assert_eq!(line_buffer.insertion_point(), expected);
-        line_buffer.assert_valid();
+        assert_eq!(line_buffer.find_char_right(c, current_line), expected);
     }
 
     #[rstest]
@@ -1624,43 +1507,22 @@ mod test {
     }
 
     #[rstest]
-    #[case("abc def ghi", 4, 'c', true, 2)]
-    #[case("abc def ghi", 0, 'a', true, 0)]
-    #[case("abc def ghi", 6, 'a', true, 0)]
-    fn test_move_left_until(
+    #[case("abc def ghi", 4, 'c', true, Some(2))]
+    #[case("abc def ghi", 0, 'a', true, None)]
+    #[case("abc def ghi", 6, 'a', true, Some(0))]
+    #[case("abc\ndef", 6, 'a', true, None)]
+    #[case("abc\ndef", 6, 'a', false, Some(0))]
+    fn test_find_char_left(
         #[case] input: &str,
         #[case] position: usize,
         #[case] c: char,
         #[case] current_line: bool,
-        #[case] expected: usize,
+        #[case] expected: Option<usize>,
     ) {
         let mut line_buffer = buffer_with(input);
         line_buffer.set_insertion_point(position);
 
-        line_buffer.move_left_until(c, current_line);
-
-        assert_eq!(line_buffer.insertion_point(), expected);
-        line_buffer.assert_valid();
-    }
-
-    #[rstest]
-    #[case("abc def ghi", 4, 'c', true, 3)]
-    #[case("abc def ghi", 0, 'a', true, 0)]
-    #[case("abc def ghi", 6, 'a', true, 1)]
-    fn test_move_left_before(
-        #[case] input: &str,
-        #[case] position: usize,
-        #[case] c: char,
-        #[case] current_line: bool,
-        #[case] expected: usize,
-    ) {
-        let mut line_buffer = buffer_with(input);
-        line_buffer.set_insertion_point(position);
-
-        line_buffer.move_left_before(c, current_line);
-
-        assert_eq!(line_buffer.insertion_point(), expected);
-        line_buffer.assert_valid();
+        assert_eq!(line_buffer.find_char_left(c, current_line), expected);
     }
 
     #[rstest]
@@ -1749,42 +1611,6 @@ mod test {
         line_buffer.assert_valid();
 
         assert_eq!(line_buffer.line(), expected);
-    }
-
-    #[rstest]
-    #[case("", 0, 1)]
-    #[case("line", 0, 1)]
-    #[case("\n", 0, 2)]
-    #[case("line\n", 0, 2)]
-    #[case("a\nb", 0, 2)]
-    fn test_num_lines(#[case] input: &str, #[case] in_location: usize, #[case] expected: usize) {
-        let mut line_buffer = buffer_with(input);
-        line_buffer.set_insertion_point(in_location);
-        line_buffer.assert_valid();
-
-        assert_eq!(line_buffer.num_lines(), expected);
-    }
-
-    #[rstest]
-    #[case("", 0, 0)]
-    #[case("line", 0, 4)]
-    #[case("\n", 0, 0)]
-    #[case("line\n", 0, 4)]
-    #[case("a\nb", 2, 3)]
-    #[case("a\nb", 0, 1)]
-    #[case("a\r\nb", 0, 1)]
-    fn test_move_to_line_end(
-        #[case] input: &str,
-        #[case] in_location: usize,
-        #[case] expected: usize,
-    ) {
-        let mut line_buffer = buffer_with(input);
-        line_buffer.set_insertion_point(in_location);
-
-        line_buffer.move_to_line_end();
-
-        assert_eq!(line_buffer.insertion_point(), expected);
-        line_buffer.assert_valid();
     }
 
     #[rstest]

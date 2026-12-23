@@ -1,9 +1,10 @@
-use crate::{History, HistoryNavigationQuery, HistorySessionId};
+use crate::{History, HistorySessionId};
 
 use super::base::CommandLineSearch;
 use super::base::SearchDirection;
 use super::base::SearchFilter;
 use super::HistoryItem;
+use super::HistoryNavigationQuery;
 use super::SearchQuery;
 use crate::Result;
 
@@ -132,8 +133,8 @@ mod tests {
 
     use rstest::rstest;
 
+    use crate::core_editor::LineBuffer;
     use crate::history::TestBackend;
-    use crate::LineBuffer;
 
     use super::super::*;
     use super::*;

@@ -8,7 +8,10 @@ use std::{
 
 use nu_ansi_term::{Color, Style};
 
-use crate::{enums::ReedlineRawEvent, external_printer::ExternalOutput, CursorConfig};
+use crate::{
+    core_editor::LineBuffer, enums::ReedlineRawEvent, external_printer::ExternalOutput,
+    CursorConfig,
+};
 #[cfg(feature = "bashisms")]
 use crate::{
     history::SearchFilter,
@@ -41,9 +44,8 @@ use {
         },
         utils::text_manipulation,
         AbbrExpandContext, AutoPairAction, AutoPairContext, AutoPairs, EditCommand,
-        ExampleHighlighter, Highlighter, LineBuffer, Menu, MenuEvent, MouseButton, Prompt,
-        PromptHistorySearch, ReedlineMenu, Signal, StatusLine, UndoBehavior, ValidationResult,
-        Validator,
+        ExampleHighlighter, Highlighter, Menu, MenuEvent, MouseButton, Prompt, PromptHistorySearch,
+        ReedlineMenu, Signal, StatusLine, UndoBehavior, ValidationResult, Validator,
     },
     crossterm::{
         cursor::SetCursorStyle,
@@ -10909,9 +10911,8 @@ mod tests {
             line_buffer.insert_str("an albino\n");
             line_buffer.insert_str("a mosquito\n");
             line_buffer.insert_str("my libido\n");
-            line_buffer.move_line_up();
-            line_buffer.move_line_up();
-            line_buffer.move_left_before(' ', false);
+            // Second line, just past the space in "an albino".
+            line_buffer.set_insertion_point("a mulatto\nan ".len());
             line_buffer
         };
 

@@ -1108,7 +1108,8 @@ mod tests {
     use super::*;
     use crate::PromptHelixMode;
     use crate::{
-        Completer, DefaultCompleter, EditCommand, LineBuffer, PromptEditMode, PromptViMode,
+        core_editor::LineBuffer, Completer, DefaultCompleter, EditCommand, PromptEditMode,
+        PromptViMode,
     };
     use nu_ansi_term::Color;
     use rstest::rstest;
