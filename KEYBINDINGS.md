@@ -161,7 +161,8 @@ previous line. Binding the `Alt` chord itself is the per-key opt-out, which is
 why `Alt-<` and `Alt->` keep their common-set meaning.
 
 A count prefixes a motion or a command. Counts on an operator and its motion
-multiply: `2d3w` cuts six words.
+multiply: `2d3w` cuts six words. A counted cut fills the cut buffer as one
+piece, so `P` after `3x` puts all three characters back.
 
 ### Insert mode
 
@@ -298,8 +299,7 @@ register. A line yanked with `"+yy` pastes back as a line until something
 else changes the clipboard, and so does text from another program that ends in
 a line ending. A count goes on either side of the prefix, and
 `2"+3x` multiplies the two. A counted cut reaches the clipboard as one piece:
-`"+3x` leaves three characters there, where a plain `3x` leaves the cut buffer
-with the last one. `.` repeats into the same register.
+`"+3x` leaves three characters there. `.` repeats into the same register.
 
 A paste from the clipboard turns `\r\n` and a lone `\r` into `\n`, as a
 bracketed paste does. An empty or unreadable clipboard pastes nothing, and in
