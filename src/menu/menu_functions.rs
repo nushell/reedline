@@ -678,8 +678,9 @@ fn commit_buffer_replacement(editor: &mut Editor, start: usize, end: usize, repl
     line_buffer.replace_range(start..end, replacement);
     line_buffer.clear_selection();
     line_buffer.set_insertion_point(
-        head.saturating_add(replacement.len())
-            .saturating_sub(end - start),
+        start
+            .saturating_add(replacement.len())
+            .saturating_add(head.saturating_sub(end)),
     );
 
     editor.set_line_buffer(line_buffer, UndoBehavior::CreateUndoPoint);
@@ -1674,6 +1675,10 @@ mod tests {
     #[case("foobar baz", 6, "foobleh baz", 7, "bleh", 3, 6)]
     #[case("foobar baz", 6, "foo baz", 3, "", 3, 6)]
     #[case("foobar baz", 10, "foobleh", 7, "bleh", 3, 1000)]
+    #[case::cursor_inside_span("whoam", 3, "whoami", 6, "whoami", 0, 5)]
+    #[case::cursor_at_span_start("whoam", 0, "whoami", 6, "whoami", 0, 5)]
+    #[case::cursor_inside_span_multibyte_replacement("whoam", 4, "🇯🇵", 8, "🇯🇵", 0, 5)]
+    #[case::cursor_after_span("foobar baz", 8, "foobleh baz", 9, "bleh", 3, 6)]
     fn test_replace_in_buffer(
         #[case] orig_buffer: &str,
         #[case] orig_insertion_point: usize,
@@ -1715,9 +1720,36 @@ mod tests {
         Span::new(0, 0),
         OutputMode::FullBuffer
     )]
+    #[case::full_buffer_cursor_mid(
+        "whoam",
+        3,
+        "whoami",
+        6,
+        "whoami",
+        Span::new(0, 0),
+        OutputMode::FullBuffer
+    )]
+    #[case::full_buffer_cursor_start(
+        "whoam",
+        0,
+        "whoami",
+        6,
+        "whoami",
+        Span::new(0, 0),
+        OutputMode::FullBuffer
+    )]
     #[case::extend_to_end(
         "hello world",
         11,
+        "hello rust",
+        10,
+        "rust",
+        Span::new(6, 8),
+        OutputMode::ExtendToEnd
+    )]
+    #[case::extend_to_end_cursor_inside(
+        "hello world",
+        7,
         "hello rust",
         10,
         "rust",
