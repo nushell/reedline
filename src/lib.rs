@@ -257,7 +257,7 @@
 #![warn(unreachable_pub)]
 // #![deny(warnings)]
 mod core_editor;
-pub use core_editor::{Editor, LineBuffer};
+pub use core_editor::Editor;
 
 mod auto_pairs;
 pub use auto_pairs::{AutoPairAction, AutoPairContext, AutoPairs};
@@ -292,8 +292,8 @@ mod history;
 pub use history::SqliteBackedHistory;
 pub use history::{
     CommandLineSearch, FileBackedHistory, History, HistoryItem, HistoryItemExtraInfo,
-    HistoryItemId, HistoryNavigationQuery, HistorySessionId, HistoryTimestamp, IgnoreAllExtraInfo,
-    JsonFilterValue, SearchDirection, SearchFilter, SearchQuery, HISTORY_SIZE,
+    HistoryItemId, HistorySessionId, HistoryTimestamp, IgnoreAllExtraInfo, JsonFilterValue,
+    SearchDirection, SearchFilter, SearchQuery, HISTORY_SIZE,
 };
 
 mod prompt;
@@ -358,4 +358,6 @@ pub use utils::{
 // Reexport the key types to be independent from an explicit crossterm dependency.
 pub use crossterm::event::{KeyCode, KeyModifiers};
 pub use external_printer::{ExternalOutput, ExternalPrinter};
-pub use nu_ansi_term::Color;
+// Both appear in public signatures; reexported so a host needs no `nu-ansi-term`
+// dependency of the matching version to name them.
+pub use nu_ansi_term::{Color, Style};

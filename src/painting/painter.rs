@@ -922,12 +922,12 @@ impl Painter {
     }
 
     /// Sets the semantic prompt markers for terminal integration (OSC 133/633)
-    pub fn set_semantic_markers(&mut self, markers: Option<Box<dyn SemanticPromptMarkers>>) {
+    pub(crate) fn set_semantic_markers(&mut self, markers: Option<Box<dyn SemanticPromptMarkers>>) {
         self.semantic_markers = markers;
     }
 
     /// Returns a reference to the semantic prompt markers, if any
-    pub fn semantic_markers(&self) -> Option<&dyn SemanticPromptMarkers> {
+    pub(crate) fn semantic_markers(&self) -> Option<&dyn SemanticPromptMarkers> {
         self.semantic_markers.as_deref()
     }
 
@@ -1318,7 +1318,7 @@ impl Painter {
     /// Returns the state necessary before suspending the painter (to run a host command event).
     ///
     /// This state will be used to re-initialize the painter to re-use last prompt if possible.
-    pub fn state_before_suspension(&self) -> PainterSuspendedState {
+    pub(crate) fn state_before_suspension(&self) -> PainterSuspendedState {
         // One DSR round-trip per suspension is cheap next to whatever the host
         // is about to run, and it turns "might have scrolled" into a fact.
         let cursor = cursor_position_for_term(&self.stdout, self.term_is_dumb)
