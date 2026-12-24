@@ -1,4 +1,5 @@
 use crossterm::{event, execute};
+use std::io::Write;
 
 /// Helper managing proper setup and teardown of the kitty keyboard enhancement protocol
 ///
@@ -32,7 +33,11 @@ impl KittyProtocolGuard {
         self.enabled = enable && self.support_kitty_protocol.unwrap_or(false);
     }
     pub(crate) fn enter(&mut self) {
-        if self.enabled && !self.active {
+        if self.active {
+            return;
+        }
+        reset_leftover_flags();
+        if self.enabled {
             let _ = execute!(
                 std::io::stdout(),
                 event::PushKeyboardEnhancementFlags(
@@ -51,10 +56,54 @@ impl KittyProtocolGuard {
     }
 }
 
+/// Sets the flags of the terminal's current keyboard enhancement entry to 0
+/// (`CSI = 0 ; 1 u`), without popping it
+const RESET_FLAGS: &[u8] = b"\x1b[=0;1u";
+
+/// Clears kitty keyboard flags a program pushed and never popped
+///
+/// The flags belong to the terminal, so they outlive the program that pushed
+/// them. On Windows crossterm's reader can't decode the `CSI u` keys they
+/// cause, so Enter, Backspace and Ctrl+C stop working at the prompt. On every
+/// platform the next program run from the prompt gets Ctrl+C as `CSI 99;5 u`
+/// instead of `^C`.
+///
+/// Only the current entry is reset, so entries below it, such as one the host
+/// shell pushed before starting the editor, are kept. Terminals without the
+/// protocol ignore the sequence.
+fn reset_leftover_flags() {
+    // Without virtual terminal processing the legacy Windows console would
+    // print the sequence as text.
+    #[cfg(windows)]
+    if !crossterm::ansi_support::supports_ansi() {
+        return;
+    }
+    let _ = write_reset_flags(&mut std::io::stdout());
+}
+
+fn write_reset_flags(out: &mut impl Write) -> std::io::Result<()> {
+    out.write_all(RESET_FLAGS)?;
+    out.flush()
+}
+
 impl Drop for KittyProtocolGuard {
     fn drop(&mut self) {
         if self.active {
             let _ = execute!(std::io::stdout(), event::PopKeyboardEnhancementFlags);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_reset_flags;
+
+    #[test]
+    fn reset_sets_the_current_flags_to_zero_without_popping() {
+        let mut out = Vec::new();
+        write_reset_flags(&mut out).unwrap();
+        // `=` sets the current entry, flags 0, mode 1 replaces all of them.
+        // A pop (`CSI < u`) would take an entry the host shell may own.
+        assert_eq!(out, b"\x1b[=0;1u");
     }
 }
