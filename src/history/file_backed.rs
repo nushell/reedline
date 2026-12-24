@@ -302,13 +302,20 @@ impl History for FileBackedHistory {
                 }
             }
 
+            let mut needs_separator = false;
             let (mut foreign_entries, truncate) = {
-                let reader = BufReader::new(&file);
-
-                let mut from_file = reader
-                    .lines()
-                    .map(|o| o.map(|i| decode_entry(&i)))
-                    .collect::<std::io::Result<VecDeque<_>>>()?;
+                let mut reader = BufReader::new(&file);
+                let mut from_file = VecDeque::new();
+                let mut line = String::new();
+                while reader.read_line(&mut line)? != 0 {
+                    // Match lines(), but remember whether the last command ended in a newline.
+                    let stripped = line
+                        .strip_suffix("\r\n")
+                        .or_else(|| line.strip_suffix('\n'));
+                    needs_separator = stripped.is_none();
+                    from_file.push_back(decode_entry(stripped.unwrap_or(&line)));
+                    line.clear();
+                }
                 if from_file.len() + own_entries.len() > self.capacity {
                     (
                         from_file.split_off(
@@ -333,6 +340,9 @@ impl History for FileBackedHistory {
                     }
                 } else {
                     writer.seek(SeekFrom::End(0))?;
+                    if needs_separator && own_entries.len() > 0 {
+                        writer.write_all(b"\n")?;
+                    }
                 }
                 for line in own_entries {
                     writer.write_all(encode_entry(line).as_bytes())?;
@@ -514,6 +524,24 @@ mod tests {
                 .save(FileBackedHistory::construct_entry(None, (*line).into()))
                 .unwrap();
         }
+    }
+
+    #[rstest]
+    #[case::unterminated("one")]
+    #[case::lf("one\n")]
+    #[case::crlf("one\r\n")]
+    fn appending_starts_a_new_history_line(#[case] original: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.txt");
+        std::fs::write(&path, original).unwrap();
+
+        let mut history = FileBackedHistory::with_file(10, path.clone()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        save_lines(&mut history, &["two"]);
+        history.sync().unwrap();
+
+        let fresh = FileBackedHistory::with_file(10, path).unwrap();
+        assert_eq!(fresh.entries, ["one", "two"]);
     }
 
     /// The id and command line of each search result, in the order found.
