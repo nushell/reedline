@@ -147,6 +147,9 @@ impl History for SqliteBackedHistory {
     fn count(&self, mut query: SearchQuery) -> Result<i64> {
         // more_info_json is only evaluated by search_with_extra; ignore it here
         query.filter.more_info_json = None;
+        // LIMIT on an aggregate query only limits the single output row, not the rows
+        // being counted, so take it out of the SQL and clamp the result instead.
+        let limit = query.limit.take().filter(|l| *l >= 0);
         let (query, params) = self.construct_query(&query, "coalesce(count(*), 0)");
         let params_borrow: Vec<(&str, &dyn ToSql)> =
             params.iter().map(|e| (e.0.as_str(), &*e.1)).collect();
@@ -156,7 +159,7 @@ impl History for SqliteBackedHistory {
             .map_err(map_sqlite_err)?
             .query_row(&params_borrow[..], |r| r.get(0))
             .map_err(map_sqlite_err)?;
-        Ok(result)
+        Ok(limit.map_or(result, |l| result.min(l)))
     }
 
     fn search(&self, mut query: SearchQuery) -> Result<Vec<HistoryItem>> {

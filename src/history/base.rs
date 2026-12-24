@@ -331,6 +331,27 @@ mod test {
     #[rstest]
     #[case::file(TestBackend::File)]
     #[cfg_attr(feature = "_sqlite", case::sqlite(TestBackend::Sqlite))]
+    fn count_respects_limit(#[case] backend: TestBackend) -> Result<()> {
+        let history = create_filled_example_history(backend)?;
+        for limit in [0_i64, 1, 2, 20] {
+            let expected = limit.min(12);
+            let count_query = SearchQuery {
+                limit: Some(limit),
+                ..SearchQuery::everything(SearchDirection::Forward, None)
+            };
+            let search_query = SearchQuery {
+                limit: Some(limit),
+                ..SearchQuery::everything(SearchDirection::Forward, None)
+            };
+            assert_eq!(history.count(count_query)?, expected);
+            assert_eq!(history.search(search_query)?.len() as i64, expected);
+        }
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::file(TestBackend::File)]
+    #[cfg_attr(feature = "_sqlite", case::sqlite(TestBackend::Sqlite))]
     fn get_latest(#[case] backend: TestBackend) -> Result<()> {
         let history = create_filled_example_history(backend)?;
         let res = history.search(SearchQuery::last_with_search(SearchFilter::anything(None)))?;
