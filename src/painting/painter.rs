@@ -19,7 +19,10 @@ use {
     crossterm::{
         cursor::{self, MoveTo, RestorePosition, SavePosition},
         style::{Attribute, Print, ResetColor, SetAttribute},
-        terminal::{self, BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate},
+        terminal::{
+            self, BeginSynchronizedUpdate, Clear, ClearType, DisableLineWrap, EnableLineWrap,
+            EndSynchronizedUpdate,
+        },
         QueueableCommand,
     },
     std::io::{ErrorKind, Result, Write},
@@ -506,6 +509,17 @@ fn cursor_position_for_term(stdout: &W, is_term_dumb: bool) -> Result<Option<(u1
     }
 }
 
+fn right_prompt_row_left_width(lines: &PromptLines) -> u16 {
+    let width = if !lines.right_prompt_on_last_line && lines.prompt_str_left.contains('\n') {
+        line_width(lines.prompt_str_left.split('\n').next().unwrap_or(""))
+    } else {
+        line_width(lines.prompt_str_left.rsplit('\n').next().unwrap_or(""))
+            + line_width(&lines.prompt_indicator)
+            + line_width(lines.before_cursor.split('\n').next().unwrap_or(""))
+    };
+    u16::try_from(width).unwrap_or(u16::MAX)
+}
+
 /// The lines an external message prints as. A newline ends a line rather
 /// than starting an empty one, so `"a\n"` is one line and `""` still takes a
 /// row. A `\r` before a newline goes with it.
@@ -686,6 +700,8 @@ pub struct Painter {
     prompt_marked: bool,
     /// Layout computed during the last paint cycle.
     pub(crate) last_layout: Option<PromptLayout>,
+    /// Right-prompt row painted above the cursor: `(end_col, left_width)`.
+    right_prompt_above_cursor: Option<(u16, u16)>,
     /// Set by `hide_cursor`, cleared by every Show. See [`Painter::show_cursor`].
     cursor_hidden: bool,
     /// Set by `begin_frame`, cleared by `end_frame`, so a paint ends only a
@@ -873,6 +889,7 @@ impl Painter {
             semantic_markers: None,
             prompt_marked: false,
             last_layout: None,
+            right_prompt_above_cursor: None,
             cursor_hidden: false,
             frame_open: false,
             bottom_confirmed_at: None,
@@ -1370,6 +1387,7 @@ impl Painter {
         // A new prompt is drawn on rows the frame of the last one never
         // was, wherever it lands.
         self.painted_frame = None;
+        self.right_prompt_above_cursor = None;
         // The position measured here already reflects any earlier taking of the terminal.
         self.terminal_taken.take();
         // Update the terminal size
@@ -1575,6 +1593,7 @@ impl Painter {
 
         // After the takes, so a frame paint consumes the rows too.
         if self.paints_frames {
+            self.right_prompt_above_cursor = None;
             return self.repaint_frame(
                 prompt,
                 lines,
@@ -1592,9 +1611,21 @@ impl Painter {
         self.settle_floating_anchor();
         let screen_width = self.screen_width();
         let lines_before_cursor = lines.required_lines(screen_width, true, None);
+        let right_prompt_above_cursor = self.right_prompt_above_cursor.take();
+        let right_prompt_reflow_extra = if self.term_reflows && screen_width > 0 {
+            right_prompt_above_cursor.map_or(0, |(end_col, left_width)| {
+                let terminal_rows = end_col.div_ceil(screen_width).max(1);
+                let layout_rows = left_width.div_ceil(screen_width).max(1);
+                terminal_rows.saturating_sub(layout_rows)
+            })
+        } else {
+            0
+        };
         // In release, home to row 0 rather than draw over the content there.
-        let anchor_uninitialized =
-            self.begin_paint(lines.prompt_height(screen_width), lines_before_cursor)?;
+        let anchor_uninitialized = self.begin_paint(
+            lines.prompt_height(screen_width),
+            lines_before_cursor.saturating_add(right_prompt_reflow_extra),
+        )?;
 
         // Distance parameters, computed after reconciling so they reflect the
         // re-anchored row and the height the reconcile may have grown. Reading
@@ -1685,6 +1716,12 @@ impl Painter {
                 };
                 (text, rp)
             });
+
+            let cursor_row = anchor_row.saturating_add(lines_before_cursor.saturating_sub(1));
+            self.right_prompt_above_cursor = layout
+                .right_prompt
+                .filter(|rp| rp.row < cursor_row)
+                .map(|rp| (rp.end_col, right_prompt_row_left_width(lines)));
 
             self.last_layout = Some(layout);
 
@@ -1959,7 +1996,10 @@ impl Painter {
                 .queue(Print(markers.prompt_start(PromptKind::Right)))?;
         }
 
-        self.stdout.queue(Print(&lines.prompt_str_right))?;
+        self.stdout
+            .queue(DisableLineWrap)?
+            .queue(Print(&lines.prompt_str_right))?
+            .queue(EnableLineWrap)?;
 
         self.queue_cursor_placement(margin_row)
     }
@@ -2593,7 +2633,9 @@ impl Painter {
             }
             self.stdout
                 .queue(cursor::MoveToColumn(rp.start_col))?
+                .queue(DisableLineWrap)?
                 .queue(Print(text))?
+                .queue(EnableLineWrap)?
                 .queue(SetAttribute(Attribute::Reset))?
                 .queue(ResetColor)?
                 .queue(RestorePosition)?;
@@ -2606,7 +2648,9 @@ impl Painter {
             self.stdout
                 .queue(SavePosition)?
                 .queue(cursor::MoveTo(rp.start_col, rp.row))?
+                .queue(DisableLineWrap)?
                 .queue(Print(text))?
+                .queue(EnableLineWrap)?
                 .queue(SetAttribute(Attribute::Reset))?
                 .queue(ResetColor)?
                 .queue(RestorePosition)?;
@@ -2653,6 +2697,7 @@ impl Painter {
     pub(crate) fn print_external_message(&mut self, messages: Vec<String>) -> Result<()> {
         // The messages take the marked row; the prompt redraws below them.
         self.remark_prompt();
+        self.right_prompt_above_cursor = None;
         // An idle callback leaves the anchor `Stale` on every poll. Check it
         // the way the repaint after this will, so the messages start where
         // that repaint draws the block, and before the frame opens.

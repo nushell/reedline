@@ -210,7 +210,7 @@ fn the_right_prompt_is_written_between_the_prompt_and_the_buffer() {
     let place = |text: &str| out.find(text).unwrap_or_else(|| panic!("no {text:?}"));
     assert!(place("> ") < place("RIGHT"), "{out:?}");
     // Back to column 2 of the row, 1-based in the sequence, then the buffer.
-    assert!(out.contains("RIGHT\x1b[1;3Hls"), "{out:?}");
+    assert!(out.contains("\x1b[?7lRIGHT\x1b[?7h\x1b[1;3Hls"), "{out:?}");
 }
 
 // Styles: what the writer sends for the styles the cells hold, to the
@@ -374,7 +374,7 @@ fn the_screen_is_cleared_from_the_first_column_before_any_row_is_written() {
     .unwrap();
     assert_eq!(
         String::from_utf8(out).unwrap(),
-        "\x1b[2;1H\x1b[Jab\x1b[3;1Hcd\x1b[3;3H"
+        "\x1b[2;1H\x1b[Jab\r\ncd\x1b[3;3H"
     );
 }
 
@@ -386,7 +386,7 @@ fn a_row_a_wide_grapheme_did_not_fit_on_is_a_line_of_its_own() {
     let frame = lines("abcあd", "", 4);
     assert_eq!(
         written(&frame, 4),
-        concat!("\x1b[1;1H\x1b[J", "abc", "\x1b[2;1Hあd", "\x1b[2;4H")
+        concat!("\x1b[1;1H\x1b[J", "abc\r\n", "あd", "\x1b[2;4H")
     );
 }
 
@@ -412,12 +412,7 @@ fn a_row_ending_in_an_escape_that_is_no_style_is_not_wrapped_off() {
     let frame = lines("abcd\x1b[?25hef", "", 4);
     assert_eq!(
         written(&frame, 4),
-        concat!(
-            "\x1b[1;1H\x1b[J",
-            "abcd\x1b[?25h",
-            "\x1b[2;1Hef",
-            "\x1b[2;3H"
-        )
+        concat!("\x1b[1;1H\x1b[J", "abcd\x1b[?25h\r\n", "ef", "\x1b[2;3H")
     );
 }
 
@@ -462,7 +457,7 @@ fn an_aside_is_written_in_its_own_style_between_two_parts_of_a_styled_row() {
         concat!(
             "\x1b[1;1H\x1b[J",
             "\x1b[1m~ ",
-            "\x1b[1;10H\x1b[0m\x1b[35mR\x1b[0m",
+            "\x1b[1;10H\x1b[?7l\x1b[0m\x1b[35mR\x1b[0m\x1b[?7h",
             "\x1b[1;3H\x1b[1mls\x1b[0m",
             "\x1b[1;5H"
         )
@@ -811,7 +806,7 @@ fn a_right_prompt_that_changed_is_written_alone() {
     };
     assert_eq!(
         written_over(&frame("12:00"), &frame("12:01"), 20),
-        "\x1b[16G12:01\x1b[5G"
+        "\x1b[16G\x1b[?7l12:01\x1b[?7h\x1b[5G"
     );
 }
 
@@ -983,7 +978,7 @@ fn input_typed_after_a_right_prompt_written_alone_is_written_from_its_mark() {
         &resume,
         Some("<I>"),
     );
-    assert_eq!(sent, "\x1b[16G<R>12:01\x1b[4G");
+    assert_eq!(sent, "\x1b[16G\x1b[?7l<R>12:01\x1b[?7h\x1b[4G");
     assert_eq!(pen.as_deref(), Some("<R>"));
 
     let typed = |pen| written_with_marks(&frame("l", "12:01"), &frame("ls", "12:01"), &resume, pen);
@@ -1051,4 +1046,20 @@ fn the_reflow_is_counted_by_the_lines_the_terminal_knows(
         rows_above_cursor_after_reflow(&frame, &(0..rows), rows, frame.cursor(), width, new_width),
         below
     );
+}
+
+#[test]
+fn a_row_that_stops_wrapping_ends_with_a_line_break() {
+    let before = lines("abcdef", "", 4);
+    let after = lines("ab\nef", "", 4);
+    let sent = written_over(&before, &after, 4);
+    assert!(sent.contains("ab\r\nef"), "{sent:?}");
+}
+
+#[test]
+fn an_incremental_full_width_non_wrapping_row_disables_line_wrap() {
+    let before = lines("abc\nef", "", 4);
+    let after = lines("abcd\nef", "", 4);
+    let sent = written_over(&before, &after, 4);
+    assert!(sent.contains("\x1b[?7ld\x1b[?7h"), "{sent:?}");
 }
