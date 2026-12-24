@@ -8324,6 +8324,40 @@ mod tests {
             .unwrap();
     }
 
+    /// An empty query goes through paging. Neither a cached row from another line
+    /// nor an empty pending page may decide what the first page contains.
+    #[rstest]
+    #[case::stale(DeferredCompleter::stale("console", "co", &["first", "second"]))]
+    #[case::pending(DeferredCompleter::pending(&["first", "second"]))]
+    fn paged_list_waits_for_fresh_rows(#[case] completer: DeferredCompleter) {
+        let mut reedline = Reedline::create()
+            .with_completer(Box::new(completer))
+            .with_menu(ReedlineMenu::EngineCompleter(Box::new(
+                ListMenu::default().with_name("list"),
+            )));
+        send(&mut reedline, ReedlineEvent::Menu("list".into()));
+        let opening = repaint_output(&mut reedline);
+
+        let status = send(&mut reedline, ReedlineEvent::MenuAccept);
+        assert!(matches!(status, EventStatus::Inapplicable));
+        assert_eq!(reedline.current_buffer_contents(), "");
+        assert!(!opening.contains("console"));
+        let menu = &reedline.menus[0];
+        assert!(menu.is_awaiting_first_answer());
+        assert!(menu.results_are_provisional());
+        assert!(menu.get_values().is_empty());
+
+        settle(&mut reedline);
+
+        let menu = &reedline.menus[0];
+        assert!(menu.is_visible());
+        assert!(!menu.results_are_provisional());
+        assert_eq!(menu.get_values().len(), 2);
+        assert!(repaint_output(&mut reedline).contains("second"));
+        send(&mut reedline, ReedlineEvent::MenuAccept);
+        assert_eq!(reedline.current_buffer_contents(), "first");
+    }
+
     /// The regression: a lone suggestion that arrives after the menu opened must still be
     /// accepted, exactly as a synchronous completer's would have been.
     #[test]
