@@ -2168,9 +2168,13 @@ impl Reedline {
                 if self.active_menu().is_none() {
                     if let Some(index) = self.menus.iter().position(|menu| menu.name() == name) {
                         self.menu_origin = Some(MenuOrigin::of(&self.editor));
-                        // Opening the menu chooses nothing; only a movement key or a
-                        // click does. A lone value accepted right below is the opening
-                        // Tab's own completion, not a submit accepting the highlight.
+                        // Opening the menu chooses nothing, not even when it
+                        // lists a single match: only a movement key, a click, or
+                        // the completion key on the open menu does. A lone value
+                        // accepted right below is the opening Tab's own
+                        // completion, not a submit accepting the highlight.
+                        // Without quick completions the lone match stays in the
+                        // menu, and Enter runs the typed line.
                         self.menu_entry_chosen = false;
                         self.menus[index].menu_event(MenuEvent::Activate(self.quick_completions));
 
@@ -8558,6 +8562,57 @@ mod tests {
         }
     }
 
+    /// The paint cycle the input loop runs between keypresses: queued menu
+    /// events (activation, movement) are applied and the values refreshed, so
+    /// the next keypress sees the menu a user would have on screen.
+    fn apply_menu_paint_cycle(reedline: &mut Reedline) {
+        let Reedline {
+            menus,
+            editor,
+            completer,
+            history,
+            painter,
+            ..
+        } = reedline;
+        for menu in menus.iter_mut().filter(|menu| menu.is_active()) {
+            menu.update_working_details(editor, completer.as_mut(), history.as_ref(), painter);
+        }
+    }
+
+    fn active_menu_values(reedline: &Reedline) -> &[Suggestion] {
+        reedline
+            .menus
+            .iter()
+            .find(|menu| menu.is_active())
+            .map(|menu| menu.get_values())
+            .unwrap_or(&[])
+    }
+
+    /// Engine with `quick_completions` off over a buffer with exactly one
+    /// match, bound the way `examples/completions.rs` binds Tab.
+    fn lone_match_engine() -> Reedline {
+        let completer = Box::new(DefaultCompleter::new_with_wordlen(
+            vec![String::from("git")],
+            1,
+        ));
+        let completion_menu = ReedlineMenu::EngineCompleter(Box::new(
+            ColumnarMenu::default().with_name("completion_menu"),
+        ));
+        let mut reedline = Reedline::create()
+            .with_completer(completer)
+            .with_menu(completion_menu);
+        reedline.run_edit_commands(&[EditCommand::InsertString(String::from("gi"))]);
+        reedline.painter.force_prompt_anchored_for_test(0);
+        reedline
+    }
+
+    fn tab_binding() -> ReedlineEvent {
+        ReedlineEvent::UntilFound(vec![
+            ReedlineEvent::Menu(String::from("completion_menu")),
+            ReedlineEvent::MenuNext,
+        ])
+    }
+
     // --- a stale menu must not intercept Enter ---
     //
     // The completion menu stays active while the user types past it, and any
@@ -8602,6 +8657,7 @@ mod tests {
             .handle_event(&prompt, ReedlineEvent::MenuNext)
             .unwrap();
         assert!(matches!(status, EventStatus::Handled));
+        apply_menu_paint_cycle(&mut reedline);
 
         let status = reedline.handle_event(&prompt, event).unwrap();
 
@@ -8610,10 +8666,10 @@ mod tests {
             "the menu takes the keypress"
         );
         assert!(!menu_is_active(&reedline), "and closes behind the accept");
-        assert_ne!(
+        assert_eq!(
             reedline.editor.get_buffer(),
-            "th",
-            "the selection reached the buffer"
+            "this",
+            "the entry MenuNext moved to reached the buffer"
         );
     }
 
@@ -8652,6 +8708,68 @@ mod tests {
             "Enter took the menu highlight instead of running the typed line"
         );
         assert!(!menu_is_active(&reedline));
+    }
+
+    /// Tab opening a menu onto a single match picks nothing either: the
+    /// buffer still holds what was typed, and Enter runs that (#1396). Only
+    /// the completion key on the open menu takes the lone match.
+    #[test]
+    fn enter_runs_the_line_after_tab_opens_a_lone_match_menu() {
+        let mut reedline = lone_match_engine();
+        let prompt = DefaultPrompt::default();
+
+        let status = reedline.handle_event(&prompt, tab_binding()).unwrap();
+        assert!(matches!(status, EventStatus::Handled));
+        apply_menu_paint_cycle(&mut reedline);
+        assert!(menu_is_active(&reedline));
+        assert_eq!(
+            active_menu_values(&reedline)
+                .iter()
+                .map(|suggestion| suggestion.value.as_str())
+                .collect::<Vec<_>>(),
+            ["git"],
+            "the menu opened onto the only match"
+        );
+        assert_eq!(
+            reedline.editor.get_buffer(),
+            "gi",
+            "the opening Tab spliced nothing"
+        );
+
+        let status = reedline
+            .handle_event(&prompt, ReedlineEvent::Enter)
+            .unwrap();
+
+        assert!(
+            matches!(status, EventStatus::Exits(Signal::Success(ref s)) if s == "gi"),
+            "Enter took the lone match instead of running the typed line"
+        );
+        assert!(!menu_is_active(&reedline));
+    }
+
+    /// The lone match is still taken by the completion key on the open menu,
+    /// as before: the second Tab falls through to `MenuNext`, which accepts a
+    /// lone value into the line without submitting it.
+    #[test]
+    fn a_tab_on_the_open_lone_match_menu_takes_it() {
+        let mut reedline = lone_match_engine();
+        let prompt = DefaultPrompt::default();
+        reedline.handle_event(&prompt, tab_binding()).unwrap();
+        apply_menu_paint_cycle(&mut reedline);
+        assert!(menu_is_active(&reedline));
+
+        let status = reedline.handle_event(&prompt, tab_binding()).unwrap();
+        assert!(matches!(status, EventStatus::Handled));
+        assert!(!menu_is_active(&reedline));
+        assert_eq!(reedline.editor.get_buffer(), "git");
+
+        let status = reedline
+            .handle_event(&prompt, ReedlineEvent::Enter)
+            .unwrap();
+        assert!(
+            matches!(status, EventStatus::Exits(Signal::Success(ref s)) if s == "git"),
+            "the taken match is what the next Enter runs"
+        );
     }
 
     /// The rebuilt menu does hand its entry over once Tab picks it.
@@ -8701,15 +8819,16 @@ mod tests {
             .handle_event(&prompt, ReedlineEvent::MenuNext)
             .unwrap();
         assert!(matches!(status, EventStatus::Handled));
+        apply_menu_paint_cycle(&mut reedline);
         let status = reedline
             .handle_event(&prompt, ReedlineEvent::Enter)
             .unwrap();
 
         assert!(matches!(status, EventStatus::Handled));
-        assert_ne!(
+        assert_eq!(
             reedline.editor.get_buffer(),
-            "thi",
-            "the picked entry reached the buffer"
+            "this",
+            "the entry MenuNext moved to reached the buffer"
         );
         assert!(!menu_is_active(&reedline));
     }
