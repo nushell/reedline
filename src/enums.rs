@@ -1309,6 +1309,29 @@ pub enum ReedlineEvent {
     /// active one has nothing to accept, so it composes: `UntilFound` falls through to
     /// the next event, and `Multiple` can follow it with an edit, e.g. a space that
     /// accepts the completion and keeps typing.
+    ///
+    /// # Example
+    ///
+    /// With a completion menu configured, this Emacs binding makes an unmodified
+    /// `/` accept the highlighted item when possible, or insert a slash otherwise.
+    ///
+    /// ```
+    /// use reedline::{
+    ///     default_emacs_keybindings, EditCommand, Emacs, KeyCode, KeyModifiers, Reedline,
+    ///     ReedlineEvent,
+    /// };
+    ///
+    /// let mut keybindings = default_emacs_keybindings();
+    /// keybindings.add_binding(
+    ///     KeyModifiers::NONE,
+    ///     KeyCode::Char('/'),
+    ///     ReedlineEvent::UntilFound(vec![
+    ///         ReedlineEvent::MenuAccept,
+    ///         ReedlineEvent::Edit(vec![EditCommand::InsertChar('/')]),
+    ///     ]),
+    /// );
+    /// let _editor = Reedline::create().with_edit_mode(Box::new(Emacs::new(keybindings)));
+    /// ```
     MenuAccept,
 
     /// Close the active menu without leaving the edit mode, as `Esc` does in vi
