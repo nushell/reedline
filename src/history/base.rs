@@ -5,7 +5,7 @@ use crate::{
 
 /// Browsing modes for a [`History`]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HistoryNavigationQuery {
+pub(crate) enum HistoryNavigationQuery {
     /// `bash` style browsing through the history. Contained `LineBuffer` is used to store the state of manual entry before browsing through the history
     Normal(LineBuffer),
     /// Search for entries starting with a particular string.

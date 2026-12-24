@@ -6,7 +6,7 @@ license = "MIT"
 name = "reedline"
 repository = "https://github.com/nushell/reedline"
 rust-version = "1.95.0"
-version = "0.53.0"
+version = "0.54.0"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 [lib]
@@ -62,8 +62,6 @@ rustix = { version = "1.1.4", default-features = false, features = [
 [features]
 default = []
 bashisms = []
-# No-op: the printer is always compiled in. Kept so `--features external_printer` still builds.
-external_printer = []
 sqlite = ["rusqlite/bundled", "serde_json", "_sqlite"]
 sqlite-dynlib = ["rusqlite", "serde_json", "_sqlite"]
 # Internal marker enabled by both sqlite features; never enable it directly.

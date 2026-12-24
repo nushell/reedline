@@ -49,12 +49,12 @@ jobs:
       - name: Clippy (Windows)
         run: >-
           cargo clippy --locked --target x86_64-pc-windows-msvc
-          --features bashisms,external_printer,system_clipboard --all-targets -- -D warnings
+          --features bashisms,system_clipboard --all-targets -- -D warnings
 
       - name: Clippy (macOS)
         run: >-
           cargo clippy --locked --target aarch64-apple-darwin
-          --features bashisms,external_printer,system_clipboard --all-targets -- -D warnings
+          --features bashisms,system_clipboard --all-targets -- -D warnings
 
   features:
     runs-on: ubuntu-latest

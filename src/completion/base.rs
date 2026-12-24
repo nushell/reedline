@@ -205,26 +205,6 @@ pub trait Completer {
         (result, ranges)
     }
 
-    /// action that will return a partial section of available completions
-    /// this command comes handy when trying to avoid to pull all the data at once
-    /// from the completer
-    #[deprecated(note = "no menu calls this anymore, override `paged_completions` instead")]
-    fn partial_complete(
-        &mut self,
-        line: &str,
-        pos: usize,
-        start: usize,
-        offset: usize,
-    ) -> Suggestions {
-        self.paged_completions(line, pos, start, offset).1
-    }
-
-    /// number of available completions
-    #[deprecated(note = "no menu calls this anymore, override `paged_completions` instead")]
-    fn total_completions(&mut self, line: &str, pos: usize) -> usize {
-        self.paged_completions(line, pos, 0, 0).0
-    }
-
     /// Total number of completions and a page of them, in one request.
     ///
     /// Paging menus need both numbers on every refresh. Asking for them

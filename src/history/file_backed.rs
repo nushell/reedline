@@ -15,7 +15,7 @@ use std::{
 
 /// Default size of the [`FileBackedHistory`] used when calling [`FileBackedHistory::default()`]
 pub const HISTORY_SIZE: usize = 1000;
-pub const NEWLINE_ESCAPE: &str = "<\\n>";
+pub(super) const NEWLINE_ESCAPE: &str = "<\\n>";
 
 /// The id of the entry at `index`: its position in the history, from 1 as
 /// sqlite counts.

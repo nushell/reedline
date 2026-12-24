@@ -186,7 +186,7 @@ pub fn parse_selection_char(buffer: &str, marker: char) -> ParseResult<'_> {
 /// Skips the common prefix; if the rest of `old_string` is a suffix of what
 /// remains, the difference is the text in between, otherwise everything after
 /// the prefix. Returns the byte offset of the difference and the difference.
-pub fn string_difference<'a>(new_string: &'a str, old_string: &str) -> (usize, &'a str) {
+pub(crate) fn string_difference<'a>(new_string: &'a str, old_string: &str) -> (usize, &'a str) {
     let prefix = new_string
         .char_indices()
         .zip(old_string.chars())
@@ -255,22 +255,6 @@ pub fn resolve_completer_input(
         saved_input.as_deref(),
         mode,
     )
-}
-
-/// Find the closest index less than or equal to the current index that's a
-/// character boundary
-///
-/// This is already a method on `str`, but it's nightly-only. Once that becomes
-/// stable, this function will be removed.
-pub fn floor_char_boundary(s: &str, index: usize) -> usize {
-    if index >= s.len() {
-        s.len()
-    } else {
-        (1..=index)
-            .rev()
-            .find(|i| s.is_char_boundary(*i))
-            .unwrap_or(0)
-    }
 }
 
 /// Number of lines available for the menu body once the painter has scrolled
@@ -466,8 +450,8 @@ impl CompletionDisplay {
         let shortest_base_string = base_ranges
             .iter()
             .map(|range| {
-                let end_index = floor_char_boundary(buffer, range.end);
-                let start_index = floor_char_boundary(buffer, range.start).min(end_index);
+                let end_index = buffer.floor_char_boundary(range.end);
+                let start_index = buffer.floor_char_boundary(range.start).min(end_index);
                 &buffer[start_index..end_index]
             })
             .min_by_key(|buffer_slice| buffer_slice.width())
@@ -633,8 +617,8 @@ fn escape_suggestion(suggestion: &Suggestion) -> Option<Suggestion> {
 fn derive_common_prefix(line: &str, suggestions: &[Suggestion]) -> Option<Partial> {
     // Snapped to char boundaries, so slicing `line` with them can't panic
     let bounds = |span: Span| {
-        let end = floor_char_boundary(line, span.end);
-        (floor_char_boundary(line, span.start).min(end), end)
+        let end = line.floor_char_boundary(span.end);
+        (line.floor_char_boundary(span.start).min(end), end)
     };
     let (start, end) = suggestions
         .iter()
@@ -676,8 +660,8 @@ fn derive_common_prefix(line: &str, suggestions: &[Suggestion]) -> Option<Partia
 /// Apply partial to buffer. No-op if buffer already matches
 fn apply_partial(partial: &Partial, editor: &mut Editor) -> bool {
     let buffer = editor.get_buffer();
-    let end = floor_char_boundary(buffer, partial.span.end);
-    let start = floor_char_boundary(buffer, partial.span.start).min(end);
+    let end = buffer.floor_char_boundary(partial.span.end);
+    let start = buffer.floor_char_boundary(partial.span.start).min(end);
     if buffer[start..end] == partial.insert {
         return false;
     }
@@ -724,8 +708,8 @@ pub fn replace_in_buffer(
         Some(OutputMode::SuggestedSpan) | None => (span.start, span.end),
     };
 
-    let end = floor_char_boundary(buffer, raw_end);
-    let start = floor_char_boundary(buffer, raw_start).min(end);
+    let end = buffer.floor_char_boundary(raw_end);
+    let start = buffer.floor_char_boundary(raw_start).min(end);
 
     if append_whitespace {
         value.push(' ');
@@ -1124,7 +1108,8 @@ mod tests {
     use super::*;
     use crate::PromptHelixMode;
     use crate::{
-        Completer, DefaultCompleter, EditCommand, LineBuffer, PromptEditMode, PromptViMode,
+        core_editor::LineBuffer, Completer, DefaultCompleter, EditCommand, PromptEditMode,
+        PromptViMode,
     };
     use nu_ansi_term::Color;
     use rstest::rstest;

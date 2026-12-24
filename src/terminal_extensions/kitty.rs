@@ -22,7 +22,7 @@ pub(crate) struct KittyProtocolGuard {
 }
 
 impl KittyProtocolGuard {
-    pub fn set(&mut self, enable: bool) {
+    pub(crate) fn set(&mut self, enable: bool) {
         // If we are enabling and haven't yet checked for support, do so now. We cache
         // the result to avoid repeated checks.
         if enable && self.support_kitty_protocol.is_none() {
@@ -31,7 +31,7 @@ impl KittyProtocolGuard {
 
         self.enabled = enable && self.support_kitty_protocol.unwrap_or(false);
     }
-    pub fn enter(&mut self) {
+    pub(crate) fn enter(&mut self) {
         if self.enabled && !self.active {
             let _ = execute!(
                 std::io::stdout(),
@@ -43,7 +43,7 @@ impl KittyProtocolGuard {
             self.active = true;
         }
     }
-    pub fn exit(&mut self) {
+    pub(crate) fn exit(&mut self) {
         if self.active {
             let _ = execute!(std::io::stdout(), event::PopKeyboardEnhancementFlags);
             self.active = false;
