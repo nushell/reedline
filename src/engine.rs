@@ -2185,19 +2185,26 @@ impl Reedline {
         event: ReedlineEvent,
     ) -> io::Result<EventStatus> {
         // Moving through an open menu chooses an entry; `MenuNext` decides for
-        // itself, as from nothing chosen it moves to the first entry.
-        if matches!(
-            event,
-            ReedlineEvent::MenuPrevious
+        // itself further down.
+        if let Some(index) = self.menus.iter().position(|menu| menu.is_active()) {
+            match event {
+                // With nothing chosen yet, a step forward lands on the first
+                // entry, where the selection already rests, instead of past it.
+                ReedlineEvent::MenuDown | ReedlineEvent::MenuRight
+                    if self.menu_choice_pending(index) =>
+                {
+                    self.menu_navigated = true;
+                    return Ok(EventStatus::Handled);
+                }
+                ReedlineEvent::MenuPrevious
                 | ReedlineEvent::MenuUp
                 | ReedlineEvent::MenuDown
                 | ReedlineEvent::MenuLeft
                 | ReedlineEvent::MenuRight
                 | ReedlineEvent::MenuPageNext
-                | ReedlineEvent::MenuPagePrevious
-        ) && self.active_menu().is_some()
-        {
-            self.menu_navigated = true;
+                | ReedlineEvent::MenuPagePrevious => self.menu_navigated = true,
+                _ => {}
+            }
         }
         match event {
             ReedlineEvent::Menu(name) => {
@@ -2778,6 +2785,8 @@ impl Reedline {
         };
 
         menu.set_selection(index);
+        // A click chooses the entry it lands on.
+        self.menu_navigated = true;
     }
 
     fn active_menu(&mut self) -> Option<&mut ReedlineMenu> {
@@ -10023,6 +10032,122 @@ mod tests {
         send(&mut reedline, ReedlineEvent::MenuNext);
         reedline.sync_menu_selection();
         assert!(reedline.menus[0].settings().selection_shown);
+    }
+
+    /// All three submit events reach the line through `MenuAccept`, so with
+    /// nothing chosen each of them runs the line as typed and closes the menu.
+    #[rstest]
+    #[case::enter(ReedlineEvent::Enter)]
+    #[case::submit(ReedlineEvent::Submit)]
+    #[case::submit_or_newline(ReedlineEvent::SubmitOrNewline)]
+    fn unpreselected_menu_leaves_every_submit_event_to_the_line(#[case] event: ReedlineEvent) {
+        let mut reedline = engine_with_unpreselected_menu();
+        reedline.painter.force_prompt_anchored_for_test(0);
+
+        let status = send(&mut reedline, event);
+
+        assert!(
+            matches!(status, EventStatus::Exits(Signal::Success(ref line)) if line == "th"),
+            "{status:?}"
+        );
+        assert!(!menu_is_active(&reedline));
+    }
+
+    /// #1396: text typed over the open menu refilters it onto an entry the
+    /// user never moved to, and Enter runs what they typed.
+    #[test]
+    fn unpreselected_menu_runs_the_text_typed_over_it() {
+        let mut reedline = engine_with_unpreselected_menu();
+        reedline.painter.force_prompt_anchored_for_test(0);
+
+        send(
+            &mut reedline,
+            ReedlineEvent::Edit(vec![EditCommand::InsertChar('i')]),
+        );
+        apply_menu_maintenance(&mut reedline);
+        assert_eq!(reedline.menus[0].get_values().len(), 1, "setup");
+        let status = send(&mut reedline, ReedlineEvent::Enter);
+
+        assert!(
+            matches!(status, EventStatus::Exits(Signal::Success(ref line)) if line == "thi"),
+            "{status:?}"
+        );
+    }
+
+    /// Down and Right step onto the first entry from nothing chosen, like
+    /// `MenuNext`, so no key has to go past it and back.
+    #[rstest]
+    #[case::next(ReedlineEvent::MenuNext)]
+    #[case::down(ReedlineEvent::MenuDown)]
+    #[case::right(ReedlineEvent::MenuRight)]
+    fn unpreselected_menu_steps_forward_onto_the_first_entry(#[case] step: ReedlineEvent) {
+        let mut reedline = engine_with_unpreselected_menu();
+        reedline.painter.force_prompt_anchored_for_test(0);
+        let first = reedline.menus[0].get_values()[0].value.clone();
+
+        send(&mut reedline, step);
+        let status = send(&mut reedline, ReedlineEvent::Enter);
+
+        assert!(matches!(status, EventStatus::Handled), "{status:?}");
+        assert_eq!(reedline.current_buffer_contents(), first);
+        assert!(!menu_is_active(&reedline));
+    }
+
+    /// A menu left at the default keeps taking Enter for its top entry. The
+    /// history menu filters on what is typed, so that text is a query and
+    /// never the line to run.
+    #[test]
+    fn a_preselecting_menu_still_takes_enter_for_its_top_entry() {
+        let mut reedline = Reedline::create().with_menu(ReedlineMenu::HistoryMenu(Box::new(
+            ListMenu::default().with_name("history_menu"),
+        )));
+        for line in ["cargo build", "git status", "git push"] {
+            reedline
+                .history
+                .save(HistoryItem::from_command_line(line))
+                .unwrap();
+        }
+        reedline.painter.force_prompt_anchored_for_test(0);
+        send(
+            &mut reedline,
+            ReedlineEvent::Menu(String::from("history_menu")),
+        );
+        apply_menu_maintenance(&mut reedline);
+        send(
+            &mut reedline,
+            ReedlineEvent::Edit(vec![EditCommand::InsertString(String::from("stat"))]),
+        );
+        apply_menu_maintenance(&mut reedline);
+
+        let status = send(&mut reedline, ReedlineEvent::Enter);
+
+        assert!(matches!(status, EventStatus::Handled), "{status:?}");
+        assert_eq!(reedline.current_buffer_contents(), "git status");
+    }
+
+    /// A click chooses the entry it lands on, so the next Enter takes it.
+    #[test]
+    fn unpreselected_menu_takes_a_clicked_entry() {
+        let mut reedline = engine_with_unpreselected_menu();
+        reedline.painter.force_prompt_anchored_for_test(0);
+        {
+            let Reedline {
+                menus,
+                editor,
+                completer,
+                history,
+                painter,
+                ..
+            } = &mut reedline;
+            menus[0].update_working_details(editor, completer.as_mut(), history.as_ref(), painter);
+        }
+        let first = reedline.menus[0].get_values()[0].value.clone();
+
+        reedline.accept_menu_click(0, 0, 80, 10);
+        let status = send(&mut reedline, ReedlineEvent::Enter);
+
+        assert!(matches!(status, EventStatus::Handled), "{status:?}");
+        assert_eq!(reedline.current_buffer_contents(), first);
     }
 
     /// Nothing to splice, so the keypress is not spent on closing the menu; the
