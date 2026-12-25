@@ -8704,7 +8704,7 @@ mod tests {
             .unwrap();
 
         assert!(
-            matches!(status, EventStatus::Exits(Signal::Success(ref s)) if s == "thi"),
+            matches!(status, EventStatus::Exits(Signal::Success(ref s)) if s == concat!("th", "i")),
             "Enter took the menu highlight instead of running the typed line"
         );
         assert!(!menu_is_active(&reedline));
@@ -8857,7 +8857,7 @@ mod tests {
             .unwrap();
 
         assert!(
-            matches!(status, EventStatus::Exits(Signal::Success(ref s)) if s == "thi"),
+            matches!(status, EventStatus::Exits(Signal::Success(ref s)) if s == concat!("th", "i")),
             "a pick made before the edit still decided what Enter did"
         );
     }
