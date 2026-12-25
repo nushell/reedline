@@ -726,6 +726,12 @@ impl Menu for DescriptionMenu {
                 })
                 .collect();
 
+            // The description and examples belong to the selected entry, so
+            // there are none to show while no entry is chosen.
+            if !self.settings.selection_shown {
+                return selection_values;
+            }
+
             format!(
                 "{}{}{}",
                 selection_values,

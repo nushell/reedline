@@ -382,6 +382,15 @@ impl IdeMenu {
         self.completions.suggestions().get(self.index()).cloned()
     }
 
+    /// The description for the box beside the menu: the selected entry's, and
+    /// none while the selection is hidden, since no entry is chosen then.
+    fn shown_description(&self) -> Option<String> {
+        if !self.settings.selection_shown {
+            return None;
+        }
+        self.get_value().and_then(|value| value.description)
+    }
+
     /// Calculates how many rows the Menu will try to use (if available)
     fn get_rows(&self) -> u16 {
         let mut values = self.get_values().len() as u16;
@@ -399,8 +408,7 @@ impl IdeMenu {
         }
 
         let description_height = self
-            .get_value()
-            .and_then(|value| value.description)
+            .shown_description()
             .map(|description| {
                 self.description_dims(
                     description,
@@ -785,8 +793,7 @@ impl IdeMenu {
         const EMPTY_DIMENSION: u16 = 0;
 
         let active_description = self
-            .get_value()
-            .and_then(|value| value.description)
+            .shown_description()
             .filter(|desc| !desc.is_empty());
 
         if let Some(description) = active_description {
@@ -1107,8 +1114,7 @@ impl Menu for IdeMenu {
             let description_height =
                 available_lines.min(self.default_details.max_description_height);
             let description_lines = self
-                .get_value()
-                .and_then(|value| value.clone().description)
+                .shown_description()
                 .map(|description| {
                     self.create_description(
                         description,
@@ -2397,6 +2403,23 @@ mod tests {
             shown.lines().collect::<Vec<_>>(),
             ["          ab  one  ", "              ...  "]
         );
+    }
+
+    /// The description box belongs to the selected entry, so a menu with
+    /// nothing chosen neither draws one nor leaves room for it.
+    #[test]
+    fn hidden_selection_shows_no_description() {
+        let mut menu = IdeMenu::default().with_description_mode(DescriptionMode::Right);
+        menu.set_selection_shown(false);
+        let menu = described_menu(menu, &["ab", "cd"]);
+
+        let shown = strip_ansi_escapes::strip_str(menu.menu_string(20, true));
+
+        assert_eq!(
+            shown.lines().map(str::trim_end).collect::<Vec<_>>(),
+            ["          ab", "          cd"]
+        );
+        assert_eq!(menu.working_details.description_width, 0);
     }
 
     /// `with_correct_cursor_pos` lines the completions up with the start of
