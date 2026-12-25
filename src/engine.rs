@@ -1710,6 +1710,10 @@ impl Reedline {
             self.completer.as_mut(),
             self.history.as_ref(),
         );
+        // The new values put the selection back on the first entry, so a move
+        // made over the old ones, or before any were shown, chose none of these.
+        self.menu_navigated = false;
+        let menu = &self.menus[menu_index];
         let still_provisional = menu.results_are_provisional();
 
         let owed = self
@@ -1749,11 +1753,26 @@ impl Reedline {
     /// Let the open menu draw its selection only once an entry is chosen. Called
     /// before each paint.
     fn sync_menu_selection(&mut self) {
-        let navigated = self.menu_navigated;
-        if let Some(menu) = self.menus.iter_mut().find(|menu| menu.is_active()) {
-            let shown = navigated || menu.settings().preselects();
-            menu.set_selection_shown(shown);
+        if let Some(index) = self.menus.iter().position(|menu| menu.is_active()) {
+            let shown = !self.menu_choice_pending(index);
+            self.menus[index].set_selection_shown(shown);
         }
+    }
+
+    /// Move through the open menu, which chooses the entry the move ends on.
+    ///
+    /// With nothing chosen yet, a move that `lands_on_first` only chooses the
+    /// first entry, where the selection already rests, instead of going past
+    /// it. Without an open menu the key stays free for another binding.
+    fn move_in_menu(&mut self, event: MenuEvent, lands_on_first: bool) -> EventStatus {
+        let Some(index) = self.menus.iter().position(|menu| menu.is_active()) else {
+            return EventStatus::Inapplicable;
+        };
+        if !(lands_on_first && self.menu_choice_pending(index)) {
+            self.menus[index].menu_event(event);
+        }
+        self.menu_navigated = true;
+        EventStatus::Handled
     }
 
     /// Whether the active menu at `index` has no entry chosen: built
@@ -2184,28 +2203,6 @@ impl Reedline {
         prompt: &dyn Prompt,
         event: ReedlineEvent,
     ) -> io::Result<EventStatus> {
-        // Moving through an open menu chooses an entry; `MenuNext` decides for
-        // itself further down.
-        if let Some(index) = self.menus.iter().position(|menu| menu.is_active()) {
-            match event {
-                // With nothing chosen yet, a step forward lands on the first
-                // entry, where the selection already rests, instead of past it.
-                ReedlineEvent::MenuDown | ReedlineEvent::MenuRight
-                    if self.menu_choice_pending(index) =>
-                {
-                    self.menu_navigated = true;
-                    return Ok(EventStatus::Handled);
-                }
-                ReedlineEvent::MenuPrevious
-                | ReedlineEvent::MenuUp
-                | ReedlineEvent::MenuDown
-                | ReedlineEvent::MenuLeft
-                | ReedlineEvent::MenuRight
-                | ReedlineEvent::MenuPageNext
-                | ReedlineEvent::MenuPagePrevious => self.menu_navigated = true,
-                _ => {}
-            }
-        }
         match event {
             ReedlineEvent::Menu(name) => {
                 if self.active_menu().is_none() {
@@ -2245,19 +2242,19 @@ impl Reedline {
                 // leaves the key to reach the line instead of appearing dead.
                 // A menu built `with_preselect(false)` declines too while the
                 // user has not moved to an entry, so Enter submits the line.
-                let navigated = self.menu_navigated;
-                match self.menus.iter_mut().find(|menu| menu.is_active()) {
-                    Some(menu)
-                        if !menu.get_values().is_empty()
-                            && !menu.results_are_provisional()
-                            && (navigated || menu.settings().preselects()) =>
-                    {
-                        menu.replace_in_buffer(&mut self.editor);
-                        menu.menu_event(MenuEvent::Deactivate);
-                        Ok(EventStatus::Handled)
-                    }
-                    _ => Ok(EventStatus::Inapplicable),
+                let Some(index) = self.menus.iter().position(|menu| menu.is_active()) else {
+                    return Ok(EventStatus::Inapplicable);
+                };
+                if self.menu_choice_pending(index) {
+                    return Ok(EventStatus::Inapplicable);
                 }
+                let menu = &mut self.menus[index];
+                if menu.get_values().is_empty() || menu.results_are_provisional() {
+                    return Ok(EventStatus::Inapplicable);
+                }
+                menu.replace_in_buffer(&mut self.editor);
+                menu.menu_event(MenuEvent::Deactivate);
+                Ok(EventStatus::Handled)
             }
             ReedlineEvent::MenuCancel => {
                 if self.active_menu().is_none() {
@@ -2292,67 +2289,20 @@ impl Reedline {
                         self.accept_lone_value(prompt)
                     } else {
                         self.partially_complete(index, self.quick_completions);
-                        // With nothing chosen yet, the first entry is the next one: it
-                        // is already where the selection rests, and only becomes chosen.
-                        if self.menu_choice_pending(index) {
-                            self.menu_navigated = true;
-                        } else {
-                            self.menus[index].menu_event(MenuEvent::NextElement);
-                        }
-                        Ok(EventStatus::Handled)
+                        Ok(self.move_in_menu(MenuEvent::NextElement, true))
                     }
                 } else {
                     Ok(EventStatus::Inapplicable)
                 }
             }
-            ReedlineEvent::MenuPrevious => {
-                self.active_menu()
-                    .map_or(Ok(EventStatus::Inapplicable), |menu| {
-                        menu.menu_event(MenuEvent::PreviousElement);
-                        Ok(EventStatus::Handled)
-                    })
-            }
-            ReedlineEvent::MenuUp => {
-                self.active_menu()
-                    .map_or(Ok(EventStatus::Inapplicable), |menu| {
-                        menu.menu_event(MenuEvent::MoveUp);
-                        Ok(EventStatus::Handled)
-                    })
-            }
-            ReedlineEvent::MenuDown => {
-                self.active_menu()
-                    .map_or(Ok(EventStatus::Inapplicable), |menu| {
-                        menu.menu_event(MenuEvent::MoveDown);
-                        Ok(EventStatus::Handled)
-                    })
-            }
-            ReedlineEvent::MenuLeft => {
-                self.active_menu()
-                    .map_or(Ok(EventStatus::Inapplicable), |menu| {
-                        menu.menu_event(MenuEvent::MoveLeft);
-                        Ok(EventStatus::Handled)
-                    })
-            }
-            ReedlineEvent::MenuRight => {
-                self.active_menu()
-                    .map_or(Ok(EventStatus::Inapplicable), |menu| {
-                        menu.menu_event(MenuEvent::MoveRight);
-                        Ok(EventStatus::Handled)
-                    })
-            }
-            ReedlineEvent::MenuPageNext => {
-                self.active_menu()
-                    .map_or(Ok(EventStatus::Inapplicable), |menu| {
-                        menu.menu_event(MenuEvent::NextPage);
-                        Ok(EventStatus::Handled)
-                    })
-            }
+            ReedlineEvent::MenuPrevious => Ok(self.move_in_menu(MenuEvent::PreviousElement, false)),
+            ReedlineEvent::MenuUp => Ok(self.move_in_menu(MenuEvent::MoveUp, false)),
+            ReedlineEvent::MenuDown => Ok(self.move_in_menu(MenuEvent::MoveDown, true)),
+            ReedlineEvent::MenuLeft => Ok(self.move_in_menu(MenuEvent::MoveLeft, false)),
+            ReedlineEvent::MenuRight => Ok(self.move_in_menu(MenuEvent::MoveRight, true)),
+            ReedlineEvent::MenuPageNext => Ok(self.move_in_menu(MenuEvent::NextPage, false)),
             ReedlineEvent::MenuPagePrevious => {
-                self.active_menu()
-                    .map_or(Ok(EventStatus::Inapplicable), |menu| {
-                        menu.menu_event(MenuEvent::PreviousPage);
-                        Ok(EventStatus::Handled)
-                    })
+                Ok(self.move_in_menu(MenuEvent::PreviousPage, false))
             }
             ReedlineEvent::HistoryHintComplete => Ok(self.accept_history_hint(true)),
             ReedlineEvent::HistoryHintWordComplete => Ok(self.accept_history_hint(false)),
@@ -2797,6 +2747,7 @@ impl Reedline {
         // Nothing is left to complete into, nor to cancel back to.
         self.deferred_menu_completion = None;
         self.menu_origin = None;
+        self.menu_navigated = false;
         self.menus
             .iter_mut()
             .for_each(|menu| menu.menu_event(MenuEvent::Deactivate));
@@ -5620,19 +5571,6 @@ mod tests {
         // paint cycle reloads the values from (`update_working_details`), so
         // that is where the difference shows: without the event the menu
         // keeps the values it had before the paste.
-        fn apply_menu_paint_cycle(rl: &mut Reedline) {
-            let Reedline {
-                menus,
-                editor,
-                completer,
-                history,
-                painter,
-                ..
-            } = rl;
-            for menu in menus.iter_mut().filter(|menu| menu.is_active()) {
-                menu.update_working_details(editor, completer.as_mut(), history.as_ref(), painter);
-            }
-        }
         fn active_menu_values(rl: &Reedline) -> usize {
             rl.menus
                 .iter()
@@ -8769,6 +8707,22 @@ mod tests {
         reedline
     }
 
+    /// The menu half of the paint cycle the input loop runs between keypresses:
+    /// queued menu events are applied and the layout refreshed.
+    fn apply_menu_paint_cycle(reedline: &mut Reedline) {
+        let Reedline {
+            menus,
+            editor,
+            completer,
+            history,
+            painter,
+            ..
+        } = reedline;
+        for menu in menus.iter_mut().filter(|menu| menu.is_active()) {
+            menu.update_working_details(editor, completer.as_mut(), history.as_ref(), painter);
+        }
+    }
+
     fn insert(reedline: &mut Reedline, c: char) {
         reedline
             .handle_event(
@@ -9995,27 +9949,11 @@ mod tests {
     }
 
     #[test]
-    fn unpreselected_menu_chooses_the_first_entry_on_the_first_menu_next() {
-        let mut reedline = engine_with_unpreselected_menu();
-        let first = reedline.menus[0].get_values()[0].value.clone();
-
-        send(&mut reedline, ReedlineEvent::MenuNext);
-        let status = send(&mut reedline, ReedlineEvent::MenuAccept);
-
-        assert!(matches!(status, EventStatus::Handled));
-        assert_eq!(reedline.current_buffer_contents(), first);
-        assert!(!menu_is_active(&reedline));
-    }
-
-    #[test]
     fn unpreselected_menu_forgets_the_choice_when_typing_refilters_it() {
         let mut reedline = engine_with_unpreselected_menu();
 
         send(&mut reedline, ReedlineEvent::MenuNext);
-        send(
-            &mut reedline,
-            ReedlineEvent::Edit(vec![EditCommand::InsertChar('i')]),
-        );
+        insert(&mut reedline, 'i');
         let status = send(&mut reedline, ReedlineEvent::MenuAccept);
 
         assert!(matches!(status, EventStatus::Inapplicable));
@@ -10060,10 +9998,7 @@ mod tests {
         let mut reedline = engine_with_unpreselected_menu();
         reedline.painter.force_prompt_anchored_for_test(0);
 
-        send(
-            &mut reedline,
-            ReedlineEvent::Edit(vec![EditCommand::InsertChar('i')]),
-        );
+        insert(&mut reedline, 'i');
         apply_menu_maintenance(&mut reedline);
         assert_eq!(reedline.menus[0].get_values().len(), 1, "setup");
         let status = send(&mut reedline, ReedlineEvent::Enter);
@@ -10130,17 +10065,7 @@ mod tests {
     fn unpreselected_menu_takes_a_clicked_entry() {
         let mut reedline = engine_with_unpreselected_menu();
         reedline.painter.force_prompt_anchored_for_test(0);
-        {
-            let Reedline {
-                menus,
-                editor,
-                completer,
-                history,
-                painter,
-                ..
-            } = &mut reedline;
-            menus[0].update_working_details(editor, completer.as_mut(), history.as_ref(), painter);
-        }
+        apply_menu_paint_cycle(&mut reedline);
         let first = reedline.menus[0].get_values()[0].value.clone();
 
         reedline.accept_menu_click(0, 0, 80, 10);

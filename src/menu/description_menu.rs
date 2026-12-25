@@ -295,8 +295,9 @@ impl DescriptionMenu {
         use_ansi_coloring: bool,
     ) -> String {
         let display_value = suggestion.display_value();
+        let is_selected = self.settings.selection_shown && index == self.index();
         if use_ansi_coloring {
-            if self.settings.selection_shown && index == self.index() {
+            if is_selected {
                 format!(
                     "{}{}{}{:>empty$}{}",
                     self.settings.color.selected_text_style.prefix(),
@@ -320,7 +321,7 @@ impl DescriptionMenu {
         } else {
             // If no ansi coloring is found, then the selection word is
             // the line in uppercase
-            let (marker, empty_space) = if self.settings.selection_shown && index == self.index() {
+            let (marker, empty_space) = if is_selected {
                 (">", empty_space.saturating_sub(1))
             } else {
                 ("", empty_space)
@@ -335,7 +336,7 @@ impl DescriptionMenu {
                 empty = empty_space,
             );
 
-            if self.settings.selection_shown && index == self.index() {
+            if is_selected {
                 line.to_uppercase()
             } else {
                 line

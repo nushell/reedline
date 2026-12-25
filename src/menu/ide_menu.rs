@@ -574,6 +574,7 @@ impl IdeMenu {
         padding: usize,
         marker_in_value: bool,
     ) -> String {
+        let is_selected = self.settings.selection_shown && index == self.index();
         let border_width = if self.default_details.border.is_some() {
             2
         } else {
@@ -610,7 +611,7 @@ impl IdeMenu {
 
             let suggestion_style = suggestion.style.unwrap_or(self.settings.color.text_style);
 
-            let styled_string = if self.settings.selection_shown && index == self.index() {
+            let styled_string = if is_selected {
                 style_suggestion(
                     &string,
                     &match_indices,
@@ -638,7 +639,7 @@ impl IdeMenu {
                 RESET,
                 vertical_border,
             )
-        } else if marker_in_value && self.settings.selection_shown && index == self.index() {
+        } else if marker_in_value && is_selected {
             // The marker takes its column from the padding right of the
             // value, or from the value when that already fills the row.
             let value_width = max_string_width.saturating_sub(PLAIN_MARKER.width());
@@ -792,9 +793,7 @@ impl IdeMenu {
     ) {
         const EMPTY_DIMENSION: u16 = 0;
 
-        let active_description = self
-            .shown_description()
-            .filter(|desc| !desc.is_empty());
+        let active_description = self.shown_description().filter(|desc| !desc.is_empty());
 
         if let Some(description) = active_description {
             // Horizontal space on the left and right (not including description)
