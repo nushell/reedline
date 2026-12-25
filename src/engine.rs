@@ -215,6 +215,11 @@ pub struct Reedline {
     deferred_menu_completion: Option<DeferredMenuCompletion>,
     // The line before the open menu changed it, for `MenuCancel`
     menu_origin: Option<MenuOrigin>,
+    // Whether the user picked the open menu's highlighted entry with a
+    // movement key or a click. Typing only refilters the menu, so its
+    // highlight follows the text without the user choosing it, and a submit
+    // event runs the typed line unless this is set.
+    menu_entry_chosen: bool,
 
     // Optional host hook that intercepts a lone `PasteSystem` paste
     // (see `crate::PasteInterceptor`). `PasteSystem` only exists under
@@ -637,6 +642,7 @@ impl Reedline {
             persistent_menus: false,
             deferred_menu_completion: None,
             menu_origin: None,
+            menu_entry_chosen: false,
             #[cfg(feature = "system_clipboard")]
             paste_interceptor: None,
             paste_burst: None,
@@ -1725,7 +1731,9 @@ impl Reedline {
 
         if accept_lone_value {
             // With a menu active this replaces in the buffer and deactivates, rather than
-            // submitting the line.
+            // submitting the line. The owed accept stands in for the Tab that asked for
+            // it, so the value counts as chosen.
+            self.menu_entry_chosen = true;
             self.handle_editor_event(prompt, ReedlineEvent::Enter)?;
         }
 
@@ -2160,9 +2168,18 @@ impl Reedline {
                 if self.active_menu().is_none() {
                     if let Some(index) = self.menus.iter().position(|menu| menu.name() == name) {
                         self.menu_origin = Some(MenuOrigin::of(&self.editor));
+                        // Opening the menu chooses nothing, not even when it
+                        // lists a single match: only a movement key, a click, or
+                        // the completion key on the open menu does. A lone value
+                        // accepted right below is the opening Tab's own
+                        // completion, not a submit accepting the highlight.
+                        // Without quick completions the lone match stays in the
+                        // menu, and Enter runs the typed line.
+                        self.menu_entry_chosen = false;
                         self.menus[index].menu_event(MenuEvent::Activate(self.quick_completions));
 
                         if self.decide_menu_completion(index, false) {
+                            self.menu_entry_chosen = true;
                             return self.handle_editor_event(prompt, ReedlineEvent::Enter);
                         }
 
@@ -2197,6 +2214,7 @@ impl Reedline {
                     {
                         menu.replace_in_buffer(&mut self.editor);
                         menu.menu_event(MenuEvent::Deactivate);
+                        self.menu_entry_chosen = false;
                         Ok(EventStatus::Handled)
                     }
                     _ => Ok(EventStatus::Inapplicable),
@@ -2222,6 +2240,9 @@ impl Reedline {
             }
             ReedlineEvent::MenuNext => {
                 if let Some(index) = self.menus.iter().position(|menu| menu.is_active()) {
+                    // Tab while the menu is open picks an entry, so a submit event
+                    // after it takes the highlight.
+                    self.menu_entry_chosen = true;
                     let menu = &self.menus[index];
                     // The second route to the lone-value accept, so it carries the same
                     // provisional guard as `decide_menu_completion`: accepting a lone
@@ -2242,55 +2263,13 @@ impl Reedline {
                     Ok(EventStatus::Inapplicable)
                 }
             }
-            ReedlineEvent::MenuPrevious => {
-                self.active_menu()
-                    .map_or(Ok(EventStatus::Inapplicable), |menu| {
-                        menu.menu_event(MenuEvent::PreviousElement);
-                        Ok(EventStatus::Handled)
-                    })
-            }
-            ReedlineEvent::MenuUp => {
-                self.active_menu()
-                    .map_or(Ok(EventStatus::Inapplicable), |menu| {
-                        menu.menu_event(MenuEvent::MoveUp);
-                        Ok(EventStatus::Handled)
-                    })
-            }
-            ReedlineEvent::MenuDown => {
-                self.active_menu()
-                    .map_or(Ok(EventStatus::Inapplicable), |menu| {
-                        menu.menu_event(MenuEvent::MoveDown);
-                        Ok(EventStatus::Handled)
-                    })
-            }
-            ReedlineEvent::MenuLeft => {
-                self.active_menu()
-                    .map_or(Ok(EventStatus::Inapplicable), |menu| {
-                        menu.menu_event(MenuEvent::MoveLeft);
-                        Ok(EventStatus::Handled)
-                    })
-            }
-            ReedlineEvent::MenuRight => {
-                self.active_menu()
-                    .map_or(Ok(EventStatus::Inapplicable), |menu| {
-                        menu.menu_event(MenuEvent::MoveRight);
-                        Ok(EventStatus::Handled)
-                    })
-            }
-            ReedlineEvent::MenuPageNext => {
-                self.active_menu()
-                    .map_or(Ok(EventStatus::Inapplicable), |menu| {
-                        menu.menu_event(MenuEvent::NextPage);
-                        Ok(EventStatus::Handled)
-                    })
-            }
-            ReedlineEvent::MenuPagePrevious => {
-                self.active_menu()
-                    .map_or(Ok(EventStatus::Inapplicable), |menu| {
-                        menu.menu_event(MenuEvent::PreviousPage);
-                        Ok(EventStatus::Handled)
-                    })
-            }
+            ReedlineEvent::MenuPrevious => Ok(self.choose_menu_entry(MenuEvent::PreviousElement)),
+            ReedlineEvent::MenuUp => Ok(self.choose_menu_entry(MenuEvent::MoveUp)),
+            ReedlineEvent::MenuDown => Ok(self.choose_menu_entry(MenuEvent::MoveDown)),
+            ReedlineEvent::MenuLeft => Ok(self.choose_menu_entry(MenuEvent::MoveLeft)),
+            ReedlineEvent::MenuRight => Ok(self.choose_menu_entry(MenuEvent::MoveRight)),
+            ReedlineEvent::MenuPageNext => Ok(self.choose_menu_entry(MenuEvent::NextPage)),
+            ReedlineEvent::MenuPagePrevious => Ok(self.choose_menu_entry(MenuEvent::PreviousPage)),
             ReedlineEvent::HistoryHintComplete => Ok(self.accept_history_hint(true)),
             ReedlineEvent::HistoryHintWordComplete => Ok(self.accept_history_hint(false)),
             ReedlineEvent::Esc => {
@@ -2452,14 +2431,19 @@ impl Reedline {
                         )
                     {
                         menu.menu_event(MenuEvent::Deactivate);
+                        self.menu_entry_chosen = false;
                         return Ok(EventStatus::Handled);
                     }
                     if status == EditCommandStatus::Inapplicable {
                         return Ok(EventStatus::Inapplicable);
                     }
                     // What the user typed with a menu open is theirs, which a cancel
-                    // keeps.
+                    // keeps. The edit refilters the menu under the cursor, so an entry
+                    // picked before it is no longer the one the user chose; pressing
+                    // the completion key again, as opposed to typing, is a new pick.
                     self.menu_origin = Some(MenuOrigin::of(&self.editor));
+                    self.menu_entry_chosen =
+                        matches!(commands.first(), Some(EditCommand::Complete));
                     let menu = &mut self.menus[index];
                     if quick_complete {
                         menu.menu_event(MenuEvent::Edit(self.quick_completions));
@@ -2479,6 +2463,7 @@ impl Reedline {
                     let menu = &mut self.menus[index];
                     if !self.persistent_menus && self.editor.line_buffer().get_buffer().is_empty() {
                         menu.menu_event(MenuEvent::Deactivate);
+                        self.menu_entry_chosen = false;
                     } else {
                         menu.menu_event(MenuEvent::Edit(self.quick_completions));
                     }
@@ -2720,16 +2705,30 @@ impl Reedline {
         };
 
         menu.set_selection(index);
+        self.menu_entry_chosen = true;
     }
 
     fn active_menu(&mut self) -> Option<&mut ReedlineMenu> {
         self.menus.iter_mut().find(|menu| menu.is_active())
     }
 
+    /// Send a movement to the open menu and remember that the user picked its
+    /// highlighted entry, so a submit event takes it. Without an open menu
+    /// there is nothing to pick, and the key stays free for another binding.
+    fn choose_menu_entry(&mut self, event: MenuEvent) -> EventStatus {
+        let Some(menu) = self.active_menu() else {
+            return EventStatus::Inapplicable;
+        };
+        menu.menu_event(event);
+        self.menu_entry_chosen = true;
+        EventStatus::Handled
+    }
+
     fn deactivate_menus(&mut self) {
         // Nothing is left to complete into, nor to cancel back to.
         self.deferred_menu_completion = None;
         self.menu_origin = None;
+        self.menu_entry_chosen = false;
         self.menus
             .iter_mut()
             .for_each(|menu| menu.menu_event(MenuEvent::Deactivate));
@@ -3935,7 +3934,14 @@ impl Reedline {
 
     /// Offer an open menu first refusal on a keypress that would otherwise
     /// submit, and report whether it took it.
+    ///
+    /// Only an entry the user picked counts: a menu that merely opened and
+    /// refiltered while they typed has nothing the user chose to accept, so
+    /// the keypress goes on to mean what it says and runs the typed line.
     fn menu_took_the_key(&mut self, prompt: &dyn Prompt) -> io::Result<bool> {
+        if !self.menu_entry_chosen {
+            return Ok(false);
+        }
         Ok(matches!(
             self.handle_editor_event(prompt, ReedlineEvent::MenuAccept)?,
             EventStatus::Handled
@@ -3965,6 +3971,7 @@ impl Reedline {
         });
         if word_ended {
             menu.menu_event(MenuEvent::Deactivate);
+            self.menu_entry_chosen = false;
         }
     }
 
@@ -8555,6 +8562,57 @@ mod tests {
         }
     }
 
+    /// The paint cycle the input loop runs between keypresses: queued menu
+    /// events (activation, movement) are applied and the values refreshed, so
+    /// the next keypress sees the menu a user would have on screen.
+    fn apply_menu_paint_cycle(reedline: &mut Reedline) {
+        let Reedline {
+            menus,
+            editor,
+            completer,
+            history,
+            painter,
+            ..
+        } = reedline;
+        for menu in menus.iter_mut().filter(|menu| menu.is_active()) {
+            menu.update_working_details(editor, completer.as_mut(), history.as_ref(), painter);
+        }
+    }
+
+    fn active_menu_values(reedline: &Reedline) -> &[Suggestion] {
+        reedline
+            .menus
+            .iter()
+            .find(|menu| menu.is_active())
+            .map(|menu| menu.get_values())
+            .unwrap_or(&[])
+    }
+
+    /// Engine with `quick_completions` off over a buffer with exactly one
+    /// match, bound the way `examples/completions.rs` binds Tab.
+    fn lone_match_engine() -> Reedline {
+        let completer = Box::new(DefaultCompleter::new_with_wordlen(
+            vec![String::from("git")],
+            1,
+        ));
+        let completion_menu = ReedlineMenu::EngineCompleter(Box::new(
+            ColumnarMenu::default().with_name("completion_menu"),
+        ));
+        let mut reedline = Reedline::create()
+            .with_completer(completer)
+            .with_menu(completion_menu);
+        reedline.run_edit_commands(&[EditCommand::InsertString(String::from("gi"))]);
+        reedline.painter.force_prompt_anchored_for_test(0);
+        reedline
+    }
+
+    fn tab_binding() -> ReedlineEvent {
+        ReedlineEvent::UntilFound(vec![
+            ReedlineEvent::Menu(String::from("completion_menu")),
+            ReedlineEvent::MenuNext,
+        ])
+    }
+
     // --- a stale menu must not intercept Enter ---
     //
     // The completion menu stays active while the user types past it, and any
@@ -8563,12 +8621,13 @@ mod tests {
     // menu last highlighted (non-empty menu) at the end of a finished line.
 
     /// `Enter`, `Submit` and `SubmitOrNewline` all reach the line through
-    /// `MenuAccept`, so an open menu takes all three the same way.
+    /// `MenuAccept`, so a submit while a menu is open means the same for all
+    /// three: nothing was picked, so the typed line runs (#1396).
     #[rstest]
     #[case::enter(ReedlineEvent::Enter)]
     #[case::submit(ReedlineEvent::Submit)]
     #[case::submit_or_newline(ReedlineEvent::SubmitOrNewline)]
-    fn every_submit_event_accepts_an_open_menu(#[case] event: ReedlineEvent) {
+    fn every_submit_event_runs_the_line_past_an_unchosen_menu(#[case] event: ReedlineEvent) {
         let mut reedline = engine_with_active_menu(false, false);
         reedline.painter.force_prompt_anchored_for_test(0);
         apply_menu_maintenance(&mut reedline);
@@ -8577,14 +8636,229 @@ mod tests {
         let status = reedline.handle_event(&prompt, event).unwrap();
 
         assert!(
+            matches!(status, EventStatus::Exits(Signal::Success(ref s)) if s == "th"),
+            "the typed line ran instead of the highlighted entry"
+        );
+        assert!(!menu_is_active(&reedline), "and the menu closed behind it");
+    }
+
+    /// A picked entry is what a submit takes, whichever of the three
+    /// submit events delivers it.
+    #[rstest]
+    #[case::enter(ReedlineEvent::Enter)]
+    #[case::submit(ReedlineEvent::Submit)]
+    #[case::submit_or_newline(ReedlineEvent::SubmitOrNewline)]
+    fn every_submit_event_accepts_a_picked_entry(#[case] event: ReedlineEvent) {
+        let mut reedline = engine_with_active_menu(false, false);
+        reedline.painter.force_prompt_anchored_for_test(0);
+        apply_menu_maintenance(&mut reedline);
+        let prompt = DefaultPrompt::default();
+        let status = reedline
+            .handle_event(&prompt, ReedlineEvent::MenuNext)
+            .unwrap();
+        assert!(matches!(status, EventStatus::Handled));
+        apply_menu_paint_cycle(&mut reedline);
+
+        let status = reedline.handle_event(&prompt, event).unwrap();
+
+        assert!(
             matches!(status, EventStatus::Handled),
             "the menu takes the keypress"
         );
         assert!(!menu_is_active(&reedline), "and closes behind the accept");
-        assert_ne!(
+        assert_eq!(
             reedline.editor.get_buffer(),
-            "th",
-            "the selection reached the buffer"
+            "this",
+            "the entry MenuNext moved to reached the buffer"
+        );
+    }
+
+    /// Typing with a menu open refilters it under the cursor without picking
+    /// anything, so Enter runs the typed line even while the menu still
+    /// lists a match (#1396).
+    #[test]
+    fn enter_runs_text_typed_over_an_open_menu() {
+        let mut reedline = engine_with_active_menu(false, false);
+        reedline.painter.force_prompt_anchored_for_test(0);
+        let prompt = DefaultPrompt::default();
+        reedline
+            .handle_event(
+                &prompt,
+                ReedlineEvent::Edit(vec![EditCommand::InsertChar('i')]),
+            )
+            .unwrap();
+        apply_menu_maintenance(&mut reedline);
+        assert!(menu_is_active(&reedline));
+        assert_eq!(
+            reedline
+                .menus
+                .iter()
+                .find(|menu| menu.is_active())
+                .map(|menu| menu.get_values().len()),
+            Some(1),
+            "the refiltered menu still lists an entry Enter must not take"
+        );
+
+        let status = reedline
+            .handle_event(&prompt, ReedlineEvent::Enter)
+            .unwrap();
+
+        assert!(
+            matches!(status, EventStatus::Exits(Signal::Success(ref s)) if s == concat!("th", "i")),
+            "Enter took the menu highlight instead of running the typed line"
+        );
+        assert!(!menu_is_active(&reedline));
+    }
+
+    /// Tab opening a menu onto a single match picks nothing either: the
+    /// buffer still holds what was typed, and Enter runs that (#1396). Only
+    /// the completion key on the open menu takes the lone match.
+    #[test]
+    fn enter_runs_the_line_after_tab_opens_a_lone_match_menu() {
+        let mut reedline = lone_match_engine();
+        let prompt = DefaultPrompt::default();
+
+        let status = reedline.handle_event(&prompt, tab_binding()).unwrap();
+        assert!(matches!(status, EventStatus::Handled));
+        apply_menu_paint_cycle(&mut reedline);
+        assert!(menu_is_active(&reedline));
+        assert_eq!(
+            active_menu_values(&reedline)
+                .iter()
+                .map(|suggestion| suggestion.value.as_str())
+                .collect::<Vec<_>>(),
+            ["git"],
+            "the menu opened onto the only match"
+        );
+        assert_eq!(
+            reedline.editor.get_buffer(),
+            "gi",
+            "the opening Tab spliced nothing"
+        );
+
+        let status = reedline
+            .handle_event(&prompt, ReedlineEvent::Enter)
+            .unwrap();
+
+        assert!(
+            matches!(status, EventStatus::Exits(Signal::Success(ref s)) if s == "gi"),
+            "Enter took the lone match instead of running the typed line"
+        );
+        assert!(!menu_is_active(&reedline));
+    }
+
+    /// The lone match is still taken by the completion key on the open menu,
+    /// as before: the second Tab falls through to `MenuNext`, which accepts a
+    /// lone value into the line without submitting it.
+    #[test]
+    fn a_tab_on_the_open_lone_match_menu_takes_it() {
+        let mut reedline = lone_match_engine();
+        let prompt = DefaultPrompt::default();
+        reedline.handle_event(&prompt, tab_binding()).unwrap();
+        apply_menu_paint_cycle(&mut reedline);
+        assert!(menu_is_active(&reedline));
+
+        let status = reedline.handle_event(&prompt, tab_binding()).unwrap();
+        assert!(matches!(status, EventStatus::Handled));
+        assert!(!menu_is_active(&reedline));
+        assert_eq!(reedline.editor.get_buffer(), "git");
+
+        let status = reedline
+            .handle_event(&prompt, ReedlineEvent::Enter)
+            .unwrap();
+        assert!(
+            matches!(status, EventStatus::Exits(Signal::Success(ref s)) if s == "git"),
+            "the taken match is what the next Enter runs"
+        );
+    }
+
+    /// The rebuilt menu does hand its entry over once Tab picks it.
+    #[test]
+    fn enter_accepts_an_entry_picked_after_typing() {
+        let completer = Box::new(DefaultCompleter::new_with_wordlen(
+            vec![
+                String::from("thin"),
+                String::from("this"),
+                String::from("that"),
+            ],
+            1,
+        ));
+        let completion_menu = ReedlineMenu::EngineCompleter(Box::new(
+            ColumnarMenu::default().with_name("completion_menu"),
+        ));
+        let mut reedline = Reedline::create()
+            .with_completer(completer)
+            .with_menu(completion_menu);
+        reedline.run_edit_commands(&[EditCommand::InsertString(String::from("th"))]);
+        let prompt = DefaultPrompt::default();
+        reedline
+            .handle_event(
+                &prompt,
+                ReedlineEvent::Menu(String::from("completion_menu")),
+            )
+            .unwrap();
+        reedline.painter.force_prompt_anchored_for_test(0);
+        reedline
+            .handle_event(
+                &prompt,
+                ReedlineEvent::Edit(vec![EditCommand::InsertChar('i')]),
+            )
+            .unwrap();
+        apply_menu_maintenance(&mut reedline);
+        assert_eq!(
+            reedline
+                .menus
+                .iter()
+                .find(|menu| menu.is_active())
+                .map(|menu| menu.get_values().len()),
+            Some(2),
+            "two entries survive the refilter, so Tab has something to pick from"
+        );
+
+        let status = reedline
+            .handle_event(&prompt, ReedlineEvent::MenuNext)
+            .unwrap();
+        assert!(matches!(status, EventStatus::Handled));
+        apply_menu_paint_cycle(&mut reedline);
+        let status = reedline
+            .handle_event(&prompt, ReedlineEvent::Enter)
+            .unwrap();
+
+        assert!(matches!(status, EventStatus::Handled));
+        assert_eq!(
+            reedline.editor.get_buffer(),
+            "this",
+            "the entry MenuNext moved to reached the buffer"
+        );
+        assert!(!menu_is_active(&reedline));
+    }
+
+    /// A pick does not survive an edit: the menu refilters under the cursor,
+    /// so Enter goes back to meaning the typed line.
+    #[test]
+    fn an_edit_after_picking_returns_enter_to_the_line() {
+        let mut reedline = engine_with_active_menu(false, false);
+        reedline.painter.force_prompt_anchored_for_test(0);
+        let prompt = DefaultPrompt::default();
+        let status = reedline
+            .handle_event(&prompt, ReedlineEvent::MenuNext)
+            .unwrap();
+        assert!(matches!(status, EventStatus::Handled));
+        reedline
+            .handle_event(
+                &prompt,
+                ReedlineEvent::Edit(vec![EditCommand::InsertChar('i')]),
+            )
+            .unwrap();
+        apply_menu_maintenance(&mut reedline);
+
+        let status = reedline
+            .handle_event(&prompt, ReedlineEvent::Enter)
+            .unwrap();
+
+        assert!(
+            matches!(status, EventStatus::Exits(Signal::Success(ref s)) if s == concat!("th", "i")),
+            "a pick made before the edit still decided what Enter did"
         );
     }
 
