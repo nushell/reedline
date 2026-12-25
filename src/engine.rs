@@ -3955,10 +3955,23 @@ impl Reedline {
     /// Offer an open menu first refusal on a keypress that would otherwise
     /// submit, and report whether it took it.
     fn menu_took_the_key(&mut self, prompt: &dyn Prompt) -> io::Result<bool> {
-        Ok(matches!(
+        let pending = self
+            .menus
+            .iter()
+            .position(|menu| menu.is_active())
+            .is_some_and(|index| self.menu_choice_pending(index));
+        let took_it = matches!(
             self.handle_editor_event(prompt, ReedlineEvent::MenuAccept)?,
             EventStatus::Handled
-        ))
+        );
+        // A menu with nothing chosen leaves the key to the line, and the line
+        // is done with the menu either way: a submit closes it, and so must
+        // the newline an unfinished line gets instead, which would otherwise
+        // leave it open over a word the cursor has left.
+        if pending && !took_it {
+            self.deactivate_menus();
+        }
+        Ok(took_it)
     }
 
     /// Close an active menu when a typed character ends the word it was opened
@@ -9909,6 +9922,11 @@ mod tests {
     /// Engine with a completion menu built `with_preselect(false)` opened over
     /// "th", holding several values.
     fn engine_with_unpreselected_menu() -> Reedline {
+        engine_with_unpreselected_menu_over("th")
+    }
+
+    /// The same menu opened at the end of `line`, which has to end in "th".
+    fn engine_with_unpreselected_menu_over(line: &str) -> Reedline {
         let completer = Box::new(DefaultCompleter::new_with_wordlen(
             vec![
                 String::from("that"),
@@ -9927,7 +9945,7 @@ mod tests {
             .with_menu(completion_menu)
             .with_quick_completions(true);
 
-        reedline.run_edit_commands(&[EditCommand::InsertString(String::from("th"))]);
+        reedline.run_edit_commands(&[EditCommand::InsertString(String::from(line))]);
         send(
             &mut reedline,
             ReedlineEvent::Menu(String::from("completion_menu")),
@@ -9935,6 +9953,25 @@ mod tests {
         assert!(menu_is_active(&reedline), "setup");
         assert!(reedline.menus[0].get_values().len() > 1, "setup");
         reedline
+    }
+
+    /// An unfinished line gets a newline from Enter instead of being run. The
+    /// menu with nothing chosen closes all the same, since the cursor has left
+    /// the word it was opened for.
+    #[rstest]
+    #[case::enter(ReedlineEvent::Enter)]
+    #[case::submit_or_newline(ReedlineEvent::SubmitOrNewline)]
+    fn unpreselected_menu_closes_when_enter_breaks_an_unfinished_line(
+        #[case] event: ReedlineEvent,
+    ) {
+        let mut reedline = engine_with_unpreselected_menu_over("( th")
+            .with_validator(Box::new(crate::DefaultValidator));
+
+        let status = send(&mut reedline, event);
+
+        assert!(matches!(status, EventStatus::Handled), "{status:?}");
+        assert_eq!(reedline.current_buffer_contents(), "( th\n");
+        assert!(!menu_is_active(&reedline));
     }
 
     // Enter goes through `MenuAccept`, so declining it submits the line as typed.

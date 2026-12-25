@@ -189,7 +189,9 @@ pub trait Menu: Send {
 
     /// Whether to draw the selected entry as selected. The engine hides it
     /// while a menu built [`with_preselect(false)`](MenuBuilder::with_preselect)
-    /// has no entry chosen. A menu that ignores this always draws it.
+    /// has no entry chosen. A menu that ignores this always draws it, so one
+    /// built `with_preselect(false)` has to honor it, or it shows an entry as
+    /// selected that Enter does not take.
     fn set_selection_shown(&mut self, _shown: bool) {}
 
     /// Handles a menu event that reloads the menu's contents
@@ -401,8 +403,8 @@ impl MenuSettings {
         self
     }
 
-    /// Whether the first entry counts as chosen when the menu opens, the
-    /// default.
+    /// Whether the first entry counts as chosen when the menu opens. True
+    /// unless set otherwise.
     pub fn preselects(&self) -> bool {
         self.preselect
     }
@@ -554,13 +556,19 @@ pub trait MenuBuilder: Menu + Sized {
     /// Whether the first entry counts as chosen when the menu opens, as it
     /// does by default.
     ///
-    /// With `false` nothing is chosen until the user moves to an entry: the
-    /// first [`MenuNext`](crate::ReedlineEvent::MenuNext) chooses the first
-    /// one, typed text that refilters the menu clears the choice again, and
-    /// until then Enter submits the line as typed instead of accepting an
-    /// entry the user never looked at. A lone suggestion that quick
-    /// completions accept is still accepted. A menu filtering on whole
+    /// With `false` nothing is chosen until the user moves to an entry or
+    /// clicks one: the first [`MenuNext`](crate::ReedlineEvent::MenuNext),
+    /// [`MenuDown`](crate::ReedlineEvent::MenuDown) or
+    /// [`MenuRight`](crate::ReedlineEvent::MenuRight) chooses the first one,
+    /// typed text that refilters the menu clears the choice again, and until
+    /// then Enter submits the line as typed and closes the menu, instead of
+    /// accepting an entry the user never looked at. A lone suggestion that
+    /// quick completions accept is still accepted. A menu filtering on whole
     /// command lines, such as a history menu, wants the default.
+    ///
+    /// The engine cannot tell whether a menu acted on a move, so one the menu
+    /// ignores chooses the first entry as well. A menu of your own has to
+    /// implement [`Menu::set_selection_shown`] to go with this.
     #[must_use]
     fn with_preselect(mut self, preselect: bool) -> Self {
         self.settings_mut().preselect = preselect;
