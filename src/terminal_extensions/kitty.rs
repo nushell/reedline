@@ -68,9 +68,10 @@ const RESET_FLAGS: &[u8] = b"\x1b[=0;1u";
 /// platform the next program run from the prompt gets Ctrl+C as `CSI 99;5 u`
 /// instead of `^C`.
 ///
-/// Only the current entry is reset, so entries below it, such as one the host
-/// shell pushed before starting the editor, are kept. Terminals without the
-/// protocol ignore the sequence.
+/// Only the current entry is reset and nothing is popped, so entries below it
+/// are kept. If the host pushed its own flags right before starting the
+/// editor, that entry is the current one and is reset too. Terminals without
+/// the protocol ignore the sequence.
 fn reset_leftover_flags() {
     // Without virtual terminal processing the legacy Windows console would
     // print the sequence as text.
