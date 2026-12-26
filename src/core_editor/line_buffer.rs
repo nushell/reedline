@@ -458,7 +458,7 @@ impl LineBuffer {
         let start = self.lines[..pos].rfind('\n').map_or(0, |offset| offset + 1);
         let end = self.lines[pos..]
             .find('\n')
-            .map_or_else(|| self.lines.len(), |i| i + pos + 1);
+            .map_or(self.lines.len(), |i| i + pos + 1);
         start..end
     }
 
