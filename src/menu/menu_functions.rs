@@ -223,6 +223,18 @@ pub fn completer_input(
         }
         InputMode::Diff => {
             if let Some(old_string) = prev_input {
+                // A common prefix can include newly typed text when it repeats the
+                // start of the suffix. Prefer an insertion ending at the cursor.
+                let inserted = buffer
+                    .split_at_checked(insertion_point)
+                    .and_then(|(head, tail)| {
+                        let before = old_string.strip_suffix(tail)?;
+                        head.strip_prefix(before)
+                    });
+                if let Some(input) = inserted {
+                    return (input.to_owned(), insertion_point);
+                }
+
                 let (start, input) = string_difference(buffer, old_string);
                 if !input.is_empty() {
                     (input.to_owned(), start + input.len())
@@ -1654,6 +1666,12 @@ mod tests {
     #[case("foobar", 6, None, InputMode::Diff, "", 6)]
     #[case("foobar", 3, Some("foobar"), InputMode::Diff, "", 3)]
     #[case("foobar", 6, Some("foo"), InputMode::Diff, "bar", 6)]
+    #[case("zzoo", 1, Some("zoo"), InputMode::Diff, "z", 1)]
+    #[case("ls zzoo", 4, Some("ls zoo"), InputMode::Diff, "z", 4)]
+    #[case("é 猫猫", 6, Some("é 猫"), InputMode::Diff, "猫", 6)]
+    #[case("abax", 2, Some("ax"), InputMode::Diff, "ab", 2)]
+    #[case("foo", 3, Some("foobar"), InputMode::Diff, "", 3)]
+    #[case("", 0, Some("foo"), InputMode::Diff, "", 0)]
     #[case("foobar", 6, Some("for"), InputMode::Diff, "oba", 5)]
     #[case("foobar baz", 3, None, InputMode::FullBuffer, "foobar baz", 3)]
     fn test_completer_input(
