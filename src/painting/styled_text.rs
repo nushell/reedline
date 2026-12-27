@@ -243,14 +243,13 @@ fn format_continuation(
 /// at the newline, so it is drawn like the hint and marks those rows as not
 /// typed yet, rather than in the prompt's multiline color.
 ///
-/// `reflowed` is set when the frame painter draws the hint, see
+/// A marked indicator gets the reflowed prompt start, see
 /// [`SemanticPromptMarkers::reflowed_prompt_start`].
 pub(crate) fn continue_hint_lines(
     hint: String,
     prompt: &dyn Prompt,
     use_ansi_coloring: bool,
     semantic_markers: Option<&dyn SemanticPromptMarkers>,
-    reflowed: bool,
 ) -> String {
     if !hint.contains('\n') {
         return hint;
@@ -261,7 +260,7 @@ pub(crate) fn continue_hint_lines(
     let continuation = format_continuation(
         &strip_ansi(&prompt.render_prompt_multiline_indicator()),
         semantic_markers,
-        reflowed,
+        true,
     );
     // Without coloring the buffer drops its markers too, see
     // `render_around_insertion_point`.
@@ -776,7 +775,6 @@ mod test {
                 &DefaultPrompt::default(),
                 false,
                 None,
-                false,
             );
             assert_eq!(hint, "\n:::   foo: S,\n::: }");
         }
@@ -785,7 +783,7 @@ mod test {
         fn a_single_line_hint_is_left_alone() {
             let hint = "\x1b[2mfoo\x1b[0m";
             assert_eq!(
-                continue_hint_lines(hint.into(), &DefaultPrompt::default(), true, None, false),
+                continue_hint_lines(hint.into(), &DefaultPrompt::default(), true, None),
                 hint
             );
         }
@@ -797,7 +795,6 @@ mod test {
                 &DefaultPrompt::default(),
                 true,
                 None,
-                false,
             );
             assert_eq!(hint, "\x1b[2;37mab\n::: cd\x1b[0m");
         }
@@ -832,13 +829,8 @@ mod test {
 
         #[test]
         fn a_styled_indicator_does_not_end_the_hint_style() {
-            let hint = continue_hint_lines(
-                "\x1b[2mab\ncd\x1b[0m".into(),
-                &StyledIndicator,
-                true,
-                None,
-                false,
-            );
+            let hint =
+                continue_hint_lines("\x1b[2mab\ncd\x1b[0m".into(), &StyledIndicator, true, None);
             assert_eq!(hint, "\x1b[2mab\n::: cd\x1b[0m");
         }
     }

@@ -1,8 +1,5 @@
-//! The frame painter: lay the paint out as a `Frame` first, then draw it
-//! from the prompt's anchor row.
-//!
-//! The streaming painter in `painter.rs` draws every paint while the switch
-//! is off, see [`Painter::paints_frames`], and goes away with the switch.
+//! Painting: lay the paint out as a `Frame` first, then draw it from the
+//! prompt's anchor row.
 
 use crate::MenuPlacement;
 use nu_ansi_term::Style;
@@ -339,6 +336,51 @@ impl Painter {
         }
     }
 
+    /// Rows of the block the next paint draws with no menu open: the prompt,
+    /// the buffer and the hint, laid out as the paint lays them out.
+    ///
+    /// For the engine, which sizes the status line and the prompt footer
+    /// from them before it asks for either. One layout more, on a paint
+    /// that has one of the two to show only.
+    pub(crate) fn measure_block_rows(
+        &self,
+        prompt: &dyn Prompt,
+        lines: &PromptLines,
+        use_ansi_coloring: bool,
+    ) -> u16 {
+        let parts = PromptParts::new(
+            prompt,
+            &lines.prompt_str_left,
+            &lines.prompt_indicator,
+            &lines.continuation,
+            // As the paint: none on a terminal that cannot place the cursor.
+            if self.term_is_dumb {
+                ""
+            } else {
+                &lines.prompt_str_right
+            },
+            use_ansi_coloring,
+        );
+        let (before, after) = lines.frame_buffer();
+        layout(&LayoutInput {
+            prompt_left: &parts.left,
+            indicator: &parts.indicator,
+            continuation: &parts.continuation,
+            before,
+            after,
+            hint: lines.hint,
+            status: "",
+            footer: "",
+            prompt_right: &parts.right,
+            right_prompt_on_last_line: lines.right_prompt_on_last_line,
+            marks: None,
+            menu: None,
+            width: self.screen_width(),
+            height: self.screen_height(),
+        })
+        .block_rows()
+    }
+
     /// Rows `text` takes as a status line or a footer of a frame, wrapping
     /// included: what the layout counts, for the engine to set aside.
     pub(crate) fn frame_rows_of(&self, text: &str) -> u16 {
@@ -359,7 +401,7 @@ impl Painter {
     fn paint_marks(&self) -> Option<PaintMarks> {
         let markers = self.semantic_markers.as_deref()?;
         Some(PaintMarks {
-            prompt: self.primary_prompt_marker(true)?,
+            prompt: self.primary_prompt_marker()?,
             input: markers.command_input_start().into_owned(),
             continuation: markers
                 .reflowed_prompt_start(PromptKind::Secondary)
@@ -1068,7 +1110,6 @@ impl Painter {
     ) {
         let required = frame.block_rows().max(shown.end);
         self.last_required_lines = required;
-        self.large_buffer = required > height;
         // Only one that is on screen: on a row shown, above the bottom.
         self.exit_right_prompt = frame.right_prompt().and_then(|right| {
             let row = right
@@ -1081,13 +1122,9 @@ impl Painter {
             let bounds = RightPromptBounds {
                 row,
                 start_col: right.at.col,
-                end_col: right.at.col.saturating_add(right.width),
             };
             Some((right.text, bounds))
         });
-        // The streaming layout of an earlier paint is no longer on screen.
-        // Clicks map through the frame, see `Painter::click_in_frame`.
-        self.last_layout = None;
         let after_cursor = lines
             .exit_after_cursor
             .as_ref()
@@ -1140,43 +1177,5 @@ mod tests {
         assert!(parts
             .continuation
             .starts_with(&prompt.get_prompt_multiline_color().prefix().to_string()));
-    }
-
-    /// What one paint of a prompt, a buffer and a hint emits, which is a
-    /// paint the frame can draw. `frames` sets the switch, and `None` leaves
-    /// it as [`Painter::new`] made it.
-    fn paint_of_prompt_buffer_and_hint(frames: Option<bool>) -> String {
-        let prompt = DefaultPrompt::new(
-            crate::DefaultPromptSegment::Basic(String::from("p")),
-            crate::DefaultPromptSegment::Empty,
-        );
-        let lines = PromptLines::new(&prompt, PromptEditMode::Default, None, "ec", "ho", " hint");
-        let mut painter = Painter::new(W::capture());
-        painter.terminal_size = (20, 10);
-        painter.term_is_dumb = false;
-        painter.prompt_start_row.mark_verified(0);
-        if let Some(frames) = frames {
-            painter.set_paints_frames(frames);
-        }
-        painter
-            .repaint_buffer(&prompt, &lines, PromptEditMode::Default, None, true, &None)
-            .expect("repaint_buffer failed");
-        String::from_utf8_lossy(painter.stdout.captured()).into_owned()
-    }
-
-    #[test]
-    fn a_new_painter_does_not_paint_frames() {
-        assert!(!Painter::new(W::capture()).paints_frames());
-    }
-
-    /// The switch is off unless the host turns it on, and off means the
-    /// streaming painter's bytes, not the same screen by another route.
-    #[test]
-    fn without_the_switch_a_paint_emits_what_the_streaming_painter_does() {
-        let streaming = paint_of_prompt_buffer_and_hint(Some(false));
-        let frame = paint_of_prompt_buffer_and_hint(Some(true));
-        assert_ne!(frame, streaming, "the paint never reached the frame");
-
-        assert_eq!(paint_of_prompt_buffer_and_hint(None), streaming);
     }
 }
