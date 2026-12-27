@@ -735,10 +735,10 @@ impl Frame {
     ///
     /// The status line and the footer are commentary on the block, so they
     /// are the first to go, and each is shown whole or not at all. They are
-    /// shown only with a row to spare below them: the streaming painter
-    /// draws them on those terms (`Painter::status_room`), and the engine
-    /// asks the host for a status line on the same count. Among the two the
-    /// footer gives way first, see [`fit_status_rows`].
+    /// shown only with a row to spare below them: `Painter::status_room`
+    /// counts their room on those terms, and the engine asks the host for a
+    /// status line on the same count. Among the two the footer gives way
+    /// first, see [`fit_status_rows`].
     ///
     /// The block alone may fill the screen. Taller than that, it keeps its
     /// top for as long as the cursor's row fits below it, so the prompt

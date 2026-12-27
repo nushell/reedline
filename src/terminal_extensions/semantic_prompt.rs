@@ -52,13 +52,13 @@ pub trait SemanticPromptMarkers: Send + Sync {
     /// For `Right` prompts, this should return `P;k=r`.
     fn prompt_start(&self, kind: PromptKind) -> Cow<'_, str>;
 
-    /// Returns the escape sequence the frame painter emits in place of
+    /// Returns the escape sequence the painter emits in place of
     /// [`prompt_start`](Self::prompt_start).
     ///
-    /// On a resize the frame painter draws over the prompt where the
-    /// terminal's reflow left it, so the sequence returned here should ask
-    /// the terminal to reflow the prompt instead of erasing it for the shell
-    /// to draw again.
+    /// On a resize the painter draws over the prompt where the terminal's
+    /// reflow left it, so the sequence returned here should ask the
+    /// terminal to reflow the prompt instead of erasing it for the shell to
+    /// draw again.
     ///
     /// Defaults to `prompt_start(kind)`.
     fn reflowed_prompt_start(&self, kind: PromptKind) -> Cow<'_, str> {
@@ -117,7 +117,7 @@ impl SemanticPromptMarkers for Osc133Markers {
 
     /// `redraw=0` on a prompt start. Without it kitty and Ghostty erase the
     /// prompt on a resize, taking it for one the shell draws again from
-    /// scratch. The frame painter instead draws over the prompt where the
+    /// scratch. The painter instead draws over the prompt where the
     /// terminal's reflow left it, and over an erased one it moved up by the
     /// rows the reflow took away, leaving the first row of a prompt over two
     /// rows behind on every resize. With it they reflow the prompt as the
@@ -296,7 +296,7 @@ mod tests {
         );
     }
 
-    /// OSC 133 prompt starts the frame painter sends ask for `redraw=0`; the
+    /// OSC 133 prompt starts the painter sends ask for `redraw=0`; the
     /// right prompt's `P` is left as it is.
     #[test]
     fn test_osc133_reflowed_prompt_start_asks_for_no_redraw() {

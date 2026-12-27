@@ -466,10 +466,9 @@ pub(crate) enum PromptStartRow {
     Verified(u16),
     /// The row is not known and was never asked for: the prompt starts on
     /// the row the cursor was on when it began, and the cursor is this many
-    /// rows below that one now. Only the frame painter leaves it so. It
-    /// draws from the cursor and needs no more, and whatever does need the
-    /// screen row asks for the cursor then, see
-    /// `Painter::settle_floating_anchor`.
+    /// rows below that one now. The painter draws from the cursor and needs
+    /// no more, and whatever does need the screen row asks for the cursor
+    /// then, see `Painter::settle_floating_anchor`.
     Floating(u16),
     /// As [`PromptStartRow::Floating`], but something may have moved the
     /// cursor since. The next paint asks the terminal where it is.
@@ -978,10 +977,11 @@ impl Painter {
     /// room a menu laid out now gets when drawn, even when
     /// [`Painter::remaining_lines_real`] still reads the space before the scroll.
     ///
-    /// For a frame paint the rows below the block the frame has above its
-    /// menu, down to the cursor's row, which is where the layout starts the
-    /// menu's area: see `Painter::measure_block_under_menu`. The streaming
-    /// painter counts the prompt alone, also under a buffer of several rows.
+    /// For a block measured for a menu the rows below the block the frame
+    /// has above its menu, down to the cursor's row, which is where the
+    /// layout starts the menu's area: see
+    /// `Painter::measure_block_under_menu`. Without that measure the prompt
+    /// alone is counted, also under a buffer of several rows.
     pub(crate) fn remaining_lines_after_scroll(&self) -> u16 {
         let above = self.block_under_menu.unwrap_or(self.prompt_height);
         self.screen_height().saturating_sub(above)
@@ -990,10 +990,9 @@ impl Painter {
     /// Rows a menu that needs `min_rows` gets where the block above it
     /// leaves fewer, as below a buffer that fills the screen.
     ///
-    /// For a frame paint what the layout keeps for a menu, see
-    /// [`kept_menu_rows`](crate::painting::frame::kept_menu_rows). The
-    /// streaming painter draws such a menu from the anchor the paint before
-    /// left, so it answers with the rows below that.
+    /// For a block measured for a menu what the layout keeps for one, see
+    /// [`kept_menu_rows`](crate::painting::frame::kept_menu_rows). Without
+    /// that measure the rows below the anchor the paint before left.
     pub(crate) fn kept_menu_rows(&self, min_rows: u16) -> u16 {
         match self.block_under_menu {
             Some(_) => crate::painting::frame::kept_menu_rows(min_rows, self.screen_height()),
@@ -1008,7 +1007,7 @@ impl Painter {
     /// If you want the number of empty lines below the prompt,
     /// use [`Painter::remaining_lines_real`] instead.
     ///
-    /// For a frame paint the rows below the block above the menu once the
+    /// The rows below the block above the menu once the
     /// prompt is scrolled to the top, as
     /// `Painter::remaining_lines_after_scroll` has them: the paint makes
     /// that room, so a menu sized by this is the same wherever on the
@@ -1187,7 +1186,7 @@ impl Painter {
 
     /// Start a prompt on the row the cursor is on, or on the next one if
     /// something is left on that row, without asking the terminal where
-    /// the cursor is. For the frame painter, which draws from the cursor.
+    /// the cursor is. The painter draws from the cursor.
     ///
     /// The row is filled with as many spaces as the screen has columns,
     /// then the cursor is sent to the first column. From the first column
@@ -1349,8 +1348,8 @@ impl Painter {
     /// gives one. A resize that comes while the cursor answers is caught
     /// by the paint, see [`Painter::catch_up_with_terminal`].
     ///
-    /// A prompt the frame painter drew from the cursor is not asked for:
-    /// see `Painter::follow_reflow`.
+    /// A prompt drawn from the cursor is not asked for: see
+    /// `Painter::follow_reflow`.
     pub(crate) fn handle_resize(&mut self, width: u16, height: u16) {
         self.terminal_size = self.stdout.size().unwrap_or((width, height));
         // The terminal may have reflowed or cleared the marked row.

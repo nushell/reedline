@@ -214,7 +214,7 @@ fn shows_on_a_blank_cell(style: &Style) -> bool {
 /// (`\n` + `A;k=s` + indicator + `B`).
 ///
 /// `reflowed` takes [`SemanticPromptMarkers::reflowed_prompt_start`] as the
-/// `A`, for text the frame painter draws.
+/// `A`, for text the painter draws.
 fn format_continuation(
     multiline_prompt: &str,
     semantic_markers: Option<&dyn SemanticPromptMarkers>,
