@@ -19,5 +19,5 @@ pub(crate) use layout::{
 pub(crate) use map::region_map_of;
 pub(crate) use write::{
     any_may_run_over, make_room, rows_above_cursor_after_reflow, rows_drawn, write_frame, OnScreen,
-    Place,
+    Place, Room,
 };

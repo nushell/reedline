@@ -387,6 +387,93 @@ impl PainterSuspendedState {
     }
 }
 
+/// The screen row the prompt block is held to.
+///
+/// Output printed while the host runs a command is never held to it: the
+/// block is placed when it is painted, on every paint. Output that reaches
+/// past the anchor is scrolled up until its last row sits right above the
+/// block, and output that ends short of it leaves the rows in between
+/// empty.
+///
+/// A block too tall for the rows from the anchor down starts further up for
+/// as long as it is that tall, into empty rows where there are any and by
+/// scrolling the output otherwise, and goes back once it fits again. The
+/// output it scrolled away does not come back: it is in scrollback.
+///
+/// The row is found by asking the terminal where the cursor is, once per
+/// prompt. On a terminal that does not answer the block stays in the flow.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PromptAnchor {
+    /// Right below whatever was printed last.
+    #[default]
+    Flow,
+    /// Starting on this row, counted from the top from 0. A row past the end
+    /// of the screen is the last one.
+    Row(u16),
+    /// Ending on the last row, however many rows the block has.
+    Bottom,
+}
+
+impl PromptAnchor {
+    /// The row a block of `rows` rows is wanted on, on a screen of `height`
+    /// rows. `None` leaves it where it is.
+    pub(crate) fn wanted_row(self, rows: u16, height: u16) -> Option<u16> {
+        match self {
+            PromptAnchor::Flow => None,
+            PromptAnchor::Row(row) => Some(row),
+            PromptAnchor::Bottom => Some(height.saturating_sub(rows)),
+        }
+    }
+
+    /// The rows from the anchor to the end of a screen of `height` rows,
+    /// which is what a block gets without leaving its anchor.
+    fn rows_below(self, height: u16) -> u16 {
+        match self {
+            PromptAnchor::Row(row) => height.saturating_sub(row).max(1),
+            PromptAnchor::Flow | PromptAnchor::Bottom => height,
+        }
+    }
+}
+
+/// What an anchored paint leaves for the next one: the block's row, and the
+/// first row above it that the host's output does not reach. The rows from
+/// `floor` up to `anchor` are empty.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Placed {
+    pub(crate) floor: u16,
+    pub(crate) anchor: u16,
+}
+
+/// Where an anchored paint puts its block, from [`place_block`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Placement {
+    /// Rows to scroll the screen up by before drawing.
+    pub(crate) scroll: u16,
+    /// Screen row of the block's first row, after the scroll.
+    pub(crate) anchor: u16,
+    /// The floor after the scroll.
+    pub(crate) floor: u16,
+}
+
+/// Place a block of `rows` rows on a screen of `height` rows.
+///
+/// `wanted` is the row it should start on. `floor` is the first row the
+/// host's output does not reach: the block can start there or anywhere below
+/// at no cost, and every row it starts above the floor is a row the output
+/// has to scroll up by.
+///
+/// The block never ends below the last row, so one too tall to start on
+/// `wanted` starts as far up as it needs.
+pub(crate) fn place_block(wanted: u16, floor: u16, rows: u16, height: u16) -> Placement {
+    let anchor = wanted.min(height.saturating_sub(rows));
+    let scroll = floor.saturating_sub(anchor);
+    Placement {
+        scroll,
+        anchor,
+        floor: floor - scroll,
+    }
+}
+
 /// Screen bounds of the right prompt when it is visible.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RightPromptBounds {
@@ -561,6 +648,18 @@ pub struct Painter {
     /// Columns kept free to the right of the right prompt, see
     /// [`Reedline::with_right_prompt_margin`](crate::Reedline::with_right_prompt_margin).
     right_prompt_margin: u16,
+    /// Screen row the buffer ended on in the last paint, which is the row
+    /// the exit path leaves the entry's last text on. Only kept for a block
+    /// held to a row, see [`Painter::free_the_anchor_row`].
+    exit_end_row: Option<u16>,
+    /// The row paints hold the block to. See [`PromptAnchor`].
+    prompt_anchor: PromptAnchor,
+    /// Where the last anchored paint put the block, and the floor it had
+    /// then. See [`Painter::floor_of`].
+    placed: Option<Placed>,
+    /// Set for the paint that ends an entry, which stays on the row the
+    /// block is on. See [`Painter::end_the_entry_on_its_row`].
+    ending_entry: bool,
     /// Optional semantic prompt markers for terminal integration (OSC 133/633)
     semantic_markers: Option<Box<dyn SemanticPromptMarkers>>,
     /// Whether the prompt on screen got its full prompt start marker, so the
@@ -745,6 +844,10 @@ impl Painter {
             after_cursor_lines: None,
             exit_right_prompt: None,
             right_prompt_margin: DEFAULT_RIGHT_PROMPT_MARGIN,
+            exit_end_row: None,
+            prompt_anchor: PromptAnchor::default(),
+            placed: None,
+            ending_entry: false,
             semantic_markers: None,
             prompt_marked: false,
             cursor_hidden: false,
@@ -793,6 +896,38 @@ impl Painter {
     /// Returns a reference to the semantic prompt markers, if any
     pub(crate) fn semantic_markers(&self) -> Option<&dyn SemanticPromptMarkers> {
         self.semantic_markers.as_deref()
+    }
+
+    /// Sets the row paints hold the prompt block to. See [`PromptAnchor`].
+    pub(crate) fn set_prompt_anchor(&mut self, anchor: PromptAnchor) {
+        self.prompt_anchor = anchor;
+        self.placed = None;
+    }
+
+    /// Keep the next paint on the row the block is on, whatever the
+    /// anchor wants: for the paint that ends an entry.
+    ///
+    /// That paint is shorter than the ones before it, with no status line
+    /// or footer and the transient prompt. Under [`PromptAnchor::Bottom`]
+    /// it would move down to end on the last row and leave the rows it had
+    /// above empty, between the output before and the entry, for good.
+    pub(crate) fn end_the_entry_on_its_row(&mut self) {
+        self.ending_entry = true;
+    }
+
+    /// The first row the host's output does not reach, for a block on
+    /// `anchor`.
+    ///
+    /// That is `anchor` itself unless an anchored paint put the block there
+    /// and left empty rows above it. What that paint recorded holds only
+    /// while the block is still on the row it chose. Whoever moves the block
+    /// to a row of its own choosing clears `placed`, since the new row can
+    /// happen to be the old one.
+    pub(crate) fn floor_of(&self, anchor: u16) -> u16 {
+        match self.placed {
+            Some(placed) if placed.anchor == anchor => placed.floor,
+            _ => anchor,
+        }
     }
 
     /// The marker that opens the primary prompt on this paint, if markers
@@ -996,7 +1131,11 @@ impl Painter {
     /// alone is counted, also under a buffer of several rows.
     pub(crate) fn remaining_lines_after_scroll(&self) -> u16 {
         let above = self.block_under_menu.unwrap_or(self.prompt_height);
-        self.screen_height().saturating_sub(above)
+        // A block held to a row gets the rows from there down, so the menu
+        // opens below the prompt instead of pushing it up.
+        self.prompt_anchor
+            .rows_below(self.screen_height())
+            .saturating_sub(above)
     }
 
     /// Rows a menu that needs `min_rows` gets where the block above it
@@ -1113,7 +1252,10 @@ impl Painter {
     /// Establishes the prompt's start row for a new line editor invocation by
     /// asking the terminal where the cursor is.
     fn anchor_prompt(&mut self, suspended_state: Option<&PainterSuspendedState>) -> Result<()> {
-        // A new prompt, wherever it lands.
+        // A new prompt, wherever it lands: the host printed since the last
+        // one, so the rows an anchored paint left empty may not be.
+        self.placed = None;
+        self.exit_end_row = None;
         self.remark_prompt();
         // A new prompt gets a query of its own again, unless the terminal
         // went silent and no probe is due. Also for a prompt drawn from the
@@ -1364,6 +1506,9 @@ impl Painter {
     /// where no frame is left to count from: see `Painter::follow_reflow`.
     pub(crate) fn handle_resize(&mut self, width: u16, height: u16) {
         self.terminal_size = self.stdout.size().unwrap_or((width, height));
+        // Rows rewrap at the new width, the empty ones above an anchored
+        // block among them.
+        self.placed = None;
         // The terminal may have reflowed or cleared the marked row.
         self.remark_prompt();
         let term = var_os("TERM");
@@ -1539,7 +1684,45 @@ impl Painter {
                 .queue(ResetColor)?
                 .queue(RestorePosition)?;
         }
-        self.end_line()
+        self.stdout.queue(Print("\n"))?;
+        self.free_the_anchor_row()?;
+        self.stdout.flush()
+    }
+
+    /// On the way out of `read_line`, scroll the entry up until the cursor,
+    /// which is where the host prints next, is on the anchored row.
+    ///
+    /// The entry is output from here on, and the scroll that takes output off
+    /// the anchored row is otherwise the next prompt's first paint. That one
+    /// comes after the host ran the line and rendered a prompt, so the entry
+    /// would sit on the anchored row for all that time and then jump.
+    /// Scrolled here, it leaves in the write that ends it, and a line that
+    /// prints nothing brings the next prompt back with no scroll at all.
+    ///
+    /// Nothing to do under [`PromptAnchor::Bottom`]: the line break on the
+    /// last row has scrolled already.
+    ///
+    /// The cursor is moved relative to where it is, not to a row worked out
+    /// here. Should `exit_end_row` be off, the scroll is too, but the cursor
+    /// is still right below the entry.
+    fn free_the_anchor_row(&mut self) -> Result<()> {
+        let end_row = self.exit_end_row.take();
+        let (PromptAnchor::Row(row), Some(end_row)) = (self.prompt_anchor, end_row) else {
+            return Ok(());
+        };
+        let last_row = self.screen_height().saturating_sub(1);
+        // After the line break, which scrolled instead when the entry ended
+        // on the last row.
+        let cursor_row = end_row.saturating_add(1).min(last_row);
+        let scroll = cursor_row.saturating_sub(row.min(last_row));
+        if scroll > 0 {
+            self.stdout.queue(SavePosition)?;
+            self.queue_universal_scroll(scroll)?;
+            self.stdout
+                .queue(RestorePosition)?
+                .queue(cursor::MoveUp(scroll))?;
+        }
+        Ok(())
     }
 
     /// Commits `messages` to the screen above the prompt block, one row per
@@ -1588,7 +1771,11 @@ impl Painter {
         if let PromptStartRow::Floating(below) = self.prompt_start_row {
             return self.print_external_message_from_cursor(&messages, below);
         }
-        let start = self.prompt_start_row.last_known_row();
+        // Right below the output, which is above the block's row when an
+        // anchored paint left empty rows between the two. The messages are
+        // output from here on, so those rows are no longer known to be empty.
+        let start = self.floor_of(self.prompt_start_row.last_known_row());
+        self.placed = None;
         let start_verified = matches!(self.prompt_start_row, PromptStartRow::Verified(_));
         // Invalidate before the first queued byte: a `?` early-return below
         // must not leave bytes in the buffer with the cache still claiming

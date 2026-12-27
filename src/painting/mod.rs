@@ -9,7 +9,7 @@ mod utils;
 #[cfg(test)]
 pub(crate) use frame::region_map_of;
 pub(crate) use painter::FrameClick;
-pub use painter::{Painter, TerminalTakenSignal};
+pub use painter::{Painter, PromptAnchor, TerminalTakenSignal};
 pub(crate) use painter::{PainterSuspendedState, W};
 pub(crate) use prompt_lines::PromptLines;
 pub(crate) use styled_text::continue_hint_lines;

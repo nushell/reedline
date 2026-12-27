@@ -271,7 +271,7 @@ pub use enums::{
 };
 
 mod painting;
-pub use painting::{Painter, StyledText, TerminalTakenSignal};
+pub use painting::{Painter, PromptAnchor, StyledText, TerminalTakenSignal};
 
 mod engine;
 pub use engine::{EditorCommand, MouseClickMode, Reedline, RepaintSignal};
