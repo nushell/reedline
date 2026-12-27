@@ -325,7 +325,7 @@ pub(crate) fn write_frame(
         }
 
         let cells = &row.cells[from..];
-        pen.tell(last_mark(&row.cells[..from]).or_else(&above), cells, out)?;
+        pen.tell(last_mark(&row.cells[..from]).or_else(above), cells, out)?;
         styled.put(cells);
         out.queue(Print(styled.take_plain()))?;
         pen.wrote(cells);
