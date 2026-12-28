@@ -5186,6 +5186,9 @@ mod test {
     #[case("  ", 1, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word, ..Default::default() }, "", 0, "  ")] // only whitespace at end
     #[case("hello  ", 5, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word, ..Default::default() }, "hello", 5, "  ")] // trailing whitespace at string end
     #[case("  hello", 0, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word, ..Default::default() }, "hello", 0, "  ")] // leading whitespace at string start
+    #[case("é b", 2, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word, ..Default::default() }, "éb", 2, " ")] // after a multi-byte character
+    #[case("日本  b", 7, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::BigWord, ..Default::default() }, "日本b", 6, "  ")] // after a wide character (big word)
+    #[case("é ", 2, TextObject { scope: TextObjectScope::Around, object_type: TextObjectType::Word, ..Default::default() }, "é", 2, " ")] // trailing, after a multi-byte character
     fn test_text_object_in_whitespace(
         #[case] input: &str,
         #[case] cursor_pos: usize,
