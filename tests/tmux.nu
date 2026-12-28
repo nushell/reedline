@@ -9,10 +9,11 @@ def --wrapped mux [dir: path, ...args: string] {
     ^env -i $"PATH=($path)" $"HOME=($dir)" SHELL=/bin/sh LC_ALL=C.UTF-8 tmux -f /dev/null -S $socket ...$args
 }
 
-# Start `program` in `cwd`, in a pane `width` columns wide.
-def start [dir: path, cwd: path, program: path, width: int] {
+# Start `command` in `cwd`, in a pane `width` columns wide. Assignments before
+# the program set its environment, as `env` takes them.
+def start [dir: path, cwd: path, width: int, ...command: string] {
     # Bound the server lifetime even if Nu is killed before finally runs.
-    mux $dir new-session -d -x $"($width)" -y $"($HEIGHT)" -c $cwd env $program ';' run-shell -b -d 30 -C kill-server
+    mux $dir new-session -d -x $"($width)" -y $"($HEIGHT)" -c $cwd env ...$command ';' run-shell -b -d 30 -C kill-server
     mux $dir set-option -gw scroll-on-clear on
 }
 
@@ -39,7 +40,7 @@ def wait-for [dir: path, text: string] {
 # push the previous prompt into tmux scrollback (#1062).
 def "test wrap" [dir: path, examples: path] {
     # A fixed working directory gives the example a short, predictable prompt.
-    start $dir / ($examples | path join basic) 40
+    start $dir / 40 ($examples | path join basic)
     wait-for $dir '/>'
 
     let line = '0123456789012345678901234567890123456789'
@@ -58,7 +59,7 @@ def "test wrap" [dir: path, examples: path] {
 # stays (#1411).
 def "test resize" [dir: path, examples: path, widths: list<int>, --click] {
     # The demo writes its history into the working directory.
-    start $dir $dir ($examples | path join demo) 90
+    start $dir $dir 90 ($examples | path join demo)
     let prompt = $"reedline ($dir)"
     wait-for $dir $prompt
     # Only the prompt with its right prompt is left on the screen, with one
@@ -104,6 +105,75 @@ def "test resize" [dir: path, examples: path, widths: list<int>, --click] {
     wait-for $dir '! text'
 }
 
+# Wait until the anchored prompt, holding `line`, starts on `row`, and all the
+# text in the pane and its scrollback is `above` and the prompt, each once.
+def wait-for-anchored [dir: path, row: int, line: string, above: list<string>] {
+    let prompt = $"reedline ($dir) > ($line)"
+    let in_place = {|rows|
+        let text = mux $dir capture-pane -p -S - | lines | where { is-not-empty }
+            | str replace --regex ' +\d\d/\d\d/.*' "" # the right prompt
+        ($rows | get --optional $row | default "" | str starts-with $prompt) and $text == [...$above $prompt]
+    }
+    let what = $"'($line)' on row ($row), below ($above)"
+    wait-until $dir $what $in_place
+    # A repaint still to come has to leave it there.
+    sleep 100ms
+    if not (do $in_place (mux $dir capture-pane -p | lines)) {
+        fail $dir $"The prompt did not stay: ($what)"
+    }
+}
+
+# An anchored prompt goes back to its row when the window got another size and
+# when an editor had the screen, and the output above it stays. `row` says
+# where the prompt belongs in a window of a given height.
+def "test anchor" [dir: path, examples: path, anchor: string, row: closure] {
+    # The first time it prints like a command, scrolling the screen. After
+    # that it takes the alternate screen, as vim does.
+    let editor = $dir | path join editor
+    [
+        "#!/bin/sh"
+        "if grep -q text \"$1\"; then"
+        "    printf '\\nprinted %s' 1 2 3 4 5 6 7 8 9"
+        "    echo"
+        "    printf printing > \"$1\""
+        "else"
+        "    printf '\\033[?1049h\\033[2J\\033[Halternate'"
+        "    sleep 0.2"
+        "    printf '\\033[?1049l'"
+        "    printf alternate > \"$1\""
+        "fi"
+    ] | str join (char newline) | save $editor
+    chmod +x $editor
+
+    let demo = $examples | path join demo
+    start $dir $dir 90 $"EDITOR=($editor)" $demo $"--anchor=($anchor)"
+    wait-for $dir $"reedline ($dir)"
+    for command in ["footer off" "status off" clear one two] {
+        mux $dir send-keys -l $command
+        mux $dir send-keys Enter
+    }
+    mux $dir send-keys -l text
+
+    mut above = ["! one" "Our buffer: one" "! two" "Our buffer: two"]
+    wait-for-anchored $dir (do $row $HEIGHT) text $above
+    let heights = [[90 5] [90 8] [90 3] [90 12] [90 8]]
+    # tmux wraps the row of the right prompt in two in a narrower pane, and
+    # pushes the first of them into scrollback if it was on the top row. No
+    # program can take it back from there.
+    let widths = if $anchor == top { [] } else { [[45 8] [90 8] [60 6] [90 8]] }
+    for size in ($heights ++ $widths) {
+        mux $dir resize-window -x $"($size.0)" -y $"($size.1)"
+        wait-for-anchored $dir (do $row $size.1) text $above
+    }
+
+    # What the editor printed is output, and so is the prompt it began under.
+    mux $dir send-keys C-o
+    $above ++= [$"reedline ($dir) > text" ...(1..9 | each {|n| $"printed ($n)" })]
+    wait-for-anchored $dir (do $row $HEIGHT) printing $above
+    mux $dir send-keys C-o
+    wait-for-anchored $dir (do $row $HEIGHT) alternate $above
+}
+
 # Run `test` with a directory of its own, and stop its tmux server after.
 def run-test [name: string, test: closure] {
     # Not the default directory: on macOS its path is too long for a socket.
@@ -125,5 +195,14 @@ def main [examples: path] {
     }
     run-test 'a window resized after a click leaves no rows behind' {|dir|
         test resize $dir $examples [70 90 70 90] --click
+    }
+    run-test "a prompt anchored to the top row stays on it" {|dir|
+        test anchor $dir $examples top {|_| 0 }
+    }
+    run-test "a prompt anchored to a row stays on it" {|dir|
+        test anchor $dir $examples "3" {|height| [3 ($height - 1)] | math min }
+    }
+    run-test "a prompt anchored to the bottom stays on the last row" {|dir|
+        test anchor $dir $examples bottom {|height| $height - 1 }
     }
 }
