@@ -3114,6 +3114,14 @@ impl Reedline {
         if !self.hints_active() || self.active_menu().is_some() {
             return EventStatus::Inapplicable;
         }
+        // Checked before the buffer end: a block caret resting on the last
+        // closer counts as at the end, but the text belongs before it.
+        let closers = self.trailing_closers_for_hint().map(str::to_owned);
+        // Within the line no hint can be accepted. The keys that move there
+        // try this first, so leave before a lookup, often a history search.
+        if closers.is_none() && !self.editor.is_cursor_at_buffer_end() {
+            return EventStatus::Inapplicable;
+        }
         // Reuse the last lookup even if shared history has changed. An
         // earlier key in this batch may have changed the text or cursor
         // before the next repaint. The lookup alone does not mean the hint
@@ -3139,9 +3147,7 @@ impl Reedline {
             return EventStatus::Inapplicable;
         }
 
-        // Checked before the buffer end: a block caret resting on the last
-        // closer counts as at the end, but the text belongs before it.
-        if let Some(closers) = self.trailing_closers_for_hint().map(str::to_owned) {
+        if let Some(closers) = closers {
             let offsets = closer_offsets_for_hint(
                 self.highlighter.as_ref(),
                 self.editor.get_buffer(),
@@ -3164,13 +3170,9 @@ impl Reedline {
             return EventStatus::Handled;
         }
 
-        if self.editor.is_cursor_at_buffer_end() {
-            self.editor.prepare_append_at_buffer_end();
-            self.run_edit_commands(&[EditCommand::InsertString(accepted)]);
-            EventStatus::Handled
-        } else {
-            EventStatus::Inapplicable
-        }
+        self.editor.prepare_append_at_buffer_end();
+        self.run_edit_commands(&[EditCommand::InsertString(accepted)]);
+        EventStatus::Handled
     }
 
     /// The text the hinter is asked about. With only auto-pair closers after
@@ -10874,6 +10876,52 @@ mod tests {
             .unwrap();
         drive(&mut rl, &[key(KeyCode::Esc), key(KeyCode::Right)]);
         assert_eq!(buffer_and_cursor(&rl), ("help me", 7));
+    }
+
+    /// Counts its lookups, which for a history hinter are searches.
+    struct CountingHinter(Arc<std::sync::atomic::AtomicUsize>);
+    impl Hinter for CountingHinter {
+        fn handle(&mut self, _: &str, _: usize, _: &dyn History, _: bool, _: &str) -> String {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.complete_hint()
+        }
+        fn complete_hint(&self) -> String {
+            " more".to_string()
+        }
+        fn next_hint_token(&self) -> String {
+            self.complete_hint()
+        }
+        fn continues_text_before_cursor(&self) -> bool {
+            true
+        }
+    }
+
+    // Moving within the line tries the hint first, on every key. Where none
+    // can be accepted, the hinter is asked only for the paint of the batch.
+    #[rstest]
+    #[case::by_character("hello world", KeyModifiers::NONE, 3)]
+    #[case::by_word("one two three four", KeyModifiers::CONTROL, 13)]
+    // The closer follows other text, so the hint cannot go in its place.
+    #[case::before_text_and_a_closer("(hello", KeyModifiers::NONE, 3)]
+    fn moving_within_the_line_looks_up_no_hint(
+        #[case] typed: &str,
+        #[case] modifiers: KeyModifiers,
+        #[case] cursor: usize,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let mut rl = seam_engine(Box::<crate::Emacs>::default())
+            .with_auto_pairs(AutoPairs::new([('(', ')')]))
+            .with_hinter(Box::new(CountingHinter(Arc::clone(&lookups))));
+        drive(&mut rl, &typed.chars().map(ch).collect::<Vec<_>>());
+        lookups.store(0, Ordering::Relaxed);
+
+        let right = KeyEvent::new(KeyCode::Right, modifiers);
+        drive(&mut rl, &[key(KeyCode::Home), right, right, right]);
+
+        assert_eq!(lookups.load(Ordering::Relaxed), 1);
+        assert_eq!(rl.editor.insertion_point(), cursor);
     }
 
     // The exit path reprints what follows the cursor. While the hint is drawn
