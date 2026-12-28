@@ -99,7 +99,10 @@ impl ParsedViSequence {
     ///
     /// <https://github.com/vim/vim/blob/140f6d0eda7921f2f0b057ec38ed501240903fc3/runtime/doc/motion.txt#L64-L70>
     fn total_multiplier(&self) -> usize {
-        self.multiplier.unwrap_or(1) * self.count.unwrap_or(1)
+        self.multiplier
+            .unwrap_or(1)
+            .saturating_mul(self.count.unwrap_or(1))
+            .min(u16::MAX as usize)
     }
 
     fn apply_multiplier(&self, raw_events: Option<Vec<ReedlineOption>>) -> ReedlineEvent {
@@ -467,6 +470,23 @@ mod tests {
         let output = vi_parse(&input);
         assert_eq!(output.multiplier, Some(u16::MAX as usize));
         assert_eq!(output.command, Some(Command::DeleteChar));
+    }
+
+    #[test]
+    fn count_product_is_capped() {
+        let input: Vec<char> = "99999d99999w".chars().collect();
+        let output = vi_parse(&input);
+        assert_eq!(output.total_multiplier(), u16::MAX as usize);
+    }
+
+    #[test]
+    fn oversized_count_product_does_not_blow_up_dispatch() {
+        let input: Vec<char> = "99999d99999w".chars().collect();
+        let output = vi_parse(&input);
+        match output.to_reedline_event(&mut Vi::default()) {
+            ReedlineEvent::Multiple(events) => assert!(events.len() <= u16::MAX as usize),
+            other => panic!("expected a bounded Multiple, got {other:?}"),
+        }
     }
 
     #[test]
