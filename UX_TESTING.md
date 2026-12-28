@@ -1,8 +1,22 @@
 # UX Test Checklist
 
-As we currently don't have automated tests for the user facing terminal logic, we still have to check a few things manually.
+Some terminal behavior still needs to be checked manually.
 This list does not try to cover every case but tries to catch the most likely breaking points or previous gotchas.
 Exhaustiveness should be achieved by covering the components with appropriate unit tests.
+
+## Test repainting in tmux
+
+On Unix with Nushell and tmux supporting `scroll-on-clear`, run from the repository root:
+
+```sh
+cargo build --locked --example basic
+nu --no-config-file tests/tmux.nu target/debug/examples/basic
+```
+
+The test starts a private, detached tmux server with no user configuration.
+If the socket path is too long, use a shorter temporary directory such as `/tmp`.
+It checks that wrapping the input at the top of the pane leaves scrollback empty
+and that Enter submits the whole line.
 
 ## Do I have to perform all the manual tests?
 
