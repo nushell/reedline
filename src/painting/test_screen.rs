@@ -351,26 +351,19 @@ pub(crate) fn semantic_marks(bytes: &[u8]) -> Vec<(String, String)> {
     marks
 }
 
-/// `marks`, as [`semantic_marks`] read them from one painter, with the
-/// `redraw=0` taken off the OSC 133 prompt starts, so the frame painter's
-/// compare equal to the streaming painter's.
+/// `marks`, as [`semantic_marks`] read them, with the `redraw=0` taken
+/// off the OSC 133 prompt starts.
 ///
-/// Only the frame painter sends it, see
+/// Every one of them must carry it, see
 /// [`SemanticPromptMarkers::reflowed_prompt_start`](crate::SemanticPromptMarkers::reflowed_prompt_start).
-/// So every OSC 133 prompt start must carry it when `frames` is set, and
-/// none when it is not.
-pub(crate) fn without_redraw(
-    mut marks: Vec<(String, String)>,
-    frames: bool,
-) -> Vec<(String, String)> {
+pub(crate) fn without_redraw(mut marks: Vec<(String, String)>) -> Vec<(String, String)> {
     for (mark, _) in marks
         .iter_mut()
         .filter(|(mark, _)| mark.starts_with("133;A"))
     {
         match mark.strip_suffix(";redraw=0") {
-            Some(plain) if frames => *mark = plain.to_owned(),
-            None if !frames => {}
-            _ => panic!("frames: {frames}, a prompt start of {mark:?}"),
+            Some(plain) => *mark = plain.to_owned(),
+            None => panic!("a prompt start of {mark:?} without `redraw=0`"),
         }
     }
     marks

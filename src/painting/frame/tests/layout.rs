@@ -676,8 +676,7 @@ fn the_gap_before_the_right_prompt_is_past_the_end_of_the_row() {
     assert_eq!(hit(20), Some(Hit::After(Source::BufferEnd)));
 }
 
-// The semantic marks: cells of no width, each where the streaming painter
-// prints its marker.
+// The semantic marks: cells of no width, each where its marker is sent.
 
 /// Short stand-ins for the four markers, so a row's text shows which is
 /// where.

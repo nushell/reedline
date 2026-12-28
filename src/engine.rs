@@ -31,7 +31,7 @@ use {
         },
         painting::{
             continue_hint_lines, escape_control, escape_control_keep_sgr, FrameClick, Painter,
-            PainterSuspendedState, PromptLines, RenderSnapshot, TerminalTakenSignal, W,
+            PainterSuspendedState, PromptLines, TerminalTakenSignal, W,
         },
         prompt::{PromptEditMode, PromptHistorySearchStatus},
         result::{ReedlineError, ReedlineErrorVariants},
@@ -68,17 +68,11 @@ use {
 };
 
 // The POLL_WAIT is used to specify for how long the POLL should wait for
-// events, to accelerate the handling of paste or compound resize events. Having
+// events, to accelerate the handling of compound resize events. Having
 // a POLL_WAIT of zero means that every single event is treated as soon as it
 // arrives. This doesn't allow for the possibility of more than 1 event
 // happening at the same time.
 const POLL_WAIT: Duration = Duration::from_millis(100);
-// Since a paste event is multiple `Event::Key` events happening at the same
-// time, we specify how many events should be in the `crossterm_events` vector
-// before it is considered a paste. 10 events is conservative enough. Only the
-// streaming painter waits POLL_WAIT for the rest of a paste.
-const EVENTS_THRESHOLD: usize = 10;
-
 /// Default maximum time Reedline will block on input before yielding control
 /// for features that require periodic processing (e.g., external printer,
 /// idle callback).
@@ -190,7 +184,6 @@ pub struct Reedline {
     // State of the painter after a `ReedlineEvent::ExecuteHostCommand` was requested, used after
     // execution to decide if we can re-use the previous prompt or paint a new one.
     suspended_state: Option<PainterSuspendedState>,
-    last_render_snapshot: Option<RenderSnapshot>,
 
     // Validator
     validator: Option<Box<dyn Validator>>,
@@ -629,7 +622,6 @@ impl Reedline {
             history_save_error: None,
             input_mode: InputMode::Regular,
             suspended_state: None,
-            last_render_snapshot: None,
             painter,
             transient_prompt: None,
             edit_mode,
@@ -937,21 +929,6 @@ impl Reedline {
             self.painter
                 .set_semantic_markers(Some(Osc133ClickEventsMarkers::boxed()));
         }
-        self
-    }
-
-    /// Paint through the frame painter (`true`) instead of the default,
-    /// streaming painter (`false`).
-    ///
-    /// The frame painter lays the prompt with its right prompt, the buffer,
-    /// the hint, the status line, the prompt footer and an open menu out
-    /// into a grid of rows and cells first and then writes that grid,
-    /// semantic markers included, where the streaming painter prints over
-    /// a cleared area. It is experimental and off by default. With it on,
-    /// every paint goes through it.
-    #[must_use]
-    pub fn with_frame_painter(mut self, enabled: bool) -> Self {
-        self.painter.set_paints_frames(enabled);
         self
     }
 
@@ -1523,7 +1500,6 @@ impl Reedline {
                 if signal.swap(false, std::sync::atomic::Ordering::Relaxed) {
                     let buffer = self.editor.get_buffer().to_string();
                     self.input_mode = InputMode::Regular;
-                    self.last_render_snapshot = None;
                     self.suspended_state = Some(self.painter.state_before_suspension());
                     self.editor.reset_undo_stack();
                     return Ok(Signal::ExternalBreak(buffer));
@@ -1583,15 +1559,12 @@ impl Reedline {
                     events.push(input::read()?);
                 }
 
-                // Wait for the rest of a paste or resize before painting. The
-                // frame painter writes only the cells that changed, so it skips
-                // the paste wait and paints a paste as it arrives (#907). A
-                // resize still waits for both painters, since a resize can
-                // query the cursor (always for the streaming painter, for the
-                // frame painter when no painted frame is left to follow).
-                let paste_wait = !self.painter.paints_frames() && events.len() > EVENTS_THRESHOLD;
+                // Wait for the rest of a resize before painting, since a resize
+                // can query the cursor, when no painted frame is left to
+                // follow. A paste is painted as it arrives: a paint writes only
+                // the cells that changed (#907).
                 let resize_wait = events.iter().any(|e| matches!(e, Event::Resize(_, _)));
-                if paste_wait || resize_wait {
+                if resize_wait {
                     while !Self::line_input_completed(&events) && input::poll(POLL_WAIT)? {
                         events.push(input::read()?);
                     }
@@ -1601,7 +1574,7 @@ impl Reedline {
                 // burst detector (a multi-char poll(0) batch is itself a paste
                 // signal — normal typing yields ~1 char per read-loop iteration),
                 // then, while a real burst is coalescing, keep draining the queue
-                // past the `line_input_completed()`/`EVENTS_THRESHOLD` stops so a multi-line
+                // past the `line_input_completed()` stop so a multi-line
                 // paste lands in one batch. Fully gated on an installed hook, so
                 // the no-hook path above is byte-for-byte unchanged.
                 if let Some(hook) = self.paste_burst.clone() {
@@ -2114,7 +2087,6 @@ impl Reedline {
                 Ok(EventStatus::Handled)
             }
             ReedlineEvent::ExecuteHostCommand(host_command) => {
-                self.last_render_snapshot = None;
                 self.suspended_state = Some(self.painter.state_before_suspension());
                 Ok(EventStatus::Exits(Signal::HostCommand(host_command)))
             }
@@ -2133,7 +2105,6 @@ impl Reedline {
                 Ok(EventStatus::Handled)
             }
             ReedlineEvent::Resize(width, height) => {
-                self.last_render_snapshot = None;
                 self.painter.handle_resize(width, height);
                 Ok(EventStatus::Handled)
             }
@@ -2406,7 +2377,6 @@ impl Reedline {
                 }
             }
             ReedlineEvent::ExecuteHostCommand(host_command) => {
-                self.last_render_snapshot = None;
                 self.suspended_state = Some(self.painter.state_before_suspension());
                 Ok(EventStatus::Exits(Signal::HostCommand(host_command)))
             }
@@ -2502,7 +2472,6 @@ impl Reedline {
             }
             ReedlineEvent::OpenEditor => self.open_editor().map(|_| EventStatus::Handled),
             ReedlineEvent::Resize(width, height) => {
-                self.last_render_snapshot = None;
                 self.painter.handle_resize(width, height);
                 Ok(EventStatus::Handled)
             }
@@ -2659,62 +2628,27 @@ impl Reedline {
     }
 
     fn handle_mouse_click(&mut self, column: u16, row: u16) -> Result<()> {
-        if self.input_mode != InputMode::Regular {
+        if self.input_mode != InputMode::Regular || !self.mouse_click_mode.is_enabled() {
             return Ok(());
         }
 
-        // After a frame paint the frame says what is under the pointer, and
-        // there is no snapshot to ask: that paint dropped it.
-        if self.mouse_click_mode.is_enabled() {
-            // A click comes with its screen row, and a prompt drawn from
-            // the cursor has not asked for its own until now.
-            self.painter.settle_floating_anchor();
-            let buffer = self.editor.get_buffer();
-            if let Some(click) = self.painter.click_in_frame(column, row, buffer) {
-                match click {
-                    FrameClick::Buffer(offset) => self.editor.edit_buffer(
-                        |buf| buf.set_insertion_point(offset),
-                        UndoBehavior::MoveCursor,
-                    ),
-                    FrameClick::Menu {
-                        column,
-                        row,
-                        columns,
-                        rows,
-                    } => self.accept_menu_click(column, row, columns, rows),
-                    FrameClick::Nothing => {}
-                }
-                return Ok(());
-            }
-        }
-
-        let snapshot = match &self.last_render_snapshot {
-            Some(snapshot) => snapshot,
-            None => return Ok(()),
-        };
-
-        // Try to select the entry under the pointer if a menu is active
-        if snapshot.menu_active {
-            let Some(menu_start_row) = snapshot.menu_start_row else {
-                return Ok(());
-            };
-            let Some(menu_row) = row.checked_sub(menu_start_row) else {
-                return Ok(());
-            };
-            let terminal_columns = snapshot.screen_width;
-            let available_lines = snapshot.screen_height.saturating_sub(menu_start_row);
-            self.accept_menu_click(column, menu_row, terminal_columns, available_lines);
-            return Ok(());
-        }
-
+        // A click comes with its screen row, and a prompt drawn from the
+        // cursor has not asked for its own until now.
+        self.painter.settle_floating_anchor();
         let buffer = self.editor.get_buffer();
-        if let Some(offset) = self.painter.screen_to_buffer_offset(snapshot, column, row) {
-            if buffer.is_char_boundary(offset) {
-                self.editor.edit_buffer(
-                    |buf| buf.set_insertion_point(offset),
-                    UndoBehavior::MoveCursor,
-                );
-            }
+        // The frame on screen says what is under the pointer.
+        match self.painter.click_in_frame(column, row, buffer) {
+            Some(FrameClick::Buffer(offset)) => self.editor.edit_buffer(
+                |buf| buf.set_insertion_point(offset),
+                UndoBehavior::MoveCursor,
+            ),
+            Some(FrameClick::Menu {
+                column,
+                row,
+                columns,
+                rows,
+            }) => self.accept_menu_click(column, row, columns, rows),
+            Some(FrameClick::Nothing) | None => {}
         }
         Ok(())
     }
@@ -3231,9 +3165,7 @@ impl Reedline {
         // A window that is being resized is ahead of the events that say
         // so. Everything below is laid out for the width the painter holds,
         // so that is brought up to the terminal's first.
-        if self.painter.catch_up_with_terminal() {
-            self.last_render_snapshot = None;
-        }
+        self.painter.catch_up_with_terminal();
         self.sync_menu_selection();
         // Repainting
         if self.input_mode == InputMode::HistorySearch {
@@ -3622,10 +3554,9 @@ impl Reedline {
             self.painter.semantic_markers(),
         );
         // The frame layout puts the continuation in itself, so that it takes
-        // no buffer index. Rendered only for it, as it costs a second pass.
-        let bare_buffer = self.painter.paints_frames().then(|| {
-            styled_text.render_buffer_around(cursor_position_in_buffer, use_ansi_coloring)
-        });
+        // no buffer index.
+        let (bare_before, bare_after) =
+            styled_text.render_buffer_around(cursor_position_in_buffer, use_ansi_coloring);
 
         // With only auto-pair closers after the cursor, as in `(gs|)`, a
         // hinter that continues the text before it hints from that text and
@@ -3667,7 +3598,6 @@ impl Reedline {
                     prompt,
                     use_ansi_coloring,
                     self.painter.semantic_markers(),
-                    self.painter.paints_frames(),
                 );
                 let Some(closers) = trailing_closers.as_deref() else {
                     return hint;
@@ -3716,33 +3646,30 @@ impl Reedline {
                 &hint,
             )
         };
-        let lines = match &bare_buffer {
+        let lines = if hint_replaces_closers {
             // Drawn in place of the closers, as above.
-            Some((before, _)) if hint_replaces_closers => lines.with_bare_buffer(before, &[]),
-            Some((before, after)) => lines.with_bare_buffer(before, after),
-            None => lines,
+            lines.with_bare_buffer(&bare_before, &[])
+        } else {
+            lines.with_bare_buffer(&bare_before, &bare_after)
         };
-        // With the frame painter on, what an active menu is told below, the
-        // cursor and the rows it has, comes from the frame this paint draws
-        // above it. Visible or not yet: a menu that turns visible in its
-        // update shows its indicator from the next paint on.
-        let block_under_menu = match self.menus.iter().find(|menu| menu.is_active()) {
-            Some(menu) if self.painter.paints_frames() => {
-                let indicator = menu.is_visible().then(|| menu.indicator());
-                // As the menu stood after the last paint. One that opens
-                // on this paint has no rectangle yet, thus the status line
-                // is sized for a menu on rows of its own this once.
-                let placement = menu.placement(use_ansi_coloring);
-                Some(self.painter.measure_block_under_menu(
-                    prompt,
-                    &lines,
-                    indicator,
-                    placement,
-                    use_ansi_coloring,
-                ))
-            }
-            _ => None,
-        };
+        // What an active menu is told below, the cursor and the rows it
+        // has, comes from the frame this paint draws above it. Visible or
+        // not yet: a menu that turns visible in its update shows its
+        // indicator from the next paint on.
+        let block_under_menu = self.menus.iter().find(|menu| menu.is_active()).map(|menu| {
+            let indicator = menu.is_visible().then(|| menu.indicator());
+            // As the menu stood after the last paint. One that opens
+            // on this paint has no rectangle yet, thus the status line
+            // is sized for a menu on rows of its own this once.
+            let placement = menu.placement(use_ansi_coloring);
+            self.painter.measure_block_under_menu(
+                prompt,
+                &lines,
+                indicator,
+                placement,
+                use_ansi_coloring,
+            )
+        });
         // History search paints elsewhere, so only submit hides the status
         // line and the prompt footer here. Measured only with one to show,
         // since the measure walks the whole buffer.
@@ -3754,15 +3681,11 @@ impl Reedline {
             // draws above it. Active, not visible: a menu opening on this
             // paint turns visible only in its update below. One that stays
             // hidden gets its status line checked again by the painter.
-            let block_rows = match (
-                block_under_menu,
-                self.menus.iter().find(|menu| menu.is_active()),
-            ) {
-                (Some(block), _) => block.rows,
-                (None, Some(menu)) => lines
-                    .required_lines(screen_width, false, Some(menu))
-                    .saturating_sub(menu.menu_required_lines(screen_width)),
-                (None, None) => lines.required_lines(screen_width, false, None),
+            let block_rows = match block_under_menu {
+                Some(block) => block.rows,
+                None => self
+                    .painter
+                    .measure_block_rows(prompt, &lines, use_ansi_coloring),
             };
             self.painter.status_room(block_rows)
         } else {
@@ -3787,23 +3710,15 @@ impl Reedline {
             .with_status(&status, use_ansi_coloring)
             .with_footer(&footer, use_ansi_coloring);
         // Before the menus size themselves below the status line. Counted
-        // as the frame counts them where the room is the frame's.
-        let (status_rows, footer_rows) = match block_under_menu {
-            Some(_) => (
-                self.painter.frame_rows_of(&lines.status),
-                self.painter.frame_rows_of(&lines.footer),
-            ),
-            None => (
-                lines.status_rows(screen_width),
-                lines.footer_rows(screen_width),
-            ),
-        };
+        // as the frame counts them.
+        let status_rows = self.painter.frame_rows_of(&lines.status);
+        let footer_rows = self.painter.frame_rows_of(&lines.footer);
         self.painter
             .reserve_status_and_footer_rows(status_rows, footer_rows, status_room);
 
         // Updating the working details of the active menu
         for menu in self.menus.iter_mut() {
-            if menu.is_active() {
+            if let (true, Some(block)) = (menu.is_active(), block_under_menu) {
                 // A menu still waiting on its first answer stays off screen, so a Tab
                 // resolving to one suggestion never draws a menu it takes away again.
                 let was_visible = menu.is_visible();
@@ -3811,9 +3726,7 @@ impl Reedline {
                     lines.prompt_indicator = menu.indicator().to_owned().into();
                 }
                 // If the menu requires the cursor position, update it (ide menu)
-                let cursor_pos = block_under_menu
-                    .map_or_else(|| lines.cursor_pos(screen_width), |block| block.cursor);
-                menu.set_cursor_pos(cursor_pos);
+                menu.set_cursor_pos(block.cursor);
 
                 menu.update_working_details(
                     &mut self.editor,
@@ -3837,20 +3750,16 @@ impl Reedline {
                     // cursor, as the IDE menu does, opens where the cursor was and
                     // moves by the difference on the next paint.
                     if !was_visible {
-                        let cursor_pos = match block_under_menu {
-                            Some(_) => {
-                                self.painter
-                                    .measure_block_under_menu(
-                                        prompt,
-                                        &lines,
-                                        None,
-                                        menu.placement(use_ansi_coloring),
-                                        use_ansi_coloring,
-                                    )
-                                    .cursor
-                            }
-                            None => lines.cursor_pos(screen_width),
-                        };
+                        let cursor_pos = self
+                            .painter
+                            .measure_block_under_menu(
+                                prompt,
+                                &lines,
+                                None,
+                                menu.placement(use_ansi_coloring),
+                                use_ansi_coloring,
+                            )
+                            .cursor;
                         menu.set_cursor_pos(cursor_pos);
                         menu.update_working_details(
                             &mut self.editor,
@@ -3872,23 +3781,7 @@ impl Reedline {
             menu,
             use_ansi_coloring,
             &self.cursor_shapes,
-        )?;
-
-        // A snapshot of this paint or none: a frame paint leaves no layout,
-        // and the snapshot of an earlier paint is of a screen it drew over.
-        self.last_render_snapshot = match &self.painter.last_layout {
-            Some(layout) if self.mouse_click_mode.is_enabled() => {
-                let buffer = self.editor.get_buffer();
-                let (raw_before, raw_after) = buffer.split_at(cursor_position_in_buffer);
-                Some(
-                    self.painter
-                        .render_snapshot(&lines, menu, raw_before, raw_after, layout),
-                )
-            }
-            _ => None,
-        };
-
-        Ok(())
+        )
     }
 
     /// Adds an external printer
@@ -4005,18 +3898,15 @@ impl Reedline {
     /// cursor at the end. What stays in the scrollback is this paint.
     fn paint_the_line_left_behind(&mut self, prompt: &dyn Prompt) -> io::Result<()> {
         self.hide_hints = true;
-        // The frame painter shows a buffer taller than the screen down to
-        // its cursor's row, and scrollback holds the rows above the screen.
-        // A cursor moved up among them would leave them on the screen below
-        // their copy in scrollback, so the last paint has it at the end of
-        // the buffer (#948). Only for that paint: the host still reads the
+        // A buffer taller than the screen is shown down to its cursor's
+        // row, and scrollback holds the rows above the screen. A cursor
+        // moved up among them would leave them on the screen below their
+        // copy in scrollback, so the last paint has it at the end of the
+        // buffer (#948). Only for that paint: the host still reads the
         // cursor where it was.
-        let kept = self.painter.paints_frames().then(|| {
-            let kept = self.editor.line_buffer().clone();
-            let line_buffer = self.editor.line_buffer_mut();
-            line_buffer.set_cursor(crate::core_editor::Cursor::point(line_buffer.len()));
-            kept
-        });
+        let kept = self.editor.line_buffer().clone();
+        let line_buffer = self.editor.line_buffer_mut();
+        line_buffer.set_cursor(crate::core_editor::Cursor::point(line_buffer.len()));
         let painted = if let Some(transient_prompt) = self.transient_prompt.take() {
             let painted = self.repaint(transient_prompt.as_ref());
             self.transient_prompt = Some(transient_prompt);
@@ -4024,9 +3914,7 @@ impl Reedline {
         } else {
             self.repaint(prompt)
         };
-        if let Some(kept) = kept {
-            *self.editor.line_buffer_mut() = kept;
-        }
+        *self.editor.line_buffer_mut() = kept;
         painted
     }
 
@@ -6171,50 +6059,6 @@ mod tests {
             .with_poll_interval(Duration::from_millis(33))
             .with_idle_callback(Box::new(|| {}))
             .with_partial_completions(true);
-    }
-
-    #[test]
-    fn mouse_click_moves_cursor_in_regular_mode() {
-        let mut reedline = Reedline::create().with_mouse_click(MouseClickMode::Enabled);
-        let prompt = DefaultPrompt::default();
-
-        reedline
-            .editor
-            .set_buffer("hello".to_string(), UndoBehavior::CreateUndoPoint);
-        reedline
-            .editor
-            .edit_buffer(|buf| buf.set_insertion_point(5), UndoBehavior::MoveCursor);
-
-        reedline.last_render_snapshot = Some(RenderSnapshot {
-            screen_width: 20,
-            screen_height: 10,
-            prompt_start_row: 0,
-            prompt_height: 1,
-            large_buffer: false,
-            prompt_str_left: "".to_string(),
-            prompt_indicator: "".to_string(),
-            before_cursor: "hello".to_string(),
-            after_cursor: "".to_string(),
-            first_buffer_col: 0,
-            menu_active: false,
-            menu_start_row: None,
-            status_start_row: None,
-            large_buffer_extra_rows_after_prompt: None,
-            large_buffer_offset: None,
-            right_prompt: None,
-        });
-
-        let result = reedline.handle_event(
-            &prompt,
-            ReedlineEvent::Mouse {
-                column: 0,
-                row: 0,
-                button: MouseButton::Left,
-            },
-        );
-
-        assert!(matches!(result, Ok(EventStatus::Handled)));
-        assert_eq!(reedline.current_insertion_point(), 0);
     }
 
     #[test]
@@ -10293,18 +10137,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_frame_painter_is_off_until_the_host_turns_it_on() {
-        let reedline = Reedline::create();
-        assert!(!reedline.painter.paints_frames());
-
-        let reedline = reedline.with_frame_painter(true);
-        assert!(reedline.painter.paints_frames());
-
-        let reedline = reedline.with_frame_painter(false);
-        assert!(!reedline.painter.paints_frames());
-    }
-
     /// Paints `echo ` with a host hinter offering `hint`, returning the engine
     /// and what reached the terminal. A host hinter, not one of ours: the
     /// engine escapes whatever it returns.
@@ -10388,8 +10220,6 @@ mod tests {
         rl.painter = Painter::new(W::screen(40, 10));
         rl.painter.handle_resize(40, 10);
         rl.painter.force_prompt_anchored_for_test(0);
-        // After the painter is swapped in, which starts with the switch off.
-        let mut rl = rl.with_frame_painter(true);
         rl.run_edit_commands(&[EditCommand::InsertString("ab\ncd".into())]);
         rl.repaint(&short_prompt()).unwrap();
         let rows = rl.painter.screen_rows_for_test();
@@ -10406,7 +10236,6 @@ mod tests {
         rl.painter = Painter::new(W::screen(20, 3));
         rl.painter.handle_resize(20, 3);
         rl.painter.force_prompt_anchored_for_test(0);
-        let mut rl = rl.with_frame_painter(true);
         // The empty prompt first, as a session paints it: a paste is sent
         // to scrollback by a paint that has a frame before it.
         rl.repaint(&short_prompt()).unwrap();
@@ -11659,7 +11488,11 @@ mod tests {
 
         let status_at = output.find(STATUS_TEXT).expect("status drawn");
         let footer_at = output.find(FOOTER_TEXT).expect("footer drawn");
-        assert_eq!(&output[status_at + STATUS_TEXT.len()..footer_at], "\r\n");
+        // The status line is on the second row, the footer starts the third.
+        assert_eq!(
+            &output[status_at + STATUS_TEXT.len()..footer_at],
+            "\x1b[3;1H"
+        );
     }
 
     #[test]
@@ -11729,8 +11562,9 @@ mod tests {
         assert!(!output.contains(FOOTER_TEXT));
     }
 
-    /// Typing below a status line, with and without a footer, draws over the
-    /// previous paint: nothing is erased before the prompt is printed again.
+    /// Typing below a status line, with and without a footer, writes the
+    /// key over the previous paint: nothing is erased before it, and the
+    /// status line stays as it is, not written again.
     #[rstest]
     #[case::status_line_only("")]
     #[case::with_a_footer("foot1\nfoot2")]
@@ -11744,9 +11578,9 @@ mod tests {
         rl.repaint(&prompt).unwrap();
 
         let paint = String::from_utf8_lossy(&rl.painter.captured_for_test()[start..]).into_owned();
-        let prompt_at = paint.find("lsx").expect("buffer drawn");
-        assert!(!paint[..prompt_at].contains("\x1b[J"), "{paint:?}");
-        assert!(paint.contains(STATUS_TEXT), "{paint:?}");
+        let typed_at = paint.find('x').expect("key drawn");
+        assert!(!paint[..typed_at].contains("\x1b[J"), "{paint:?}");
+        assert!(!paint.contains(STATUS_TEXT), "{paint:?}");
         assert_eq!(paint.contains("foot2"), !footer.is_empty(), "{paint:?}");
     }
 

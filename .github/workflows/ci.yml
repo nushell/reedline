@@ -28,33 +28,51 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
 
       - name: Check spelling
         uses: crate-ci/typos@530a344fe896d73d3051f14d9985d10463c95fba # v1.53.0
 
+      # In every job a failed check does not skip the checks after it, so one
+      # push shows all of them. They only wait for the setup they run on.
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        id: setup
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         with:
           components: clippy, rustfmt
           target: x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc, aarch64-apple-darwin
 
       - name: Rustfmt
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: cargo fmt --all -- --check
 
+      # Lints stay warnings and cargo fails the step once it is through. With
+      # `-D warnings` a lint in the library stopped its build, and the targets
+      # built on it were never linted. `--keep-going` alone does not get there.
       - name: Clippy (all features)
-        run: cargo clippy --locked --all-features --all-targets -- -D warnings
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: cargo clippy --locked --all-features --all-targets --keep-going
+        env:
+          CARGO_BUILD_WARNINGS: deny
 
       # Compiles the cfg(windows) and cfg(target_os = "macos") code without a
       # runner of that platform. sqlite stays out: its bundled build script
       # needs the target's C compiler.
       - name: Clippy (Windows)
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: >-
           cargo clippy --locked --target x86_64-pc-windows-msvc
-          --features bashisms,system_clipboard --all-targets -- -D warnings
+          --features bashisms,system_clipboard --all-targets --keep-going
+        env:
+          CARGO_BUILD_WARNINGS: deny
 
       - name: Clippy (macOS)
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: >-
           cargo clippy --locked --target aarch64-apple-darwin
-          --features bashisms,system_clipboard --all-targets -- -D warnings
+          --features bashisms,system_clipboard --all-targets --keep-going
+        env:
+          CARGO_BUILD_WARNINGS: deny
 
   features:
     runs-on: ubuntu-latest
@@ -66,24 +84,28 @@ jobs:
           components: clippy
 
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        id: setup
         with:
           tool: cargo-hack
 
       # One run per feature on its own, so a feature that only compiles next
       # to another one fails here. `_sqlite` is internal and never enabled
-      # alone.
+      # alone. `--keep-going` is cargo-hack's own and lints the features after
+      # a failing one; it is not handed on to cargo, so `-D warnings` stays.
       - name: Clippy (each feature)
         run: >-
           cargo hack clippy --locked --each-feature --exclude-features _sqlite
-          --all-targets -- -D warnings
+          --keep-going --all-targets -- -D warnings
 
       - name: Docs (each feature)
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: cargo hack doc --locked --each-feature --exclude-features _sqlite --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
 
       # The feature set under `package.metadata.docs.rs` in Cargo.toml.
       - name: Docs (as on docs.rs)
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: cargo doc --locked --features bashisms,sqlite --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
@@ -107,6 +129,7 @@ jobs:
           cache-key: ${{ matrix.name }}
 
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        id: setup
         with:
           tool: cargo-nextest
 
@@ -114,9 +137,11 @@ jobs:
         run: cargo nextest run --locked ${{ matrix.flags }}
 
       - name: Doctests
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: cargo test --locked --doc ${{ matrix.flags }}
 
       - name: Check the tests left the repo clean
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         shell: bash
         run: |
           if [ -n "$(git status --porcelain)" ]; then
@@ -136,16 +161,21 @@ jobs:
           components: clippy
 
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        id: setup
         with:
           tool: cargo-nextest
 
       - name: Clippy
-        run: cargo clippy --locked --all-features --all-targets -- -D warnings
+        run: cargo clippy --locked --all-features --all-targets --keep-going
+        env:
+          CARGO_BUILD_WARNINGS: deny
 
       - name: Tests
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: cargo nextest run --locked --all-features
 
       - name: Doctests
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: cargo test --locked --doc --all-features
 
   # Informational, since GitHub is short on macOS runners: a job can wait for

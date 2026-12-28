@@ -147,6 +147,9 @@ impl History for SqliteBackedHistory {
     fn count(&self, mut query: SearchQuery) -> Result<i64> {
         // more_info_json is only evaluated by search_with_extra; ignore it here
         query.filter.more_info_json = None;
+        // LIMIT on an aggregate query only limits the single output row, not the rows
+        // being counted, so take it out of the SQL and clamp the result instead.
+        let limit = query.limit.take().filter(|l| *l >= 0);
         let (query, params) = self.construct_query(&query, "coalesce(count(*), 0)");
         let params_borrow: Vec<(&str, &dyn ToSql)> =
             params.iter().map(|e| (e.0.as_str(), &*e.1)).collect();
@@ -156,7 +159,7 @@ impl History for SqliteBackedHistory {
             .map_err(map_sqlite_err)?
             .query_row(&params_borrow[..], |r| r.get(0))
             .map_err(map_sqlite_err)?;
-        Ok(result)
+        Ok(limit.map_or(result, |l| result.min(l)))
     }
 
     fn search(&self, mut query: SearchQuery) -> Result<Vec<HistoryItem>> {
@@ -564,8 +567,13 @@ impl SqliteBackedHistory {
         {
             // Filter so that we get rows:
             // - that have the same session_id, or
-            // - were executed before our session started
-            wheres.push("(session_id = :session_id OR start_timestamp < :session_timestamp)");
+            // - were executed before our session started, or
+            // - have neither a session_id nor a start_timestamp (e.g. imported
+            //   from plaintext history)
+            wheres.push(
+                "(session_id = :session_id OR start_timestamp < :session_timestamp \
+                 OR (session_id IS NULL AND start_timestamp IS NULL))",
+            );
             params.push((":session_id", Box::new(session_id)));
             params.push((
                 ":session_timestamp",
@@ -823,6 +831,70 @@ mod tests {
             .collect();
         assert_eq!(found, vec!["middle".to_string()]);
         assert_eq!(db.count(query())?, 1);
+        Ok(())
+    }
+
+    #[cfg(feature = "_sqlite")]
+    #[test]
+    fn session_isolation_includes_untagged_entries() -> crate::Result<()> {
+        let own_session = HistorySessionId::new(1);
+        let other_session = HistorySessionId::new(2);
+        let mut db = SqliteBackedHistory::from_connection(
+            Connection::open_in_memory().map_err(map_sqlite_err)?,
+            Some(own_session),
+            Some(HistoryTimestamp::from_millis(100)),
+        )?;
+
+        for (cmd, millis, session_id) in [
+            ("imported", None, None),
+            ("earlier_other", Some(50), Some(other_session)),
+            ("earlier_shared", Some(80), None),
+            ("at_start_other", Some(100), Some(other_session)),
+            ("concurrent_other", Some(110), Some(other_session)),
+            ("concurrent_other_no_ts", None, Some(other_session)),
+            ("concurrent_shared", Some(120), None),
+            ("own_no_ts", None, Some(own_session)),
+            ("own_after_start", Some(130), Some(own_session)),
+        ] {
+            let mut item = HistoryItem::from_command_line(cmd);
+            item.start_timestamp = millis.map(HistoryTimestamp::from_millis);
+            item.session_id = session_id;
+            db.save(item)?;
+        }
+
+        let query = || SearchQuery::everything(SearchDirection::Forward, Some(own_session));
+        let found: Vec<String> = db
+            .search(query())?
+            .into_iter()
+            .map(|i| i.command_line)
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                "imported",
+                "earlier_other",
+                "earlier_shared",
+                "own_no_ts",
+                "own_after_start",
+            ]
+        );
+        assert_eq!(db.count(query())?, 5);
+
+        // Verify the parenthesized OR predicate composes properly with other filters.
+        let prefix_query = |prefix: &str| SearchQuery {
+            filter: SearchFilter::from_text_search(
+                CommandLineSearch::Prefix(prefix.to_string()),
+                Some(own_session),
+            ),
+            ..SearchQuery::everything(SearchDirection::Forward, Some(own_session))
+        };
+        let imported_only: Vec<String> = db
+            .search(prefix_query("imp"))?
+            .into_iter()
+            .map(|i| i.command_line)
+            .collect();
+        assert_eq!(imported_only, vec!["imported"]);
+        assert_eq!(db.count(prefix_query("concurrent"))?, 0);
         Ok(())
     }
 
