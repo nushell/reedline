@@ -184,6 +184,31 @@ jobs:
     runs-on: macos-latest
     steps: *platform-steps
 
+  # Resizes and repaints in a real tmux, for what the test screen cannot do:
+  # wrap rows again on a resize and keep scrollback the way tmux does.
+  # Informational until it has shown that it is not flaky on the runners, so
+  # ci-ok does not wait on this.
+  tmux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+
+      # `nu` is Nushell, which the test is written in.
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: nu@0.118.0
+
+      - name: Install tmux
+        run: sudo apt-get update && sudo apt-get install --yes tmux
+
+      - name: Build the examples
+        run: cargo build --locked --example basic --example demo
+
+      - name: Test in tmux
+        run: nu --no-config-file tests/tmux.nu target/debug/examples
+
   # Guards the `rust-version` claim in Cargo.toml, compiling the library as a
   # consumer on the MSRV would. Kept as a CI job instead of a rust-toolchain.toml
   # on purpose; everything else floats on stable.
