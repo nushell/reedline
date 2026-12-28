@@ -26,11 +26,16 @@ jobs:
           components: clippy
 
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        id: setup
         with:
           tool: cargo-nextest
 
+      # As in ci.yml: every lint in one run, and the tests whatever clippy says.
       - name: Clippy
-        run: cargo clippy --locked --all-features --all-targets -- -D warnings
+        run: cargo clippy --locked --all-features --all-targets --keep-going
+        env:
+          CARGO_BUILD_WARNINGS: deny
 
       - name: Tests
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: cargo nextest run --locked --all-features
