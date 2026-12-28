@@ -1348,8 +1348,8 @@ impl Painter {
     /// gives one. A resize that comes while the cursor answers is caught
     /// by the paint, see [`Painter::catch_up_with_terminal`].
     ///
-    /// A prompt drawn from the cursor is not asked for: see
-    /// `Painter::follow_reflow`.
+    /// The cursor is asked for only where something may have moved it, or
+    /// where no frame is left to count from: see `Painter::follow_reflow`.
     pub(crate) fn handle_resize(&mut self, width: u16, height: u16) {
         self.terminal_size = self.stdout.size().unwrap_or((width, height));
         // The terminal may have reflowed or cleared the marked row.
@@ -1357,8 +1357,8 @@ impl Painter {
         let term = var_os("TERM");
         self.term_is_dumb = term_is_dumb(term.as_deref());
 
-        // A prompt drawn from the cursor needs no screen row. Where the
-        // reflow left its first row, the frame on screen tells.
+        // Where the reflow left the prompt's first row, the frame on screen
+        // tells.
         if self.follow_reflow() {
             return;
         }
@@ -1366,8 +1366,9 @@ impl Painter {
 
         // `cursor::position()` is blocking and can time out, but a
         // resize happens infrequently enough that we accept the cost.
-        // The terminal only reports the cursor, so that is what gets
-        // recorded; the next `repaint_buffer` works out the prompt row.
+        // The terminal only reports the cursor. The frame on screen says how
+        // far above it the prompt starts. Without one the cursor's row gets
+        // recorded, and the next `repaint_buffer` works out the prompt row.
         //
         // Known bug: on iterm2 and kitty, clearing the screen via CMD-K
         // doesn't reset the cursor position — possibly a `position()`
@@ -1384,7 +1385,10 @@ impl Painter {
         // its probe when one is due.
         self.query_strikes.resized();
         if let Ok(Some((_, cursor_row))) = self.measure_cursor_position() {
-            self.prompt_start_row = PromptStartRow::Resized { cursor_row };
+            self.prompt_start_row = match self.rows_above_cursor_now() {
+                Some(above) => PromptStartRow::Verified(cursor_row.saturating_sub(above)),
+                None => PromptStartRow::Resized { cursor_row },
+            };
         }
     }
 

@@ -970,38 +970,51 @@ impl Painter {
         painted.flushed -= by;
     }
 
-    /// Keep a prompt drawn from the cursor so through a resize, and say
-    /// whether it was kept: the terminal is not asked where the cursor is.
+    /// Draw the prompt from the cursor after a resize, and say whether it
+    /// is: the terminal is not asked where the cursor is.
     ///
     /// A terminal lays its lines out again for the new width and takes the
     /// cursor along. What the next paint needs is how many rows above the
     /// cursor the prompt starts now, and the frame on screen says that, see
-    /// [`rows_above_cursor_after_reflow`]. The paint then draws all rows
+    /// [`Painter::rows_above_cursor_now`]. The paint then draws all rows
     /// from where the reflow left the first one, so the prompt moves once,
-    /// with the terminal, and not a second time. A terminal that does not
-    /// reflow, see [`term_reflows`](crate::utils::environment::term_reflows),
-    /// leaves the prompt's rows and the cursor where they were.
+    /// with the terminal, and not a second time.
     ///
-    /// Not kept without a frame the screen still shows as it was painted:
-    /// then nothing says where the cursor is, and it is asked for. Counted
-    /// from the frame as painted, so a second resize before the next paint
-    /// is counted from the same rows.
+    /// A prompt with a verified row gives it up: the resize may have moved
+    /// it. The cursor is asked for instead where something may have moved
+    /// it, and where there is no frame to count from.
     pub(super) fn follow_reflow(&mut self) -> bool {
-        if !matches!(self.prompt_start_row, PromptStartRow::Floating(_)) {
+        if !matches!(
+            self.prompt_start_row,
+            PromptStartRow::Floating(_) | PromptStartRow::Verified(_)
+        ) {
             return false;
         }
-        let (width, _) = self.terminal_size;
-        let writes = self.stdout.writes();
-        let Some(painted) = self
-            .painted_frame
-            .as_mut()
-            .filter(|painted| painted.writes == writes)
-        else {
+        let Some(above) = self.rows_above_cursor_now() else {
             return false;
         };
-        // A terminal that does not reflow keeps every row, and the cursor
-        // on its own.
-        let below = match self.term_reflows {
+        self.prompt_start_row = PromptStartRow::Floating(above);
+        true
+    }
+
+    /// How many rows above the cursor's the prompt starts after a resize,
+    /// counted from the frame on screen, right prompt included, see
+    /// [`rows_above_cursor_after_reflow`]. A terminal that does not reflow,
+    /// see [`term_reflows`](crate::utils::environment::term_reflows), keeps
+    /// every row, and the cursor on its own.
+    ///
+    /// `None` without a frame the screen still shows as it was painted.
+    /// Counted from the frame as painted, so a second resize before the
+    /// next paint is counted from the same rows.
+    pub(super) fn rows_above_cursor_now(&mut self) -> Option<u16> {
+        let (width, _) = self.terminal_size;
+        let writes = self.stdout.writes();
+        let painted = self
+            .painted_frame
+            .as_mut()
+            .filter(|painted| painted.writes == writes)?;
+        painted.reflowed = true;
+        Some(match self.term_reflows {
             true => rows_above_cursor_after_reflow(
                 &painted.frame,
                 &painted.shown,
@@ -1011,10 +1024,7 @@ impl Painter {
                 width,
             ),
             false => painted.cursor().row,
-        };
-        painted.reflowed = true;
-        self.prompt_start_row = PromptStartRow::Floating(below);
-        true
+        })
     }
 
     /// The frame of the last paint, while the screen still shows it: the
