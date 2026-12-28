@@ -11260,11 +11260,7 @@ mod tests {
 
         let status_at = output.find(STATUS_TEXT).expect("status drawn");
         let footer_at = output.find(FOOTER_TEXT).expect("footer drawn");
-        // The status line is on the second row, the footer starts the third.
-        assert_eq!(
-            &output[status_at + STATUS_TEXT.len()..footer_at],
-            "\x1b[3;1H"
-        );
+        assert_eq!(&output[status_at + STATUS_TEXT.len()..footer_at], "\r\n");
     }
 
     #[test]

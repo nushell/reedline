@@ -379,7 +379,7 @@ fn the_screen_is_cleared_from_the_first_column_before_any_row_is_written() {
     .unwrap();
     assert_eq!(
         String::from_utf8(out).unwrap(),
-        "\x1b[2;1H\x1b[Jab\x1b[3;1Hcd\x1b[3;3H"
+        "\x1b[2;1H\x1b[Jab\r\ncd\x1b[3;3H"
     );
 }
 
@@ -393,8 +393,8 @@ fn a_row_a_wide_grapheme_did_not_fit_on_is_a_line_of_its_own() {
         written(&frame, 4),
         concat!(
             "\x1b[1;1H\x1b[K\x1b[1;2H\x1b[J\x1b[1;1H",
-            "abc",
-            "\x1b[2;1Hあd",
+            "abc\r\n",
+            "あd",
             "\x1b[2;4H"
         )
     );
@@ -424,8 +424,8 @@ fn a_row_ending_in_an_escape_that_is_no_style_is_not_wrapped_off() {
         written(&frame, 4),
         concat!(
             "\x1b[1;1H\x1b[K\x1b[1;2H\x1b[J\x1b[1;1H",
-            "abcd\x1b[?25h",
-            "\x1b[2;1Hef",
+            "abcd\x1b[?25h\r\n",
+            "ef",
             "\x1b[2;3H"
         )
     );
@@ -1061,4 +1061,14 @@ fn the_reflow_is_counted_by_the_lines_the_terminal_knows(
         rows_above_cursor_after_reflow(&frame, &(0..rows), rows, frame.cursor(), width, new_width),
         below
     );
+}
+
+/// A row that wrapped in the frame before and does not any more is ended by
+/// a line break, which is what makes ConPTY forget that it wrapped.
+#[test]
+fn a_row_that_stops_wrapping_ends_with_a_line_break() {
+    let before = lines("abcdef", "", 4);
+    let after = lines("ab\nef", "", 4);
+    let sent = written_over(&before, &after, 4);
+    assert!(sent.contains("ab\r\nef"), "{sent:?}");
 }
