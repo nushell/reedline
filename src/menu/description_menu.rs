@@ -1,7 +1,9 @@
 use {
     super::MenuSettings,
     crate::{
-        menu_functions::{escape_suggestions, replace_in_buffer, resolve_completer_input},
+        menu_functions::{
+            escape_suggestions, replace_in_buffer, resolve_completer_input, CompletionPhase,
+        },
         Completer, Editor, Menu, MenuBuilder, MenuEvent, Painter, Suggestion, Suggestions,
     },
     nu_ansi_term::ansi::RESET,
@@ -53,6 +55,8 @@ pub struct DescriptionMenu {
     settings: MenuSettings,
     /// Menu status
     active: bool,
+    /// Where the menu stands between its activation and a final answer
+    phase: CompletionPhase,
     /// Default column details that are set when creating the menu
     /// These values are the reference for the working details
     default_details: DefaultMenuDetails,
@@ -89,6 +93,7 @@ impl Default for DescriptionMenu {
                 .with_marker("? ")
                 .with_only_buffer_difference(true),
             active: false,
+            phase: CompletionPhase::default(),
             default_details: DefaultMenuDetails::default(),
             min_rows: 3,
             working_details: WorkingDetails::default(),
@@ -448,6 +453,10 @@ impl Menu for DescriptionMenu {
         self.input = None;
     }
 
+    fn on_activate(&mut self) {
+        self.phase.on_activate();
+    }
+
     fn on_deactivate(&mut self) {
         self.values = Suggestions::default();
     }
@@ -472,7 +481,9 @@ impl Menu for DescriptionMenu {
         // completion is still in flight with nothing to show yet), so we keep the
         // current suggestions and selection rather than blanking the menu. A
         // settled result hands over its shared `Arc` without copying.
-        if let Some(values) = completer.complete(&input, pos).into_shared() {
+        let result = completer.complete(&input, pos);
+        self.phase.note(&result);
+        if let Some(values) = result.into_shared() {
             self.values = escape_suggestions(values);
             self.reset_position();
             // Not every answer comes with an event to refresh them on: the
@@ -627,6 +638,14 @@ impl Menu for DescriptionMenu {
     /// Minimum rows that should be displayed by the menu
     fn min_rows(&self) -> u16 {
         self.get_rows().min(self.min_rows)
+    }
+
+    fn results_are_provisional(&self) -> bool {
+        self.phase.provisional()
+    }
+
+    fn is_awaiting_first_answer(&self) -> bool {
+        self.phase.awaiting_first_answer()
     }
 
     /// Gets values from filler that will be displayed in the menu
