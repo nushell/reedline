@@ -9,14 +9,15 @@ Exhaustiveness should be achieved by covering the components with appropriate un
 On Unix with Nushell and tmux supporting `scroll-on-clear`, run from the repository root:
 
 ```sh
-cargo build --locked --example basic
-nu --no-config-file tests/tmux.nu target/debug/examples/basic
+cargo build --locked --example basic --example demo
+nu --no-config-file tests/tmux.nu target/debug/examples
 ```
 
 The test starts a private, detached tmux server with no user configuration.
-If the socket path is too long, use a shorter temporary directory such as `/tmp`.
-It checks that wrapping the input at the top of the pane leaves scrollback empty
-and that Enter submits the whole line.
+It checks that wrapping the input at the top of the pane leaves scrollback empty,
+that Enter submits the whole line,
+and that a resize leaves no rows of the prompt behind and keeps the output above it.
+CI runs it on Linux, without blocking a merge.
 
 ## Do I have to perform all the manual tests?
 
