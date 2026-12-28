@@ -911,6 +911,10 @@ impl Painter {
             PromptStartRow::FloatingStale(below) => (below, false),
             _ => return,
         };
+        // The answer has to count what is queued, as the spaces that start a
+        // prompt below output that did not end its line. Should this fail, so
+        // does the flush of the paint, which reports it.
+        let _ = self.finish_frame();
         match self.measure_cursor_position() {
             Ok(Some((_, cursor_row))) => {
                 let row = cursor_row.saturating_sub(below);

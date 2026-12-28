@@ -4047,6 +4047,28 @@ fn a_grow_without_reflow_after_a_wrapped_row_leaves_no_row_behind() {
     assert_eq!(s.painter.cursor_queries_for_test(), 0);
 }
 
+// A paint that needs the prompt's row asks for the cursor. The answer has to come
+// after the spaces that take the prompt off a line the output did not end, or
+// the prompt is drawn over that line.
+#[rstest::rstest]
+#[case::under_an_anchor(PromptAnchor::Row(2), "hi")]
+// Near enough to the margin that a terminal may draw it past.
+#[case::for_a_wide_grapheme(PromptAnchor::Flow, "abcdefghijklmn👨‍👩‍👧")]
+fn a_prompt_that_asks_for_its_row_keeps_an_unended_line(
+    #[case] anchor: PromptAnchor,
+    #[case] buffer: &str,
+) {
+    let mut session = Session::after_output(20, 6, &["o1"]);
+    session.host_output(b"o2");
+    session.new_prompt(anchor);
+
+    session.paint(&FixedPrompt::new("> ", ""), buffer, "");
+
+    assert_eq!(session.screen.rows()[..2], ["o1", "o2"]);
+    assert!(session.screen.row(2).starts_with("> "));
+    assert_eq!(session.painter.cursor_queries_for_test(), 1);
+}
+
 // A prompt block held to a row of the screen, see `PromptAnchor`.
 
 impl Session {
