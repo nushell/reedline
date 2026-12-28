@@ -252,17 +252,25 @@ pub(crate) fn write_frame(
     // before it is written, which takes what ran onto it along. Moves
     // counted from the cursor would be a row off there, and are not made.
     let mut ran_over = false;
+    // Whether row `i` is ended by a line break, see [`Moves::newline`]: one
+    // that was erased, and that the row below does not wrap onto. Not the
+    // last row, where the break could scroll the screen, and not one that
+    // may have run onto the row below.
+    let breaks = |i: u16, was_erased: bool, ran_over: bool| {
+        was_erased && i + 1 < visible && !wraps(i + 1) && !ran_over
+    };
     for i in 0..visible {
         if std::mem::take(&mut ran_over) && !wraps(i) {
             moves.to(0, i, out)?;
             out.queue(Clear(ClearType::UntilNewLine))?;
             erased[usize::from(i)] = true;
         }
+        let was_erased = erased[usize::from(i)];
         let row = row_at(i);
         // What the screen shows on this row: nothing where it was erased,
         // and below the rows that were drawn.
         let before = on_screen
-            .filter(|_| !erased[usize::from(i)])
+            .filter(|_| !was_erased)
             .and_then(|screen| screen.row(i))
             .unwrap_or(&blank);
         let through_wrap = std::mem::take(&mut pending) && wraps(i);
@@ -271,6 +279,9 @@ pub(crate) fn write_frame(
         if !row.asides.is_empty() {
             write_row_with_asides(row, before, above(), &mut pen, (&mut moves, i), width, out)?;
             ran_over = !moves.relative && may_run_over(row, width);
+            if breaks(i, was_erased, ran_over) {
+                moves.newline(i, out)?;
+            }
             continue;
         }
 
@@ -305,6 +316,10 @@ pub(crate) fn write_frame(
             if let Some(first) = lead {
                 out.queue(Print(styled.take_plain()))?;
                 pending = first.width == width;
+            }
+            if breaks(i, was_erased, false) {
+                moves.newline(i, out)?;
+                pending = false;
             }
             continue;
         };
@@ -343,7 +358,10 @@ pub(crate) fn write_frame(
         if row.width() < width && plain.is_none_or(|before| before.width() > row.width()) {
             out.queue(Clear(ClearType::UntilNewLine))?;
         }
-        pending = true;
+        pending = !breaks(i, was_erased, ran_over);
+        if !pending {
+            moves.newline(i, out)?;
+        }
     }
 
     // Below a paint the screen is blank, so there is something to clear
@@ -421,6 +439,22 @@ impl Moves {
         }
         self.row = Some(row);
         self.column = Some(column);
+        Ok(())
+    }
+
+    /// End `row` with a line break, which takes the cursor to the start of
+    /// the row below.
+    ///
+    /// ConPTY remembers of a row that it wrapped, and joins it with the row
+    /// below when the window gets wider. An erase does not make it forget,
+    /// a line break does.
+    fn newline(&mut self, row: u16, out: &mut impl Write) -> Result<()> {
+        if self.row != Some(row) {
+            self.to(0, row, out)?;
+        }
+        out.queue(Print("\r\n"))?;
+        self.row = Some(row.saturating_add(1));
+        self.column = Some(0);
         Ok(())
     }
 

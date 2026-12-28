@@ -339,7 +339,7 @@ fn the_writer_sends_the_text_around_a_run_and_then_the_run() {
             "\x1b[31mabc",
             "\x1b[1;7Hghij",
             // The run.
-            "\x1b[1;4H\x1b[0m\x1b[7mXY\x1b[0m ",
+            "\x1b[1;4H\x1b[0m\x1b[7mXY\x1b[0m \r\n",
             // Row 1: the run alone.
             "\x1b[2;4HZ  ",
             "\x1b[1;11H"
