@@ -404,20 +404,22 @@ fn a_click_after_a_grapheme_styled_in_two_runs_lands_on_the_grapheme_clicked(
 /// The right prompt as the engine hands it over, with a buffer of two
 /// lines and a hint.
 #[test]
-fn a_right_prompt_draws_at_the_end_of_the_first_row() {
+fn a_right_prompt_draws_a_column_before_the_end_of_the_first_row() {
     let (rows, _) = on_engine((20, 6), |rl| {
         rl.hinter = Some(Box::new(FixedHint("ef")));
         insert(rl, "ab\ncd");
         paint(rl, &WITH_RIGHT)
     });
 
-    assert_eq!(rows[..2], ["> ab               R", "cdef"]);
+    assert_eq!(rows[..2], ["> ab              R", "cdef"]);
 }
 
 /// A click on the right prompt leaves the cursor, parked on byte 1, where
-/// it is. One on the gap before it is past the end of the buffer's line.
+/// it is. One on the gap before it or on the free column after it is past
+/// the end of the buffer's line.
 #[rstest]
-#[case::the_right_prompt((19, 0), 1)]
+#[case::the_right_prompt((18, 0), 1)]
+#[case::the_free_column_after_it((19, 0), 4)]
 #[case::the_gap_before_it((10, 0), 4)]
 fn a_click_on_the_right_prompt_does_nothing(#[case] at: (u16, u16), #[case] expected: usize) {
     let cursor = on_engine((20, 6), |rl| {
@@ -725,7 +727,7 @@ fn typing_under_a_right_prompt_and_osc_133_sends_a_marker_only_with_a_new_row() 
         screens[3],
         (
             vec![
-                "> ab               R".to_owned(),
+                "> ab              R".to_owned(),
                 "cd".into(),
                 String::new(),
                 String::new(),

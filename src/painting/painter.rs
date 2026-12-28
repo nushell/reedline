@@ -535,6 +535,9 @@ impl PromptStartRow {
     }
 }
 
+/// One, as zsh keeps free with its `ZLE_RPROMPT_INDENT`.
+const DEFAULT_RIGHT_PROMPT_MARGIN: u16 = 1;
+
 /// Implementation of the output to the terminal
 pub struct Painter {
     // Stdout
@@ -555,6 +558,9 @@ pub struct Painter {
     /// right, and `move_cursor_to_end` has no `prompt` to re-derive the color
     /// from, so both have to be captured during the paint.
     exit_right_prompt: Option<(String, RightPromptBounds)>,
+    /// Columns kept free to the right of the right prompt, see
+    /// [`Reedline::with_right_prompt_margin`](crate::Reedline::with_right_prompt_margin).
+    right_prompt_margin: u16,
     /// Optional semantic prompt markers for terminal integration (OSC 133/633)
     semantic_markers: Option<Box<dyn SemanticPromptMarkers>>,
     /// Whether the prompt on screen got its full prompt start marker, so the
@@ -738,6 +744,7 @@ impl Painter {
             last_required_lines: 0,
             after_cursor_lines: None,
             exit_right_prompt: None,
+            right_prompt_margin: DEFAULT_RIGHT_PROMPT_MARGIN,
             semantic_markers: None,
             prompt_marked: false,
             cursor_hidden: false,
@@ -771,6 +778,11 @@ impl Painter {
     /// Width of the current terminal window
     pub fn screen_width(&self) -> u16 {
         self.terminal_size.0
+    }
+
+    /// Sets the columns kept free to the right of the right prompt
+    pub(crate) fn set_right_prompt_margin(&mut self, columns: u16) {
+        self.right_prompt_margin = columns;
     }
 
     /// Sets the semantic prompt markers for terminal integration (OSC 133/633)
@@ -1348,8 +1360,8 @@ impl Painter {
     /// gives one. A resize that comes while the cursor answers is caught
     /// by the paint, see [`Painter::catch_up_with_terminal`].
     ///
-    /// A prompt drawn from the cursor is not asked for: see
-    /// `Painter::follow_reflow`.
+    /// The cursor is asked for only where something may have moved it, or
+    /// where no frame is left to count from: see `Painter::follow_reflow`.
     pub(crate) fn handle_resize(&mut self, width: u16, height: u16) {
         self.terminal_size = self.stdout.size().unwrap_or((width, height));
         // The terminal may have reflowed or cleared the marked row.
@@ -1357,8 +1369,8 @@ impl Painter {
         let term = var_os("TERM");
         self.term_is_dumb = term_is_dumb(term.as_deref());
 
-        // A prompt drawn from the cursor needs no screen row. Where the
-        // reflow left its first row, the frame on screen tells.
+        // Where the reflow left the prompt's first row, the frame on screen
+        // tells.
         if self.follow_reflow() {
             return;
         }
@@ -1366,8 +1378,9 @@ impl Painter {
 
         // `cursor::position()` is blocking and can time out, but a
         // resize happens infrequently enough that we accept the cost.
-        // The terminal only reports the cursor, so that is what gets
-        // recorded; the next `repaint_buffer` works out the prompt row.
+        // The terminal only reports the cursor. The frame on screen says how
+        // far above it the prompt starts. Without one the cursor's row gets
+        // recorded, and the next `repaint_buffer` works out the prompt row.
         //
         // Known bug: on iterm2 and kitty, clearing the screen via CMD-K
         // doesn't reset the cursor position — possibly a `position()`
@@ -1384,7 +1397,10 @@ impl Painter {
         // its probe when one is due.
         self.query_strikes.resized();
         if let Ok(Some((_, cursor_row))) = self.measure_cursor_position() {
-            self.prompt_start_row = PromptStartRow::Resized { cursor_row };
+            self.prompt_start_row = match self.rows_above_cursor_now() {
+                Some(above) => PromptStartRow::Verified(cursor_row.saturating_sub(above)),
+                None => PromptStartRow::Resized { cursor_row },
+            };
         }
     }
 
@@ -2964,6 +2980,8 @@ mod tests {
     /// anything stated here.
     fn capture_repaint(lines: &PromptLines, anchor_row: u16) -> (String, u16, bool) {
         let mut p = Painter::new(W::capture());
+        // A right prompt on the last column leaves the wrap pending.
+        p.right_prompt_margin = 0;
         p.terminal_size = (20, 10);
         p.term_is_dumb = false;
         p.prompt_start_row.mark_verified(anchor_row);

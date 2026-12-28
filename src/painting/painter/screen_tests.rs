@@ -89,6 +89,8 @@ impl Session {
         // developer's shell and CI, as is whether it reflows.
         painter.term_is_dumb = false;
         painter.term_reflows = true;
+        // The tests of the right prompt put it on the last column.
+        painter.right_prompt_margin = 0;
         painter.prompt_start_row.mark_verified(anchor_row);
         Self {
             painter,
@@ -3965,6 +3967,65 @@ fn a_shrink_without_reflow_keeps_the_output_above() {
         ["o1", "o2", "o3", "> ab          RIGHT", "cd"]
     );
     assert_eq!(s.painter.cursor_queries_for_test(), 0);
+}
+
+/// By default the right prompt leaves the last column free, on the paint
+/// and on the exit that draws it again, thus a terminal that is a column
+/// narrower has nothing to wrap.
+#[test]
+fn the_right_prompt_leaves_the_last_column_free_by_default() {
+    let prompt = FixedPrompt::new("> ", "").with_right("RIGHT", false);
+    let mut s = Session::after_output(20, 6, &["out"]);
+    s.painter.right_prompt_margin = Painter::new(W::sink()).right_prompt_margin;
+
+    s.paint(&prompt, "ab", "");
+    assert_eq!(s.screen.rows()[..2], ["out", "> ab          RIGHT"]);
+
+    s.painter.move_cursor_to_end().expect("the exit failed");
+    s.screen.sync(s.painter.stdout.captured());
+    assert_eq!(s.screen.rows()[..2], ["out", "> ab          RIGHT"]);
+}
+
+/// The right prompt makes its row as wide as the screen, so a column less
+/// takes that row onto two. The prompt is drawn from the first of them
+/// however its row is known: one that was verified, or that an idle
+/// callback left to be checked, counts the same rows as one drawn from the
+/// cursor. `queries` is how often the resize asks for the cursor.
+#[rstest::rstest]
+#[case::drawn_from_the_cursor(|_: &mut Session| {}, 0)]
+#[case::a_verified_row(|s: &mut Session| s.painter.settle_floating_anchor(), 0)]
+#[case::a_row_to_be_checked(
+    |s: &mut Session| {
+        s.painter.settle_floating_anchor();
+        s.painter.invalidate_prompt_start_row();
+    },
+    1
+)]
+#[case::a_cursor_to_be_checked(|s: &mut Session| s.painter.invalidate_prompt_start_row(), 1)]
+fn a_shrink_that_wraps_the_right_prompt_leaves_no_row_behind(
+    #[case] row_is: fn(&mut Session),
+    #[case] queries: usize,
+) {
+    let prompt = FixedPrompt::new("~/dir\n", "> ").with_right("12:30", false);
+    let mut s = from_the_cursor(20, 8, &["out"], "");
+    s.paint(&prompt, "ab", "");
+    row_is(&mut s);
+    let asked = s.painter.cursor_queries_for_test();
+
+    s.screen.resize(19, 8);
+    s.painter.stdout.terminal_screen().resize(19, 8);
+    // As a terminal reflows it. The test screen cannot.
+    s.host_output(b"\x1b[2;1H\x1b[J~/dir          12:3\r\n0\r\n> ab");
+    s.painter.stdout.terminal_is_now((19, 8));
+    s.painter.handle_resize(19, 8);
+    s.paint(&prompt, "ab", "");
+
+    assert_eq!(
+        s.screen.rows()[..4],
+        ["out", "~/dir         12:30", "> ab", ""]
+    );
+    assert_eq!(s.screen.cursor(), (4, 2));
+    assert_eq!(s.painter.cursor_queries_for_test() - asked, queries);
 }
 
 /// On a grow, a terminal that does not reflow keeps a buffer line it

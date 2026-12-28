@@ -148,6 +148,8 @@ pub(crate) struct LayoutInput<'a> {
     /// `Prompt::right_prompt_on_last_line`: whether the right prompt goes
     /// on the row the buffer starts on, and not on the prompt's first.
     pub(crate) right_prompt_on_last_line: bool,
+    /// Columns kept free to the right of the right prompt.
+    pub(crate) right_margin: u16,
     /// The semantic prompt markers, `None` when the terminal gets none.
     pub(crate) marks: Option<Marks<'a>>,
     /// The open menu, `None` without one.
@@ -227,6 +229,7 @@ pub(crate) fn layout(input: &LayoutInput<'_>) -> Frame {
         footer,
         prompt_right,
         right_prompt_on_last_line,
+        right_margin,
         marks,
         menu,
         width,
@@ -322,7 +325,7 @@ pub(crate) fn layout(input: &LayoutInput<'_>) -> Frame {
         (right_mark, prompt_right),
         right_row,
         right_after,
-        width,
+        width.saturating_sub(right_margin),
     );
     frame
 }
@@ -467,15 +470,16 @@ fn put_menu(
     });
 }
 
-/// Put the right prompt on row `row` of `frame`, up against the margin of a
-/// screen `width` columns wide, when it fits there.
+/// Put the right prompt on row `row` of `frame`, up against column
+/// `width`, when it fits there: the width of the screen, less the columns
+/// kept free to the right of it.
 ///
 /// It fits while the cells of the row end at or before the column it
 /// starts on. No column is kept free between the two: the buffer may touch
 /// the right prompt, and the grapheme after that hides it. A line that
 /// wraps fills its row, so it hides the right prompt too, which the caller
 /// sees to for the row a wide grapheme left a column short. A screen
-/// narrower than the right prompt has no column for it either.
+/// too narrow for the right prompt has no column for it either.
 ///
 /// ```text
 /// 20 columns, a right prompt of 5: it starts on column 15

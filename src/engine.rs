@@ -932,6 +932,22 @@ impl Reedline {
         self
     }
 
+    /// How many columns stay free to the right of the right prompt, 1 by
+    /// default.
+    ///
+    /// With 0 the right prompt ends on the last column, and its row is as
+    /// wide as the screen. A terminal that reflows its lines then wraps
+    /// that row onto a second one as soon as the window is a column
+    /// narrower. At the top of the screen this pushes a part of the prompt
+    /// into scrollback, where it can no longer be erased, and a window that
+    /// is dragged narrower leaves one such row per column. A free column
+    /// avoids that for each step no wider than the margin.
+    #[must_use]
+    pub fn with_right_prompt_margin(mut self, columns: u16) -> Self {
+        self.painter.set_right_prompt_margin(columns);
+        self
+    }
+
     /// Update current working directory.
     #[must_use]
     pub fn with_cwd(mut self, cwd: Option<String>) -> Self {
