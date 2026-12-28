@@ -4356,3 +4356,166 @@ fn the_paint_that_ends_an_entry_under_the_bottom_anchor_stays_on_its_row() {
     assert_eq!(session.screen.cursor(), (0, 5));
     assert_eq!(session.screen.scrolled(), 0);
 }
+
+/// The next number below `below` of a xorshift sequence, for the random tests.
+fn drawn(seed: &mut u64, below: usize) -> usize {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    usize::try_from(*seed % below as u64).unwrap()
+}
+
+/// One prompt session played twice, without an anchor and with one.
+struct Anchored {
+    anchor: PromptAnchor,
+    height: usize,
+    flow: Session,
+    held: Session,
+    /// Every step so far, for the message of a failed check.
+    steps: Vec<String>,
+}
+
+impl Anchored {
+    fn both(&mut self, step: String, run: impl Fn(&mut Session, PromptAnchor)) {
+        self.steps.push(step);
+        run(&mut self.flow, PromptAnchor::Flow);
+        run(&mut self.held, self.anchor);
+        self.check_text();
+    }
+
+    /// An anchor moves text and never loses, repeats or reorders any: apart
+    /// from empty rows, both terminals hold the same.
+    fn check_text(&mut self) {
+        let text = |session: &mut Session| {
+            let mut rows = session.history();
+            rows.retain(|row| !row.is_empty());
+            rows
+        };
+        let (flow, held) = (text(&mut self.flow), text(&mut self.held));
+        assert_eq!(held, flow, "{:?}: {:#?}", self.anchor, self.steps);
+    }
+
+    /// `block` is on the row the anchor asks for, or as far above it as it
+    /// needs to fit, with nothing below it.
+    fn check_place(&self, block: &[String]) {
+        let last_start = self.height - block.len();
+        let start = match self.anchor {
+            PromptAnchor::Row(row) => usize::from(row).min(last_start),
+            _ => last_start,
+        };
+        let mut expected = block.to_vec();
+        expected.resize(self.height - start, String::new());
+        assert_eq!(
+            self.held.screen.rows()[start..],
+            expected,
+            "{:?}: {:#?}",
+            self.anchor,
+            self.steps
+        );
+    }
+}
+
+// The prompt without an anchor is the reference: whatever is typed, printed,
+// opened or submitted, an anchor may only change where the block is.
+#[rstest::rstest]
+#[case::top(PromptAnchor::Row(0))]
+#[case::middle(PromptAnchor::Row(4))]
+#[case::last_row(PromptAnchor::Row(8))]
+#[case::past_the_screen(PromptAnchor::Row(40))]
+#[case::bottom(PromptAnchor::Bottom)]
+fn an_anchor_only_moves_the_text_of_a_session(#[case] anchor: PromptAnchor) {
+    const HEIGHT: usize = 9;
+    let menu = ReedlineMenu::EngineCompleter(Box::new(super::tests::TestMenu::new("m1\r\nm2")));
+    let prompt = FixedPrompt::new("> ", "");
+
+    for case in 1..=200u64 {
+        let mut seed = case.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let session = || Session::new(20, HEIGHT as u16, 0);
+        let mut run = Anchored {
+            anchor,
+            height: HEIGHT,
+            flow: session(),
+            held: session(),
+            steps: vec![format!("case {case}")],
+        };
+        let mut printed = 0;
+        let mut print = |count: usize| -> Vec<String> {
+            (0..count)
+                .map(|_| {
+                    printed += 1;
+                    format!("o{printed}")
+                })
+                .collect()
+        };
+        // An entry leaves empty rows above it only where the first prompts
+        // found the screen empty, or where its own block was taller before.
+        let mut may_be_empty = HEIGHT;
+
+        for entry in 0..8 {
+            // The command before this prompt, whose last line may lack its
+            // line break.
+            let mut output = print(drawn(&mut seed, 14)).join("\r\n");
+            if !output.is_empty() && drawn(&mut seed, 4) != 0 {
+                output.push_str("\r\n");
+            }
+            run.both(format!("print {output:?}"), |session, anchor| {
+                session.host_output(output.as_bytes());
+                session.new_prompt(anchor);
+            });
+
+            let (mut tallest, mut last) = (0, 0);
+            for paint in 0..=drawn(&mut seed, 5) {
+                // `read_line` paints before it asks for messages.
+                if paint > 0 && drawn(&mut seed, 4) == 0 {
+                    let messages = print(1 + drawn(&mut seed, 3));
+                    let messages: Vec<&str> = messages.iter().map(String::as_str).collect();
+                    run.steps.push(format!("message {messages:?}"));
+                    run.flow.commit(&messages);
+                    run.held.commit(&messages);
+                }
+                let mut block = entry_rows(entry, 1 + drawn(&mut seed, 5));
+                let buffer = block.join("\n");
+                let status = ["", "status"][drawn(&mut seed, 2)];
+                let menu = (drawn(&mut seed, 3) == 0).then_some(&menu);
+                run.both(
+                    format!("paint {buffer:?} {status:?} menu: {}", menu.is_some()),
+                    |session, _| session.paint_with(&prompt, &buffer, "", status, menu),
+                );
+                block[0].insert_str(0, "> ");
+                if !status.is_empty() {
+                    block.push(status.into());
+                }
+                if menu.is_some() {
+                    block.extend(["m1".into(), "m2".into()]);
+                }
+                run.check_place(&block);
+                last = block.len();
+                tallest = tallest.max(last);
+            }
+
+            // Submitted with the cursor on any of its rows.
+            let rows = entry_rows(entry, 1 + drawn(&mut seed, 5));
+            let cursor = drawn(&mut seed, rows.len());
+            let before = rows[..=cursor].join("\n");
+            let after: String = rows[cursor + 1..].iter().flat_map(|r| ["\n", r]).collect();
+            run.both(format!("submit {before:?} {after:?}"), |session, _| {
+                session.painter.end_the_entry_on_its_row();
+                session.paint(&prompt, &before, &after);
+                session.leave();
+            });
+            may_be_empty += tallest - last;
+            let empty = run.held.history().iter().filter(|r| r.is_empty()).count();
+            assert!(
+                empty <= may_be_empty,
+                "{anchor:?}: {empty} empty rows, {may_be_empty} expected: {:#?}\n{:#?}",
+                run.steps,
+                run.held.history()
+            );
+        }
+    }
+}
+
+/// The rows of a buffer for the entry numbered `entry`.
+fn entry_rows(entry: usize, count: usize) -> Vec<String> {
+    (0..count).map(|row| format!("e{entry}r{row}")).collect()
+}
