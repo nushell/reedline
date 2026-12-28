@@ -205,24 +205,20 @@ impl ParsedViSequence {
 
     /// Lower the raw events of a command with its count and its register.
     ///
-    /// The cut buffer gets the events repeated, the system clipboard gets
-    /// each edit command once, carrying the count in an
-    /// [`EditCommand::Repeat`]: `"+3x` is one cut of three characters in vim,
-    /// and three wrapped cuts would each replace the clipboard with their own
-    /// character. A sequence without an edit command, such as `.`, has nothing
-    /// to carry the count and is repeated as it is for the cut buffer.
+    /// A counted cut is one cut in vim, thus an edit command that cuts comes
+    /// out once, carrying the count in an [`EditCommand::Repeat`]: three
+    /// separate cuts for `3x` would each replace the cut buffer with their own
+    /// character. On the system clipboard every edit command is lowered that
+    /// way. Anything else, such as `2p` or `.`, is repeated as it is.
     fn apply_count_and_register(&self, raw_events: Option<Vec<ReedlineOption>>) -> ReedlineEvent {
-        #[cfg(feature = "system_clipboard")]
-        if let (ParseResult::Valid(Register::System), Some(raw_events)) =
-            (&self.register, &raw_events)
-        {
+        if let Some(raw_events) = &raw_events {
             let count = self.total_multiplier();
-            let has_edit = |events: &[ReedlineOption]| {
-                events
-                    .iter()
-                    .any(|event| matches!(event, ReedlineOption::Edit(_)))
+            let unnamed = self.register == ParseResult::Valid(Register::Unnamed);
+            let carries_count = |event: &ReedlineOption| match event {
+                ReedlineOption::Edit(command) => !unnamed || cuts(command),
+                _ => false,
             };
-            if count > 1 && has_edit(raw_events) {
+            if count > 1 && raw_events.iter().any(carries_count) {
                 let events = raw_events
                     .iter()
                     .cloned()
@@ -236,7 +232,7 @@ impl ParsedViSequence {
                         other => other.into_reedline_event(),
                     })
                     .collect();
-                return on_system_clipboard(ReedlineEvent::Multiple(events));
+                return self.apply_register(ReedlineEvent::Multiple(events));
             }
         }
         self.apply_register(self.apply_multiplier(raw_events))
@@ -315,6 +311,21 @@ where
     #[cfg(not(feature = "system_clipboard"))]
     let _ = input;
     ParseResult::Valid(Register::Unnamed)
+}
+
+/// Whether `command` is one of the cuts that vi commands lower to.
+fn cuts(command: &EditCommand) -> bool {
+    matches!(
+        command,
+        EditCommand::Cut { .. }
+            | EditCommand::Change { .. }
+            | EditCommand::CutChar
+            | EditCommand::CutCharLeft
+            | EditCommand::CutToLineEnd
+            | EditCommand::CutFromLineNonBlankStart
+            | EditCommand::CutSelection { .. }
+            | EditCommand::CutTextObject { .. }
+    )
 }
 
 /// Wrap every edit command in `event` in [`EditCommand::OnSystemClipboard`].
@@ -396,6 +407,14 @@ mod tests {
             direction,
             stop,
         }
+    }
+
+    /// The one edit event a counted cut lowers to.
+    fn repeat(count: usize, command: EditCommand) -> ReedlineEvent {
+        ReedlineEvent::Edit(vec![EditCommand::Repeat {
+            count,
+            command: Box::new(command),
+        }])
     }
 
     /// The text object a `<verb>i<char>` / `<verb>a<char>` sequence builds.
@@ -826,7 +845,12 @@ mod tests {
     #[case(&['c', 'B'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Cut { target: word(WordKind::LongWord, WordEdge::Start, Direction::Backward), granularity: Granularity::CharWise }]), ReedlineEvent::Repaint]))]
     #[case(&['d', 'h'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Backspace])]))]
     #[case(&['d', 'l'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Delete])]))]
-    #[case(&['2', 'd', 'd'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Cut { target: MotionTarget::LineEdge(Direction::Forward), granularity: Granularity::LineWise }]), ReedlineEvent::Edit(vec![EditCommand::Cut { target: MotionTarget::LineEdge(Direction::Forward), granularity: Granularity::LineWise }])]))]
+    #[case(&['2', 'd', 'd'], ReedlineEvent::Multiple(vec![repeat(2, EditCommand::Cut { target: MotionTarget::LineEdge(Direction::Forward), granularity: Granularity::LineWise })]))]
+    #[case(&['3', 'x'], ReedlineEvent::Multiple(vec![repeat(3, EditCommand::CutChar)]))]
+    #[case(&['2', 'd', '3', 'w'], ReedlineEvent::Multiple(vec![repeat(6, EditCommand::Cut { target: word(WordKind::Word, WordEdge::Start, Direction::Forward), granularity: Granularity::CharWise })]))]
+    #[case(&['2', 'c', 'w'], ReedlineEvent::Multiple(vec![repeat(2, EditCommand::Cut { target: word(WordKind::Word, WordEdge::End, Direction::Forward), granularity: Granularity::CharWise }), ReedlineEvent::Repaint]))]
+    // `dl` does not cut, so its count stays a run of separate deletes.
+    #[case(&['2', 'd', 'l'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Delete]), ReedlineEvent::Edit(vec![EditCommand::Delete])]))]
     #[case(&['d', 'j'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Cut { target: MotionTarget::Line(Direction::Forward), granularity: Granularity::LineWise }])]))]
     #[case(&['d', 'k'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Cut { target: MotionTarget::Line(Direction::Backward), granularity: Granularity::LineWise }])]))]
     #[case(&['d', 'E'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Cut { target: word(WordKind::LongWord, WordEdge::End, Direction::Forward), granularity: Granularity::CharWise }])]))]

@@ -1261,17 +1261,20 @@ mod test {
         let _ = vi.parse_event(key(KeyCode::Char('d'), KeyModifiers::NONE));
         let result = vi.parse_event(key(KeyCode::Char('w'), KeyModifiers::NONE));
 
-        let cut_word = ReedlineEvent::Edit(vec![EditCommand::Cut {
+        let cut_word = EditCommand::Cut {
             target: MotionTarget::Word {
                 kind: WordKind::Word,
                 edge: WordEdge::Start,
                 direction: Direction::Forward,
             },
             granularity: Granularity::CharWise,
-        }]);
+        };
         assert_eq!(
             result,
-            ReedlineEvent::Multiple(vec![cut_word.clone(), cut_word]),
+            ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Repeat {
+                count: 2,
+                command: Box::new(cut_word),
+            }])]),
         );
         assert!(vi.cache.is_empty());
     }
