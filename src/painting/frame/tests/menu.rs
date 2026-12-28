@@ -23,6 +23,7 @@ fn input<'a>(before: &'a str, after: &'a str) -> LayoutInput<'a> {
         footer: "",
         prompt_right: "",
         right_prompt_on_last_line: false,
+        right_margin: 0,
         marks: None,
         menu: None,
         width: 10,

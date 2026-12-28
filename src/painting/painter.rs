@@ -535,6 +535,9 @@ impl PromptStartRow {
     }
 }
 
+/// One, as zsh keeps free with its `ZLE_RPROMPT_INDENT`.
+const DEFAULT_RIGHT_PROMPT_MARGIN: u16 = 1;
+
 /// Implementation of the output to the terminal
 pub struct Painter {
     // Stdout
@@ -555,6 +558,9 @@ pub struct Painter {
     /// right, and `move_cursor_to_end` has no `prompt` to re-derive the color
     /// from, so both have to be captured during the paint.
     exit_right_prompt: Option<(String, RightPromptBounds)>,
+    /// Columns kept free to the right of the right prompt, see
+    /// [`Reedline::with_right_prompt_margin`](crate::Reedline::with_right_prompt_margin).
+    right_prompt_margin: u16,
     /// Optional semantic prompt markers for terminal integration (OSC 133/633)
     semantic_markers: Option<Box<dyn SemanticPromptMarkers>>,
     /// Whether the prompt on screen got its full prompt start marker, so the
@@ -738,6 +744,7 @@ impl Painter {
             last_required_lines: 0,
             after_cursor_lines: None,
             exit_right_prompt: None,
+            right_prompt_margin: DEFAULT_RIGHT_PROMPT_MARGIN,
             semantic_markers: None,
             prompt_marked: false,
             cursor_hidden: false,
@@ -771,6 +778,11 @@ impl Painter {
     /// Width of the current terminal window
     pub fn screen_width(&self) -> u16 {
         self.terminal_size.0
+    }
+
+    /// Sets the columns kept free to the right of the right prompt
+    pub(crate) fn set_right_prompt_margin(&mut self, columns: u16) {
+        self.right_prompt_margin = columns;
     }
 
     /// Sets the semantic prompt markers for terminal integration (OSC 133/633)
@@ -2968,6 +2980,8 @@ mod tests {
     /// anything stated here.
     fn capture_repaint(lines: &PromptLines, anchor_row: u16) -> (String, u16, bool) {
         let mut p = Painter::new(W::capture());
+        // A right prompt on the last column leaves the wrap pending.
+        p.right_prompt_margin = 0;
         p.terminal_size = (20, 10);
         p.term_is_dumb = false;
         p.prompt_start_row.mark_verified(anchor_row);

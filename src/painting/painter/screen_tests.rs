@@ -89,6 +89,8 @@ impl Session {
         // developer's shell and CI, as is whether it reflows.
         painter.term_is_dumb = false;
         painter.term_reflows = true;
+        // The tests of the right prompt put it on the last column.
+        painter.right_prompt_margin = 0;
         painter.prompt_start_row.mark_verified(anchor_row);
         Self {
             painter,
@@ -3965,6 +3967,23 @@ fn a_shrink_without_reflow_keeps_the_output_above() {
         ["o1", "o2", "o3", "> ab          RIGHT", "cd"]
     );
     assert_eq!(s.painter.cursor_queries_for_test(), 0);
+}
+
+/// By default the right prompt leaves the last column free, on the paint
+/// and on the exit that draws it again, thus a terminal that is a column
+/// narrower has nothing to wrap.
+#[test]
+fn the_right_prompt_leaves_the_last_column_free_by_default() {
+    let prompt = FixedPrompt::new("> ", "").with_right("RIGHT", false);
+    let mut s = Session::after_output(20, 6, &["out"]);
+    s.painter.right_prompt_margin = Painter::new(W::sink()).right_prompt_margin;
+
+    s.paint(&prompt, "ab", "");
+    assert_eq!(s.screen.rows()[..2], ["out", "> ab          RIGHT"]);
+
+    s.painter.move_cursor_to_end().expect("the exit failed");
+    s.screen.sync(s.painter.stdout.captured());
+    assert_eq!(s.screen.rows()[..2], ["out", "> ab          RIGHT"]);
 }
 
 /// The right prompt makes its row as wide as the screen, so a column less

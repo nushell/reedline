@@ -308,6 +308,7 @@ impl Painter {
             footer: "",
             prompt_right: "",
             right_prompt_on_last_line: false,
+            right_margin: self.right_prompt_margin,
             marks: None,
             menu: Some(MenuSlot {
                 wanted: 0,
@@ -370,6 +371,7 @@ impl Painter {
             footer: "",
             prompt_right: &parts.right,
             right_prompt_on_last_line: lines.right_prompt_on_last_line,
+            right_margin: self.right_prompt_margin,
             marks: None,
             menu: None,
             width: self.screen_width(),
@@ -468,6 +470,7 @@ impl Painter {
         let footer = reserved_rows_text(footer, reserved_footer_rows, use_ansi_coloring);
         let (before, after) = lines.frame_buffer();
         let width = self.screen_width();
+        let right_margin = self.right_prompt_margin;
         // Without coloring whatever a menu left of its SGR is taken out,
         // once for every menu.
         let draw_menu = |rows: u16, _columns: u16| {
@@ -497,6 +500,7 @@ impl Painter {
                 footer: &footer,
                 prompt_right: &parts.right,
                 right_prompt_on_last_line: *right_prompt_on_last_line,
+                right_margin,
                 marks: marks.as_ref().map(PaintMarks::borrowed),
                 menu,
                 width,
