@@ -244,7 +244,7 @@ as the arrow keys do there.
 | `p`, `P` | Paste the cut buffer after or before the cursor |
 | `u` | Undo |
 | `~` | Switch the case of the grapheme under the cursor |
-| `.` | Repeat the last change |
+| `.` | Repeat the last change. A count takes the place of the one it had |
 | `?` | Search the history and switch to insert mode |
 | `Enter` | Submit the input, or insert a newline and switch to insert if it is incomplete |
 

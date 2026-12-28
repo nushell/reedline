@@ -4671,6 +4671,11 @@ mod test {
         #[case::dot_cuts_the_count_again("a b c d e", "2dw.", "c d ", "e")]
         #[case::undo_takes_back_one_piece("a b c d", "3dwu", "a b c ", "c d")]
         #[case::nothing_to_cut("abc", "3X", "reg", "abc")]
+        // Vim: a count on `.` takes the place of the first one, and stays.
+        #[case::dot_takes_a_new_count("abcdefgh", "3x2.", "de", "fgh")]
+        #[case::dot_keeps_the_new_count("abcdefghi", "3x2..", "fg", "hi")]
+        #[case::dot_counts_an_uncounted_cut("abcdef", "x3.", "bcd", "ef")]
+        #[case::two_oversized_counts("abc", "99999x99999.", "abc", "")]
         fn the_cut_buffer_holds_all_of_it(
             #[case] buffer: &str,
             #[case] keys: &str,
