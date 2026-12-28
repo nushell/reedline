@@ -436,6 +436,7 @@ impl Menu for ListMenu {
             }
         }
 
+        let was_provisional = self.results_are_provisional();
         let result = completer.complete(&input, pos);
         self.phase.note(&result);
         // A stale answer belongs to another line. Only an already open menu can reuse it.
@@ -444,6 +445,10 @@ impl Menu for ListMenu {
         }
         // A pending answer leaves the current suggestions in place.
         if let Some(mut values) = result.into_shared() {
+            // The pages and the selection were made for the rows these replace.
+            if was_provisional {
+                self.reset_position();
+            }
             self.query_size = None;
             // Keep only the first page of an unfiltered list, even for a long history.
             if parsed.remainder.is_empty() && values.len() > self.page_size {
@@ -643,6 +648,9 @@ impl Menu for ListMenu {
             let size = self.printable_entries(painter);
             if size > 0 {
                 self.pages.push(Page { size, full: false });
+                // A row picked with `!n` before there was a page to find it on.
+                let (input, _) = resolve_completer_input(editor, &mut self.input, &self.settings);
+                self.update_row_pos(parse_selection_char(&input, SELECTION_CHAR).index);
             }
         }
     }

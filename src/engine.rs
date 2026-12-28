@@ -8355,6 +8355,50 @@ mod tests {
         assert_eq!(reedline.current_buffer_contents(), "first");
     }
 
+    /// `!1` names a row, also when it is typed before there are any.
+    #[rstest]
+    #[case::pending(CompletionResult::Pending)]
+    #[case::stale(stale_row())]
+    fn a_list_row_picked_before_the_first_answer_is_the_one_accepted(
+        #[case] opening: CompletionResult,
+    ) {
+        let mut reedline = engine_with_open_menu(
+            Box::new(ListMenu::default().with_name("menu")),
+            [
+                opening.clone(),
+                opening,
+                fresh_rows(&["first", "second", "third"]),
+            ],
+        );
+        send_edit(&mut reedline, EditCommand::InsertString("!1".into()));
+        repaint_output(&mut reedline);
+
+        settle(&mut reedline);
+        send(&mut reedline, ReedlineEvent::MenuAccept);
+        assert_eq!(reedline.current_buffer_contents(), "second");
+    }
+
+    /// The page and the selection were made for the rows a late answer replaces.
+    #[test]
+    fn a_late_answer_gets_a_list_page_of_its_own() {
+        let mut reedline = engine_with_open_menu(
+            Box::new(ListMenu::default().with_name("menu")),
+            [
+                fresh_rows(&["first", "second"]),
+                stale_row(),
+                fresh_rows(&["xa", "xb", "xc"]),
+            ],
+        );
+        send_edit(&mut reedline, EditCommand::InsertChar('x'));
+        repaint_output(&mut reedline);
+        settle(&mut reedline);
+
+        let painted = repaint_output(&mut reedline);
+        for row in ["xa", "xb", "xc"] {
+            assert!(painted.contains(row), "{row} is missing from {painted:?}");
+        }
+    }
+
     /// The regression: a lone suggestion that arrives after the menu opened must still be
     /// accepted, exactly as a synchronous completer's would have been.
     #[test]
