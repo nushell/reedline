@@ -263,12 +263,6 @@ pub trait Menu: Send {
     /// `use_ansi_coloring` is what `menu_string` is called with, for a
     /// menu that draws something more without color, as a selection marker
     /// beside its entries.
-    ///
-    /// Only the frame painter
-    /// ([`Reedline::with_frame_painter`](crate::Reedline::with_frame_painter))
-    /// asks. The streaming painter prints every menu on rows of its own,
-    /// and an anchored menu is drawn there as before, the columns outside
-    /// its rectangle blank.
     fn placement(&self, _use_ansi_coloring: bool) -> MenuPlacement {
         MenuPlacement::Block
     }

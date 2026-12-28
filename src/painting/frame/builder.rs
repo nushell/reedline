@@ -1,8 +1,7 @@
 //! The grapheme walk that fills a [`Frame`]'s rows.
 //!
 //! Every decision about which row a grapheme lands on goes through
-//! [`advance_grapheme`], the same step the streaming painter maps clicks
-//! with, so the frame and the old painter cannot count rows differently.
+//! [`advance_grapheme`], the step `wrap_position` walks too.
 
 use crate::painting::{
     frame::{
@@ -33,7 +32,7 @@ pub(super) struct Builder {
     /// What the escape sequences put so far leave in effect, which is the
     /// style of the next cell. One for the whole walk: nothing ends a
     /// style but the text itself, so one that a part leaves open holds for
-    /// the next part, as it does in what the streaming painter prints.
+    /// the next part.
     tracker: StyleTracker,
 }
 

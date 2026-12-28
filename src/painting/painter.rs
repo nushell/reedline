@@ -6,10 +6,7 @@ use crate::{CursorConfig, PromptEditMode};
 use crate::painting::test_screen::TestScreen;
 
 use {
-    super::utils::{
-        advance_grapheme, certain_line_width, deferred_wrap_row, escape_control, fit_status_rows,
-        line_width, plain_menu_text, resolve_wrap, sgr_len, wrap_position,
-    },
+    super::utils::{fit_status_rows, plain_menu_text},
     crate::{
         menu::{Menu, ReedlineMenu},
         painting::PromptLines,
@@ -29,7 +26,6 @@ use {
         Arc,
     },
     std::time::{Duration, Instant},
-    unicode_segmentation::UnicodeSegmentation,
 };
 
 /// Tells reedline that a completer took the terminal: it ran a program that wrote to the
@@ -55,74 +51,6 @@ impl TerminalTakenSignal {
     fn take(&self) -> bool {
         self.flag.swap(false, Ordering::Relaxed)
     }
-}
-
-// Returns a string that skips N number of lines with the next offset of lines
-// An offset of 0 would return only one line after skipping the required lines
-fn skip_buffer_lines(string: &str, skip: usize, offset: Option<usize>) -> &str {
-    let (index, limit) = skip_buffer_lines_range(string, skip, offset);
-
-    string[index..limit].trim_end_matches('\n')
-}
-
-// The lines of buffer text `skip_buffer_lines_range` selects, without the
-// line break they stop at, and whether they stop at one: the break the range
-// was cut at, or the one the text ends with.
-//
-// Only that one break is dropped. A blank line before it is still a row,
-// which `skip_buffer_lines` would trim away.
-fn buffer_lines_up_to_break(string: &str, skip: usize, offset: Option<usize>) -> (&str, bool) {
-    let (index, limit) = skip_buffer_lines_range(string, skip, offset);
-    let text = &string[index..limit];
-    let (text, at_break) = if limit < string.len() {
-        (text, true)
-    } else {
-        text.strip_suffix('\n')
-            .map_or((text, false), |text| (text, true))
-    };
-    // The `\r` of a `\r\n` in the buffer goes with its break.
-    let text = text.strip_suffix('\r').filter(|_| at_break).unwrap_or(text);
-    (text, at_break)
-}
-
-// `text` of the buffer as it is drawn: the `\r` of a CRLF is the line break's
-// own and draws nothing, every other control char shows escaped.
-fn escape_as_drawn(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.contains("\r\n") {
-        escape_control(&text.replace("\r\n", "\n"))
-            .into_owned()
-            .into()
-    } else {
-        escape_control(text)
-    }
-}
-
-// The byte range `skip_buffer_lines` slices, for callers that need to map a
-// position back into the unskipped string.
-fn skip_buffer_lines_range(string: &str, skip: usize, offset: Option<usize>) -> (usize, usize) {
-    let mut matches = string.match_indices('\n');
-    let index = if skip == 0 {
-        0
-    } else {
-        matches
-            .clone()
-            .nth(skip - 1)
-            .map(|(index, _)| index + 1)
-            .unwrap_or(string.len())
-    };
-
-    let limit = match offset {
-        Some(offset) => {
-            let offset = skip + offset;
-            matches
-                .nth(offset)
-                .map(|(index, _)| index)
-                .unwrap_or(string.len())
-        }
-        None => string.len(),
-    };
-
-    (index, limit)
 }
 
 /// The writer used by crossterm operations, and the one place a line break
@@ -464,27 +392,6 @@ impl PainterSuspendedState {
 pub(crate) struct RightPromptBounds {
     pub row: u16,
     pub start_col: u16,
-    pub end_col: u16,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct RenderSnapshot {
-    pub screen_width: u16,
-    pub screen_height: u16,
-    pub prompt_start_row: u16,
-    pub prompt_height: u16,
-    pub large_buffer: bool,
-    pub prompt_str_left: String,
-    pub prompt_indicator: String,
-    pub before_cursor: String,
-    pub after_cursor: String,
-    pub first_buffer_col: u16,
-    pub menu_active: bool,
-    pub menu_start_row: Option<u16>,
-    pub status_start_row: Option<u16>,
-    pub large_buffer_extra_rows_after_prompt: Option<usize>,
-    pub large_buffer_offset: Option<usize>,
-    pub right_prompt: Option<RightPromptBounds>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -536,34 +443,6 @@ fn select_prompt_row(
     PromptRowSelector::MakeNewPrompt { new_row }
 }
 
-/// Layout values computed once per paint cycle, shared between rendering and snapshot creation.
-pub(crate) struct PromptLayout {
-    /// Total rows scrolled off the top (before prompt adjustment).
-    extra_rows: usize,
-    /// Rows scrolled off after subtracting prompt lines.
-    extra_rows_after_prompt: usize,
-    /// Lines to skip from before_cursor for menu space (large buffer only).
-    large_buffer_offset: Option<usize>,
-
-    /// Right prompt bounds (`Some` when rendered).
-    right_prompt: Option<RightPromptBounds>,
-
-    /// Row where the menu starts.
-    menu_start_row: Option<u16>,
-
-    /// Row where the status line starts, `None` when none is drawn. Below
-    /// the buffer and its hint, or, with a menu open, below the cursor's row
-    /// and above the menu.
-    status_start_row: Option<u16>,
-
-    /// Whether the rows from `status_start_row` end with the prompt footer.
-    /// False when the footer gave its rows to a menu, or there is none.
-    status_with_footer: bool,
-
-    /// Buffer start column on first visible line.
-    first_buffer_col: u16,
-}
-
 /// Cached row where the prompt starts on screen, together with its
 /// freshness.
 ///
@@ -587,10 +466,9 @@ pub(crate) enum PromptStartRow {
     Verified(u16),
     /// The row is not known and was never asked for: the prompt starts on
     /// the row the cursor was on when it began, and the cursor is this many
-    /// rows below that one now. Only the frame painter leaves it so. It
-    /// draws from the cursor and needs no more, and whatever does need the
-    /// screen row asks for the cursor then, see
-    /// `Painter::settle_floating_anchor`.
+    /// rows below that one now. The painter draws from the cursor and needs
+    /// no more, and whatever does need the screen row asks for the cursor
+    /// then, see `Painter::settle_floating_anchor`.
     Floating(u16),
     /// As [`PromptStartRow::Floating`], but something may have moved the
     /// cursor since. The next paint asks the terminal where it is.
@@ -671,7 +549,6 @@ pub struct Painter {
     /// [`term_reflows`], read once: the environment does not change.
     term_reflows: bool,
     last_required_lines: u16,
-    large_buffer: bool,
     after_cursor_lines: Option<String>,
     /// The right prompt as last rendered, with the bounds it was drawn at and
     /// its color already applied: the exit erase clears the cursor's row to the
@@ -684,8 +561,6 @@ pub struct Painter {
     /// paints after it send only the repaint marker. See
     /// [`Painter::primary_prompt_marker`].
     prompt_marked: bool,
-    /// Layout computed during the last paint cycle.
-    pub(crate) last_layout: Option<PromptLayout>,
     /// Set by `hide_cursor`, cleared by every Show. See [`Painter::show_cursor`].
     cursor_hidden: bool,
     /// Set by `begin_frame`, cleared by `end_frame`, so a paint ends only a
@@ -717,18 +592,12 @@ pub struct Painter {
     /// How many times the terminal was asked where the cursor is.
     #[cfg(test)]
     cursor_queries: usize,
-    /// Whether paints go through the frame layout. Off unless the host turns
-    /// it on with `Reedline::with_frame_painter`, while the frame painter
-    /// replaces the streaming one: the switch goes away with the streaming
-    /// painter.
-    paints_frames: bool,
-    /// The frame the last paint drew, for click mapping. `None` after a
-    /// paint by the streaming painter, which leaves `last_layout` instead.
+    /// The frame the last paint drew, for click mapping.
     /// Read through `Painter::painted_frame`, which knows when it is stale.
     painted_frame: Option<frame::PaintedFrame>,
     /// Rows the frame of the paint being prepared has above its menu, from
     /// `Painter::measure_block_under_menu`. That paint takes them, as it
-    /// takes `status_rows`. `None` while the streaming painter paints.
+    /// takes `status_rows`.
     block_under_menu: Option<u16>,
 }
 
@@ -867,12 +736,10 @@ impl Painter {
             term_is_dumb,
             term_reflows: term_reflows(|key| var_os(key)),
             last_required_lines: 0,
-            large_buffer: false,
             after_cursor_lines: None,
             exit_right_prompt: None,
             semantic_markers: None,
             prompt_marked: false,
-            last_layout: None,
             cursor_hidden: false,
             frame_open: false,
             bottom_confirmed_at: None,
@@ -883,7 +750,6 @@ impl Painter {
             query_strikes: QueryStrikes::default(),
             #[cfg(test)]
             cursor_queries: 0,
-            paints_frames: false,
             painted_frame: None,
             block_under_menu: None,
         }
@@ -892,20 +758,6 @@ impl Painter {
     /// The signal completers mark when they take the terminal.
     pub(crate) fn terminal_taken_signal(&self) -> TerminalTakenSignal {
         self.terminal_taken.clone()
-    }
-
-    /// Whether paints go through the frame layout, which needs the buffer
-    /// rendered without its continuation (see
-    /// [`PromptLines::with_bare_buffer`]).
-    pub(crate) fn paints_frames(&self) -> bool {
-        self.paints_frames
-    }
-
-    /// Turn the frame layout on or off for the paints it can draw. Off,
-    /// every paint goes through the streaming painter. See
-    /// [`Reedline::with_frame_painter`](crate::Reedline::with_frame_painter).
-    pub(crate) fn set_paints_frames(&mut self, enabled: bool) {
-        self.paints_frames = enabled;
     }
 
     /// Height of the current terminal window.
@@ -942,16 +794,14 @@ impl Painter {
     /// [`Painter::remark_prompt`] where the prompt moved or the screen was
     /// cleared.
     ///
-    /// `reflowed` picks [`SemanticPromptMarkers::reflowed_prompt_start`] as
-    /// the full prompt start, for the frame painter.
-    fn primary_prompt_marker(&self, reflowed: bool) -> Option<String> {
+    /// The full prompt start is the reflowed one,
+    /// [`SemanticPromptMarkers::reflowed_prompt_start`].
+    fn primary_prompt_marker(&self) -> Option<String> {
         let markers = self.semantic_markers.as_deref()?;
         let marker = if self.prompt_marked {
             markers.prompt_repaint()
-        } else if reflowed {
-            markers.reflowed_prompt_start(PromptKind::Primary)
         } else {
-            markers.prompt_start(PromptKind::Primary)
+            markers.reflowed_prompt_start(PromptKind::Primary)
         };
         Some(marker.into_owned())
     }
@@ -1127,10 +977,11 @@ impl Painter {
     /// room a menu laid out now gets when drawn, even when
     /// [`Painter::remaining_lines_real`] still reads the space before the scroll.
     ///
-    /// For a frame paint the rows below the block the frame has above its
-    /// menu, down to the cursor's row, which is where the layout starts the
-    /// menu's area: see `Painter::measure_block_under_menu`. The streaming
-    /// painter counts the prompt alone, also under a buffer of several rows.
+    /// For a block measured for a menu the rows below the block the frame
+    /// has above its menu, down to the cursor's row, which is where the
+    /// layout starts the menu's area: see
+    /// `Painter::measure_block_under_menu`. Without that measure the prompt
+    /// alone is counted, also under a buffer of several rows.
     pub(crate) fn remaining_lines_after_scroll(&self) -> u16 {
         let above = self.block_under_menu.unwrap_or(self.prompt_height);
         self.screen_height().saturating_sub(above)
@@ -1139,10 +990,9 @@ impl Painter {
     /// Rows a menu that needs `min_rows` gets where the block above it
     /// leaves fewer, as below a buffer that fills the screen.
     ///
-    /// For a frame paint what the layout keeps for a menu, see
-    /// [`kept_menu_rows`](crate::painting::frame::kept_menu_rows). The
-    /// streaming painter draws such a menu from the anchor the paint before
-    /// left, so it answers with the rows below that.
+    /// For a block measured for a menu what the layout keeps for one, see
+    /// [`kept_menu_rows`](crate::painting::frame::kept_menu_rows). Without
+    /// that measure the rows below the anchor the paint before left.
     pub(crate) fn kept_menu_rows(&self, min_rows: u16) -> u16 {
         match self.block_under_menu {
             Some(_) => crate::painting::frame::kept_menu_rows(min_rows, self.screen_height()),
@@ -1157,7 +1007,7 @@ impl Painter {
     /// If you want the number of empty lines below the prompt,
     /// use [`Painter::remaining_lines_real`] instead.
     ///
-    /// For a frame paint the rows below the block above the menu once the
+    /// The rows below the block above the menu once the
     /// prompt is scrolled to the top, as
     /// `Painter::remaining_lines_after_scroll` has them: the paint makes
     /// that room, so a menu sized by this is the same wherever on the
@@ -1172,147 +1022,10 @@ impl Painter {
         rows.saturating_sub(self.reserved_status_rows())
     }
 
-    /// Computes layout values shared between rendering and snapshot creation.
-    ///
-    /// `block_rows` is what [`PromptLines::required_lines`] measured for this
-    /// paint, before the `status_rows` of its status line. It places the
-    /// status line only without a menu, where it is the prompt, the buffer
-    /// and the hint.
-    fn compute_layout(
-        &self,
-        lines: &PromptLines,
-        menu: Option<&ReedlineMenu>,
-        block_rows: u16,
-        status_rows: u16,
-    ) -> PromptLayout {
-        let screen_width = self.screen_width();
-        let screen_height = self.screen_height();
-
-        // Large buffer extra rows computation
-        let (extra_rows, extra_rows_after_prompt) = if self.large_buffer {
-            let prompt_rows_after_first = lines.prompt_height(screen_width) as usize - 1;
-            // An empty indicator has no line of its own, but the row it shares
-            // with the prompt's last line and the buffer's first is still there.
-            let prompt_indicator_lines = lines.prompt_indicator.lines().count().max(1);
-            let before_cursor_lines = lines.before_cursor.lines().count();
-            let total_lines_before =
-                (prompt_rows_after_first + prompt_indicator_lines + before_cursor_lines)
-                    .saturating_sub(1);
-            let extra = total_lines_before.saturating_sub(screen_height as usize);
-            (extra, extra.saturating_sub(prompt_rows_after_first))
-        } else {
-            (0, 0)
-        };
-
-        // Large buffer offset for menu space
-        let large_buffer_offset = if self.large_buffer {
-            let cursor_distance = lines.distance_from_prompt(screen_width);
-            menu.and_then(|menu| {
-                if cursor_distance >= screen_height.saturating_sub(1) {
-                    let rows = lines
-                        .before_cursor
-                        .lines()
-                        .count()
-                        .saturating_sub(extra_rows_after_prompt)
-                        .saturating_sub(menu.min_rows() as usize);
-                    Some(rows)
-                } else {
-                    None
-                }
-            })
-        } else {
-            None
-        };
-
-        // Right prompt layout
-        let right_prompt = self.compute_right_prompt(lines, extra_rows);
-
-        // Menu start row
-        let menu_start_row = menu.map(|menu| {
-            let cursor_distance = lines.distance_from_prompt(screen_width);
-            if cursor_distance >= screen_height.saturating_sub(1) {
-                screen_height.saturating_sub(menu.min_rows())
-            } else {
-                self.prompt_start_row.last_known_row() + cursor_distance + 1
-            }
-        });
-
-        // The status line takes the rows the menu would have started on and
-        // pushes the menu below it. Without a menu it follows the whole buffer
-        // and the hint, as laid out end to end.
-        let status_start_row = (status_rows > 0).then(|| {
-            menu_start_row.unwrap_or_else(|| {
-                self.prompt_start_row
-                    .last_known_row()
-                    .saturating_add(block_rows)
-            })
-        });
-        let menu_start_row = menu_start_row.map(|row| row.saturating_add(status_rows));
-
-        // First buffer column
-        let first_buffer_col = if self.large_buffer && extra_rows_after_prompt > 0 {
-            0
-        } else {
-            let prompt_line = format!("{}{}", lines.prompt_str_left, lines.prompt_indicator);
-            let last_prompt_line = prompt_line.lines().last().unwrap_or_default();
-            let width = line_width(last_prompt_line);
-            if width > u16::MAX as usize {
-                u16::MAX
-            } else {
-                width as u16
-            }
-        };
-
-        PromptLayout {
-            extra_rows,
-            extra_rows_after_prompt,
-            large_buffer_offset,
-            right_prompt,
-            menu_start_row,
-            status_start_row,
-            status_with_footer: false,
-            first_buffer_col,
-        }
-    }
-
     /// Whether the terminal declared itself `TERM=dumb`, as of construction
     /// or the last resize.
     pub(crate) fn term_is_dumb(&self) -> bool {
         self.term_is_dumb
-    }
-
-    /// Computes the right prompt position when the terminal can position it.
-    fn compute_right_prompt(
-        &self,
-        lines: &PromptLines,
-        extra_rows: usize,
-    ) -> Option<RightPromptBounds> {
-        if self.term_is_dumb
-            || lines.prompt_str_right.is_empty()
-            || self.large_buffer && extra_rows > 0
-        {
-            return None;
-        }
-
-        let screen_width = self.screen_width();
-        let prompt_length_right = line_width(&lines.prompt_str_right);
-        let start_position = screen_width.saturating_sub(prompt_length_right as u16);
-        let input_width = lines.estimate_right_prompt_line_width(screen_width);
-
-        if input_width > start_position {
-            return None;
-        }
-
-        let mut row = self.prompt_start_row.last_known_row();
-        if lines.right_prompt_on_last_line {
-            row += lines.prompt_height(screen_width) - 1;
-        }
-
-        Some(RightPromptBounds {
-            row,
-            start_col: start_position,
-            end_col: start_position.saturating_add(prompt_length_right as u16),
-        })
     }
 
     /// Returns the state necessary before suspending the painter (to run a host command event).
@@ -1393,11 +1106,11 @@ impl Painter {
         // A new prompt gets a query of its own again, unless the terminal
         // went silent and no probe is due. Also for a prompt drawn from the
         // cursor, which asks nothing here but may after a pause: without it
-        // one slow answer there would keep the frame painter from asking
+        // one slow answer there would keep the painter from asking
         // for the rest of the session, and a terminal that never answers
         // would never count as silent.
         self.query_strikes.new_prompt();
-        if self.paints_frames && suspended_state.is_none() && !self.term_is_dumb {
+        if suspended_state.is_none() && !self.term_is_dumb {
             return self.start_prompt_at_the_cursor();
         }
         // Hide before asking, not only before painting. The exit path leaves
@@ -1473,7 +1186,7 @@ impl Painter {
 
     /// Start a prompt on the row the cursor is on, or on the next one if
     /// something is left on that row, without asking the terminal where
-    /// the cursor is. For the frame painter, which draws from the cursor.
+    /// the cursor is. The painter draws from the cursor.
     ///
     /// The row is filled with as many spaces as the screen has columns,
     /// then the cursor is sent to the first column. From the first column
@@ -1556,13 +1269,10 @@ impl Painter {
         use_ansi_coloring: bool,
         cursor_config: &Option<CursorConfig>,
     ) -> Result<()> {
-        // Whichever painter draws this paint, the frame of the one before is
-        // not what the screen shows after it. Until then it is what a frame
-        // paint writes over, as long as the screen still shows it.
-        if self.paints_frames {
-            self.check_screen_after_a_pause();
-        }
-        if !self.paints_frames || !self.frame_is_still_on_screen() {
+        // The frame of the paint before is what this one writes over, as
+        // long as the screen still shows it.
+        self.check_screen_after_a_pause();
+        if !self.frame_is_still_on_screen() {
             self.painted_frame = None;
         }
 
@@ -1573,409 +1283,16 @@ impl Painter {
         // What a menu was told for this paint is not true of the next.
         self.block_under_menu = None;
 
-        // After the takes, so a frame paint consumes the rows too.
-        if self.paints_frames {
-            return self.repaint_frame(
-                prompt,
-                lines,
-                prompt_mode,
-                menu,
-                reserved_status_rows,
-                reserved_footer_rows,
-                use_ansi_coloring,
-                cursor_config,
-            );
-        }
-
-        // This painter draws by screen rows, also where a frame paint
-        // before it never asked for one.
-        self.settle_floating_anchor();
-        let screen_width = self.screen_width();
-        let lines_before_cursor = lines.required_lines(screen_width, true, None);
-        // In release, home to row 0 rather than draw over the content there.
-        let anchor_uninitialized =
-            self.begin_paint(lines.prompt_height(screen_width), lines_before_cursor)?;
-
-        // Distance parameters, computed after reconciling so they reflect the
-        // re-anchored row and the height the reconcile may have grown. Reading
-        // the height earlier splits the paint across two screens: `large_buffer`
-        // would judge against the old, short one and reset the anchor to row 0.
-        let screen_height = self.screen_height();
-        // Every row from the anchor down: the status rows are among the
-        // `required_lines` this has to hold.
-        let remaining_lines = screen_height.saturating_sub(self.prompt_start_row.last_known_row());
-        let block_rows = lines.required_lines(screen_width, false, menu);
-        // The rows were set aside before the menu sized itself. One that could
-        // not shrink enough to leave them free takes them back, the footer's
-        // first, which keeps the status line out of the large-buffer path.
-        let (status_rows, footer_rows) = fit_status_rows(
+        self.repaint_frame(
+            prompt,
+            lines,
+            prompt_mode,
+            menu,
             reserved_status_rows,
             reserved_footer_rows,
-            self.status_room(block_rows),
-        );
-        let status_rows = status_rows + footer_rows;
-        let required_lines = block_rows + status_rows;
-
-        // No frame of its own: a paint normally fits the writer's buffer and
-        // goes out as one write, and a multiplexer that handles the frame
-        // itself redraws the pane at every end marker, which flickered on
-        // each keystroke (#1302). A paint larger than the `BufWriter` buffer
-        // spans several writes with no frame around them, so a terminal may
-        // draw between two of them. A frame `print_external_message` left open
-        // is still ended below, even if drawing fails, so a recoverable
-        // write error cannot leave updates suspended.
-        let painted = (|| -> Result<()> {
-            // Marking the painter state as larger buffer to avoid animations
-            self.large_buffer = required_lines >= screen_height;
-
-            // Moving the start position of the cursor based on the size of the required lines
-            if self.large_buffer || anchor_uninitialized {
-                for _ in 0..screen_height.saturating_sub(lines_before_cursor) {
-                    self.stdout.queue(Print("\n"))?;
-                }
-                // The reset puts the prompt at row 0; cache is back in sync.
-                self.prompt_start_row.mark_verified(0);
-            } else if required_lines >= remaining_lines {
-                let extra = required_lines.saturating_sub(remaining_lines);
-                self.queue_universal_scroll(extra)?;
-                let scrolled_row = self.prompt_start_row.last_known_row().saturating_sub(extra);
-                self.prompt_start_row.mark_verified(scrolled_row);
-            }
-
-            let anchor_row = self.prompt_start_row.last_known_row();
-            let mut layout = self.compute_layout(lines, menu, block_rows, status_rows);
-            layout.status_with_footer = footer_rows > 0;
-
-            // Moving the cursor to the start of the prompt
-            // from this position everything will be printed
-            //
-            // Over the previous paint where that is safe, so a terminal that
-            // draws partway through shows the old text instead of an erased
-            // block (#1302). What the new text does not cover is erased once
-            // it is all printed.
-            let in_place = (!anchor_uninitialized)
-                .then(|| self.in_place_rows(lines, menu, &layout, anchor_row))
-                .flatten();
-            match in_place {
-                Some(_) => {
-                    self.stdout.queue(cursor::MoveTo(0, anchor_row))?;
-                }
-                None => self.clear_from_anchor(anchor_row)?,
-            }
-
-            let margin_cursor_row = if self.large_buffer {
-                self.print_large_buffer(prompt, lines, menu, use_ansi_coloring, &layout)?
-            } else {
-                self.print_small_buffer(prompt, lines, menu, use_ansi_coloring, &layout)?
-            };
-
-            if let Some(widths) = &in_place {
-                self.erase_leftovers(widths, anchor_row, &layout)?;
-            }
-
-            self.exit_right_prompt = layout.right_prompt.map(|rp| {
-                let text = if use_ansi_coloring {
-                    format!(
-                        "{}{}",
-                        prompt.get_prompt_right_color().prefix(),
-                        lines.prompt_str_right
-                    )
-                } else {
-                    lines.prompt_str_right.to_string()
-                };
-                (text, rp)
-            });
-
-            self.last_layout = Some(layout);
-
-            // The last_required_lines is used to calculate safe range of the current prompt.
-            self.last_required_lines = required_lines;
-
-            let after_cursor = lines.exit_after_cursor.unwrap_or(lines.after_cursor);
-            self.after_cursor_lines = if !after_cursor.is_empty() {
-                Some(after_cursor.to_string())
-            } else {
-                None
-            };
-
-            // It has to happen *here*, after every print: the position
-            // `SavePosition` recorded is also the print head for the text after the
-            // cursor, so disambiguating it earlier either writes a glyph onto an
-            // unreserved row or overwrites the cell the next row's first grapheme
-            // belongs in. Nothing is drawn at this point, so a bare move disturbs
-            // neither.
-            self.queue_cursor_placement(margin_cursor_row)?;
-
-            let shape = cursor_config
-                .as_ref()
-                .and_then(|shapes| shapes.shape_for(&prompt_mode));
-            if let Some(shape) = shape {
-                self.stdout.queue(shape)?;
-            }
-            self.stdout.queue(cursor::Show)?;
-            self.cursor_hidden = false;
-
-            Ok(())
-        })();
-        let ended = self.end_frame().and_then(|()| self.stdout.flush());
-        painted.and(ended)
-    }
-
-    /// Captures the current screen layout into a [`RenderSnapshot`] that records
-    /// prompt geometry, buffer positions, right-prompt bounds, and menu state.
-    /// This snapshot is later used by [`Self::screen_to_buffer_offset`] to map a
-    /// terminal (column, row) click coordinate to a byte offset in the editing buffer.
-    pub(crate) fn render_snapshot(
-        &self,
-        lines: &PromptLines,
-        menu: Option<&ReedlineMenu>,
-        raw_before: &str,
-        raw_after: &str,
-        layout: &PromptLayout,
-    ) -> RenderSnapshot {
-        let large_buffer_extra_rows_after_prompt = if self.large_buffer {
-            Some(layout.extra_rows_after_prompt)
-        } else {
-            None
-        };
-        let large_buffer_offset = layout.large_buffer_offset;
-
-        RenderSnapshot {
-            screen_width: self.screen_width(),
-            screen_height: self.screen_height(),
-            prompt_start_row: self.prompt_start_row.last_known_row(),
-            prompt_height: self.prompt_height,
-            large_buffer: self.large_buffer,
-            prompt_str_left: lines.prompt_str_left.to_string(),
-            prompt_indicator: lines.prompt_indicator.to_string(),
-            before_cursor: raw_before.to_string(),
-            after_cursor: raw_after.to_string(),
-            first_buffer_col: layout.first_buffer_col,
-            menu_active: menu.is_some(),
-            menu_start_row: layout.menu_start_row,
-            status_start_row: layout.status_start_row,
-            large_buffer_extra_rows_after_prompt,
-            large_buffer_offset,
-            right_prompt: layout.right_prompt,
-        }
-    }
-
-    /// Maps a terminal screen coordinate (column, row) to a byte offset in the
-    /// combined editing buffer (`before_cursor + after_cursor`).
-    ///
-    /// Returns `None` when the click lands outside the editable area: above the
-    /// prompt, inside the right prompt, on the status line, inside the menu,
-    /// or past the end of visible buffer content.
-    ///
-    /// The algorithm walks grapheme-by-grapheme through the visible portion of
-    /// the buffer, tracking the current (row, col) on screen. Wide characters
-    /// and line wrapping are accounted for. When the tracked position matches
-    /// the target coordinate, the corresponding byte offset is returned.
-    pub(crate) fn screen_to_buffer_offset(
-        &self,
-        snapshot: &RenderSnapshot,
-        column: u16,
-        row: u16,
-    ) -> Option<usize> {
-        // Clicks above the prompt are not in the buffer.
-        if row < snapshot.prompt_start_row {
-            return None;
-        }
-
-        // Clicks inside the menu area are not in the buffer.
-        if snapshot.menu_active {
-            if let Some(menu_start_row) = snapshot.menu_start_row {
-                if row >= menu_start_row {
-                    return None;
-                }
-            }
-        }
-
-        // Nor are clicks on the status line or below it. It starts past the
-        // buffer or, with a menu open, on the rows that erased the text after
-        // the cursor.
-        if snapshot.status_start_row.is_some_and(|start| row >= start) {
-            return None;
-        }
-
-        // Clicks inside the right prompt area are not in the buffer.
-        if let Some(rp) = &snapshot.right_prompt {
-            if row == rp.row && column >= rp.start_col && column < rp.end_col {
-                return None;
-            }
-        }
-
-        // Convert the absolute screen row to a row relative to the prompt start.
-        let screen_width = snapshot.screen_width;
-        let target_row = row.saturating_sub(snapshot.prompt_start_row);
-
-        // Determine which relative row the buffer content begins on. When the
-        // buffer hasn't scrolled, it starts on the last line of the prompt;
-        // otherwise it starts at row 0 (the prompt itself has scrolled off).
-        let buffer_start_row = if snapshot.large_buffer
-            && snapshot.large_buffer_extra_rows_after_prompt.unwrap_or(0) > 0
-        {
-            0
-        } else {
-            snapshot.prompt_height.saturating_sub(1)
-        };
-
-        // Click landed in the prompt area before any buffer text.
-        if target_row < buffer_start_row {
-            return None;
-        }
-
-        // Compute the visible byte ranges of the before-cursor and after-cursor
-        // buffer segments, accounting for lines scrolled off-screen in large
-        // buffers and space reserved for menus.
-        let (before_start, before_end) = if snapshot.large_buffer {
-            skip_buffer_lines_range(
-                &snapshot.before_cursor,
-                snapshot.large_buffer_extra_rows_after_prompt.unwrap_or(0),
-                snapshot.large_buffer_offset,
-            )
-        } else {
-            (0, snapshot.before_cursor.len())
-        };
-        let before_visible = &snapshot.before_cursor[before_start..before_end];
-        let full_before_visible = before_start == 0 && before_end == snapshot.before_cursor.len();
-
-        let (after_start, after_end) = if snapshot.large_buffer {
-            if snapshot.menu_active {
-                let end = snapshot
-                    .after_cursor
-                    .find('\n')
-                    .unwrap_or(snapshot.after_cursor.len());
-                (0, end)
-            } else {
-                // The same walk `PromptLines::distance_from_prompt` uses, on
-                // the snapshot's pieces: a division here would disagree with
-                // the layout by a row on a trailing newline or an exactly
-                // filled row, and clip `after_cursor` at the wrong place.
-                let cursor_distance = wrap_position(
-                    [
-                        snapshot.prompt_str_left.as_str(),
-                        snapshot.prompt_indicator.as_str(),
-                        // As drawn, with control chars escaped.
-                        &escape_as_drawn(&snapshot.before_cursor),
-                    ],
-                    screen_width,
-                )
-                .map_or(0, |end| resolve_wrap(end, screen_width).1);
-                let remaining_lines = snapshot.screen_height.saturating_sub(cursor_distance);
-                let offset = remaining_lines.saturating_sub(1) as usize;
-                skip_buffer_lines_range(&snapshot.after_cursor, 0, Some(offset))
-            }
-        } else {
-            (0, snapshot.after_cursor.len())
-        };
-        let after_visible = &snapshot.after_cursor[after_start..after_end];
-        let full_after_visible = after_start == 0 && after_end == snapshot.after_cursor.len();
-        let full_buffer_visible = full_before_visible && full_after_visible;
-
-        // Walk through visible buffer content grapheme-by-grapheme, tracking
-        // the screen position. When we hit the target (column, row) we return
-        // the corresponding byte offset in the full buffer.
-        let mut current_row = buffer_start_row;
-        let mut current_col = if current_row == buffer_start_row {
-            snapshot.first_buffer_col
-        } else {
-            0
-        };
-
-        let mut check_segment = |segment: &str, base_offset: usize| -> Option<usize> {
-            for (index, grapheme) in segment.grapheme_indices(true) {
-                // The buffer is drawn with its control chars escaped (`^[`,
-                // `M-^[`), so walk what is shown, and a click on any column
-                // of an escape maps back to the char it stands for.
-                let shown = escape_as_drawn(grapheme);
-                for shown in shown.graphemes(true) {
-                    // Same rule as the layout walk, so the offset this maps
-                    // back to is the grapheme the layout put under the click.
-                    // A zero-width grapheme occupies no column and so is never
-                    // the target; the base grapheme it combines with already
-                    // matched.
-                    let (at, width) =
-                        advance_grapheme((current_row, current_col), shown, screen_width);
-                    (current_row, current_col) = at;
-
-                    if width > 0
-                        && current_row == target_row
-                        && column >= current_col
-                        && column < current_col.saturating_add(width)
-                    {
-                        return Some(base_offset + index);
-                    }
-
-                    current_col = current_col.saturating_add(width);
-                }
-            }
-
-            None
-        };
-
-        if let Some(offset) = check_segment(before_visible, before_start) {
-            return Some(offset);
-        }
-
-        let after_base = snapshot.before_cursor.len().saturating_add(after_start);
-        if let Some(offset) = check_segment(after_visible, after_base) {
-            return Some(offset);
-        }
-
-        // Click is past all buffer content but still on the last buffer row;
-        // treat it as a click at the very end of the buffer.
-        if full_buffer_visible && target_row == current_row && column >= current_col {
-            return Some(snapshot.before_cursor.len() + snapshot.after_cursor.len());
-        }
-
-        None
-    }
-
-    /// `printed_before` is what this paint put on screen ahead of the save
-    /// below, which decides whether that save landed on the margin. It is only
-    /// walked past the early return, so a paint with no right prompt pays
-    /// nothing for it.
-    fn print_right_prompt<'a>(
-        &mut self,
-        lines: &PromptLines,
-        layout: &PromptLayout,
-        printed_before: impl IntoIterator<Item = &'a str>,
-    ) -> Result<()> {
-        let Some(rp) = &layout.right_prompt else {
-            return Ok(());
-        };
-        let (start_col, row) = (rp.start_col, rp.row);
-
-        let margin_row = self.margin_cursor_row(printed_before);
-
-        self.stdout
-            .queue(SavePosition)?
-            .queue(cursor::MoveTo(start_col, row))?;
-
-        // Emit right prompt marker (OSC 133;P;k=r)
-        if let Some(markers) = &self.semantic_markers {
-            self.stdout
-                .queue(Print(markers.prompt_start(PromptKind::Right)))?;
-        }
-
-        self.stdout.queue(Print(&lines.prompt_str_right))?;
-
-        self.queue_cursor_placement(margin_row)
-    }
-
-    /// Put the cursor back where the paint left it: absolutely on the margin,
-    /// where the save is ambiguous, and by restoring it everywhere else.
-    fn queue_cursor_placement(&mut self, margin_row: Option<u16>) -> Result<()> {
-        if self.term_is_dumb {
-            // Leave the cursor where the last Print put it, including at a margin.
-            return Ok(());
-        }
-        match margin_row {
-            Some(row) => self.stdout.queue(MoveTo(0, row))?,
-            None => self.stdout.queue(RestorePosition)?,
-        };
-        Ok(())
+            use_ansi_coloring,
+            cursor_config,
+        )
     }
 
     /// Move to `row` and erase everything below it.
@@ -1998,411 +1315,6 @@ impl Painter {
                 .queue(Clear(ClearType::FromCursorDown))?;
         }
         Ok(())
-    }
-
-    /// The width of every row of a paint that can be drawn over the previous
-    /// one, top to bottom, or `None` for a paint that has to erase first.
-    ///
-    /// Drawing in place needs to know where each row's text ends, to erase
-    /// what the previous paint left behind it. That is only certain for the
-    /// plain case, which is also the one a user types in: prompt, buffer and
-    /// hint, then the status line and footer, each line on a row of its own,
-    /// all of it on the screen, measured by [`certain_line_width`]. A menu, a
-    /// large buffer, a wrapping line or text some terminal may measure
-    /// differently keeps the erase up front, where a wrong width costs
-    /// nothing.
-    fn in_place_rows(
-        &self,
-        lines: &PromptLines,
-        menu: Option<&ReedlineMenu>,
-        layout: &PromptLayout,
-        anchor_row: u16,
-    ) -> Option<Vec<u16>> {
-        if self.large_buffer || self.term_is_dumb || menu.is_some() {
-            return None;
-        }
-        // What `print_small_buffer` prints without a menu, in its order.
-        let text = [
-            &*lines.prompt_str_left,
-            &*lines.prompt_indicator,
-            lines.before_cursor,
-            lines.after_cursor,
-            lines.hint,
-        ]
-        .concat();
-        let screen_width = self.screen_width();
-        let row_widths = |text: &str| {
-            text.split('\n')
-                .map(|line| {
-                    certain_line_width(line.strip_suffix('\r').unwrap_or(line), screen_width)
-                })
-                .collect::<Option<Vec<u16>>>()
-        };
-        let mut widths = row_widths(&text)?;
-        let rows = u16::try_from(widths.len()).ok()?;
-        let end_row = anchor_row.checked_add(rows)?;
-        // The status rows follow the last text row directly, or the layout
-        // left a row between them that nothing here measures.
-        if let Some(status_row) = layout.status_start_row {
-            if status_row != end_row {
-                return None;
-            }
-            widths.extend(row_widths(&lines.status_block(layout.status_with_footer))?);
-        }
-        if let Some(right) = &layout.right_prompt {
-            // Its bounds come from an estimate of its width. Nothing is
-            // erased behind it, so it has to end on the margin for certain,
-            // on one of the rows measured above. A line break in it fails
-            // the width, and with it the rows no bounds record.
-            let width = certain_line_width(&lines.prompt_str_right, u16::MAX)?;
-            let ends_on_margin = right.end_col == screen_width
-                && right.end_col.checked_sub(right.start_col) == Some(width);
-            if !ends_on_margin || !(anchor_row..end_row).contains(&right.row) {
-                return None;
-            }
-        }
-        let last_row = anchor_row.checked_add(u16::try_from(widths.len()).ok()?)?;
-        (last_row <= self.screen_height()).then_some(widths)
-    }
-
-    /// Erase what a paint drawn in place did not cover: behind the text of
-    /// each of its rows, of the `widths` [`Painter::in_place_rows`] measured,
-    /// and everything below the last one.
-    ///
-    /// After every print, and with the style reset, since an erase fills with
-    /// the background in effect. Each row is addressed absolutely, with no
-    /// save: the one slot already holds where the cursor belongs. The erase
-    /// below never starts on the home cell, see [`Painter::clear_from_anchor`].
-    fn erase_leftovers(
-        &mut self,
-        widths: &[u16],
-        anchor_row: u16,
-        layout: &PromptLayout,
-    ) -> Result<()> {
-        self.stdout.queue(SetAttribute(Attribute::Reset))?;
-        let mut row = anchor_row;
-        for &width in widths {
-            match layout
-                .right_prompt
-                .as_ref()
-                .filter(|right| right.row == row)
-            {
-                // Only up to the right prompt, which ends on the margin and
-                // was drawn before the buffer: erase the gap, not the line.
-                Some(right) => {
-                    let gap = right.start_col.saturating_sub(width);
-                    if gap > 0 {
-                        self.stdout
-                            .queue(cursor::MoveTo(width, row))?
-                            .queue(Print(format!("\x1b[{gap}X")))?;
-                    }
-                }
-                None => {
-                    self.stdout
-                        .queue(cursor::MoveTo(width, row))?
-                        .queue(Clear(ClearType::UntilNewLine))?;
-                }
-            }
-            row = row.saturating_add(1);
-        }
-        if row < self.screen_height() {
-            self.stdout
-                .queue(cursor::MoveTo(0, row))?
-                .queue(Clear(ClearType::FromCursorDown))?;
-        }
-        Ok(())
-    }
-
-    fn print_menu(
-        &mut self,
-        menu: &dyn Menu,
-        use_ansi_coloring: bool,
-        layout: &PromptLayout,
-    ) -> Result<()> {
-        let starting_row = layout.menu_start_row.unwrap_or(0);
-        let remaining_lines = self.screen_height().saturating_sub(starting_row);
-        let menu_string = menu.menu_string(remaining_lines, use_ansi_coloring);
-        // Plain menus uppercase and truncate kept SGR as if it were text, so
-        // whatever is left of it goes here, once for every menu.
-        let menu_string = if use_ansi_coloring {
-            menu_string
-        } else {
-            plain_menu_text(&menu_string).into_owned()
-        };
-        self.clear_from_anchor(starting_row)?;
-        self.stdout
-            .queue(Print(menu_string.trim_end_matches('\n')))?;
-
-        Ok(())
-    }
-
-    /// The absolute row the cursor must be moved to, when `printed` (what this
-    /// paint emitted before the cursor, in order) ends at the right margin.
-    ///
-    /// `None` off the margin, where `RestorePosition` is unambiguous. Each print
-    /// path answers for its own output rather than the caller reconstructing it:
-    /// a large buffer prints line-skipped text, so the rows it occupies are not
-    /// the rows the untrimmed buffer would.
-    ///
-    /// Also `None` past the bottom of the screen: text filling it exactly points
-    /// the deferred wrap at a row the terminal has not scrolled into existence,
-    /// and a move there gets clamped to the bottom row's first column, a whole
-    /// row from the text. Restoring at least lands next to it.
-    fn margin_cursor_row<'a>(&self, printed: impl IntoIterator<Item = &'a str>) -> Option<u16> {
-        let rows = deferred_wrap_row(printed, self.screen_width())?;
-        let row = self.prompt_start_row.last_known_row().saturating_add(rows);
-        (row < self.screen_height()).then_some(row)
-    }
-
-    fn print_small_buffer(
-        &mut self,
-        prompt: &dyn Prompt,
-        lines: &PromptLines,
-        menu: Option<&ReedlineMenu>,
-        use_ansi_coloring: bool,
-        layout: &PromptLayout,
-    ) -> Result<Option<u16>> {
-        if let Some(marker) = self.primary_prompt_marker(false) {
-            self.stdout.queue(Print(marker))?;
-            self.prompt_marked = true;
-        }
-
-        // print our prompt with color
-        if use_ansi_coloring {
-            self.stdout
-                .queue(Print(prompt.get_prompt_color().prefix()))?;
-        }
-
-        self.stdout.queue(Print(&lines.prompt_str_left))?;
-
-        if use_ansi_coloring {
-            self.stdout
-                .queue(Print(prompt.get_indicator_color().prefix()))?;
-        }
-
-        self.stdout.queue(Print(&lines.prompt_indicator))?;
-
-        if use_ansi_coloring {
-            self.stdout
-                .queue(Print(prompt.get_prompt_right_color().prefix()))?;
-        }
-
-        self.print_right_prompt(
-            lines,
-            layout,
-            [&*lines.prompt_str_left, &lines.prompt_indicator],
-        )?;
-
-        // Emit command input start marker (OSC 133;B) after prompt (including right prompt)
-        if let Some(markers) = &self.semantic_markers {
-            self.stdout.queue(Print(markers.command_input_start()))?;
-        }
-
-        if use_ansi_coloring {
-            self.stdout
-                .queue(SetAttribute(Attribute::Reset))?
-                .queue(ResetColor)?;
-        }
-
-        self.stdout.queue(Print(lines.before_cursor))?;
-        if !self.term_is_dumb {
-            self.stdout.queue(SavePosition)?;
-        }
-        self.stdout.queue(Print(lines.after_cursor))?;
-
-        let cursor_row = self.margin_cursor_row([
-            &*lines.prompt_str_left,
-            &lines.prompt_indicator,
-            lines.before_cursor,
-        ]);
-
-        if let Some(menu) = menu {
-            self.print_status(lines, use_ansi_coloring, layout)?;
-            self.print_menu(menu, use_ansi_coloring, layout)?;
-        } else {
-            self.stdout.queue(Print(lines.hint))?;
-            self.print_status(lines, use_ansi_coloring, layout)?;
-        }
-
-        Ok(cursor_row)
-    }
-
-    /// Draw the status line, and the footer when it kept its rows, on the
-    /// rows [`Painter::compute_layout`] gave them.
-    ///
-    /// With a menu open the rows are erased first: text after the cursor can
-    /// reach them, the same rows the menu would otherwise draw over. Without
-    /// one they are drawn over: a paint that is not in place erased from the
-    /// anchor down already, and one that is erases what is left behind them
-    /// in [`Painter::erase_leftovers`].
-    fn print_status(
-        &mut self,
-        lines: &PromptLines,
-        use_ansi_coloring: bool,
-        layout: &PromptLayout,
-    ) -> Result<()> {
-        let Some(row) = layout.status_start_row else {
-            return Ok(());
-        };
-        if layout.menu_start_row.is_some() {
-            self.clear_from_anchor(row)?;
-        } else {
-            self.stdout.queue(cursor::MoveTo(0, row))?;
-        }
-        self.stdout
-            .queue(Print(&lines.status_block(layout.status_with_footer)))?;
-        if use_ansi_coloring {
-            self.stdout
-                .queue(SetAttribute(Attribute::Reset))?
-                .queue(ResetColor)?;
-        }
-        Ok(())
-    }
-
-    /// Prints buffer text that [`buffer_lines_up_to_break`] cut, and returns
-    /// to the start of the row when it was cut at a line break.
-    ///
-    /// The return is what the large buffer has always drawn: the buffer used
-    /// to arrive with every break as `\r\n`, and a cut at the `\n` left the
-    /// `\r` in front of it behind. After a buffer ending in a newline that is
-    /// the right column for the cursor, though still on the row above its own.
-    fn print_up_to_break(&mut self, (text, at_break): (&str, bool)) -> Result<()> {
-        self.stdout.queue(Print(text))?;
-        if at_break {
-            self.stdout.queue(Print('\r'))?;
-        }
-        Ok(())
-    }
-
-    fn print_large_buffer(
-        &mut self,
-        prompt: &dyn Prompt,
-        lines: &PromptLines,
-        menu: Option<&ReedlineMenu>,
-        use_ansi_coloring: bool,
-        layout: &PromptLayout,
-    ) -> Result<Option<u16>> {
-        let screen_width = self.screen_width();
-        let screen_height = self.screen_height();
-
-        let extra_rows = layout.extra_rows;
-        let extra_rows_after_prompt = layout.extra_rows_after_prompt;
-
-        // Only while the start of the prompt is on screen.
-        if extra_rows == 0 {
-            if let Some(marker) = self.primary_prompt_marker(false) {
-                self.stdout.queue(Print(marker))?;
-                self.prompt_marked = true;
-            }
-        }
-
-        // print our prompt with color
-        if use_ansi_coloring {
-            self.stdout
-                .queue(Print(prompt.get_prompt_color().prefix()))?;
-        }
-
-        // In case the prompt is made out of multiple lines, the prompt is split by
-        // lines and only the required ones are printed.
-        //
-        // Sliced rather than run through `skip_buffer_lines`, whose trailing-newline
-        // trim would drop the newline that puts the indicator on the row below.
-        let (prompt_start, prompt_end) =
-            skip_buffer_lines_range(&lines.prompt_str_left, extra_rows, None);
-        let prompt_skipped = &lines.prompt_str_left[prompt_start..prompt_end];
-        self.stdout.queue(Print(prompt_skipped))?;
-
-        if extra_rows == 0 {
-            if use_ansi_coloring {
-                self.stdout
-                    .queue(Print(prompt.get_prompt_right_color().prefix()))?;
-            }
-
-            // Judged from the *skipped* prompt, which is what reached the screen.
-            self.print_right_prompt(lines, layout, [prompt_skipped])?;
-        }
-
-        if use_ansi_coloring {
-            self.stdout
-                .queue(Print(prompt.get_indicator_color().prefix()))?;
-        }
-        let indicator_skipped =
-            skip_buffer_lines(&lines.prompt_indicator, extra_rows_after_prompt, None);
-        self.stdout.queue(Print(indicator_skipped))?;
-
-        // Emit command input start marker (OSC 133;B) after prompt indicator
-        if let Some(markers) = &self.semantic_markers {
-            self.stdout.queue(Print(markers.command_input_start()))?;
-        }
-
-        if use_ansi_coloring {
-            self.stdout.queue(ResetColor)?;
-        }
-
-        // Selecting the lines before the cursor that will be printed
-        let before_cursor_cut = buffer_lines_up_to_break(
-            lines.before_cursor,
-            extra_rows_after_prompt,
-            layout.large_buffer_offset,
-        );
-        let before_cursor_skipped = before_cursor_cut.0;
-        self.print_up_to_break(before_cursor_cut)?;
-        if !self.term_is_dumb {
-            self.stdout.queue(SavePosition)?;
-        }
-
-        // Computed from the *skipped* text, which is what reached the screen.
-        let cursor_row =
-            self.margin_cursor_row([prompt_skipped, indicator_skipped, before_cursor_skipped]);
-
-        if let Some(menu) = menu {
-            // TODO: Also solve the difficult problem of displaying (parts of)
-            // the content after the cursor with the completion menu
-            // This only shows the rest of the line the cursor is on
-            self.print_up_to_break(buffer_lines_up_to_break(lines.after_cursor, 0, Some(0)))?;
-            self.print_menu(menu, use_ansi_coloring, layout)?;
-        } else if screen_height == 0 {
-            // Until the height is known, keep the first logical line as before.
-            for text in [lines.after_cursor, lines.hint] {
-                self.print_up_to_break(buffer_lines_up_to_break(text, 0, Some(0)))?;
-            }
-        } else {
-            let (mut column, mut row) = wrap_position(
-                [prompt_skipped, indicator_skipped, before_cursor_skipped],
-                screen_width,
-            )
-            .unwrap_or_default();
-            // The tail shares the remaining screen space, including soft wraps.
-            for text in [lines.after_cursor, lines.hint] {
-                let mut end = 0;
-                while end < text.len() {
-                    let rest = &text[end..];
-                    if let Some(len) = sgr_len(rest) {
-                        end += len;
-                        continue;
-                    }
-                    let Some(grapheme) = rest.graphemes(true).next() else {
-                        break;
-                    };
-                    let drawn = if grapheme == "\r\n" { "\n" } else { grapheme };
-                    let ((next_row, next_column), width) =
-                        advance_grapheme((row, column), drawn, screen_width);
-                    if next_row >= screen_height {
-                        break;
-                    }
-                    row = next_row;
-                    column = next_column.saturating_add(width);
-                    end += grapheme.len();
-                }
-                self.stdout.queue(Print(&text[..end]))?;
-                if end < text.len() {
-                    self.stdout.queue(SetAttribute(Attribute::Reset))?;
-                    break;
-                }
-            }
-        }
-
-        Ok(cursor_row)
     }
 
     /// Take the terminal's size where it is no longer the width the painter
@@ -2436,8 +1348,8 @@ impl Painter {
     /// gives one. A resize that comes while the cursor answers is caught
     /// by the paint, see [`Painter::catch_up_with_terminal`].
     ///
-    /// A prompt the frame painter drew from the cursor is not asked for:
-    /// see `Painter::follow_reflow`.
+    /// A prompt drawn from the cursor is not asked for: see
+    /// `Painter::follow_reflow`.
     pub(crate) fn handle_resize(&mut self, width: u16, height: u16) {
         self.terminal_size = self.stdout.size().unwrap_or((width, height));
         // The terminal may have reflowed or cleared the marked row.
@@ -2843,6 +1755,12 @@ impl Painter {
         self.cursor_hidden
     }
 
+    /// Whether the last paint had more rows to draw than the screen has.
+    #[cfg(test)]
+    pub(crate) fn taller_than_the_screen_for_test(&self) -> bool {
+        self.last_required_lines > self.screen_height()
+    }
+
     /// What the exit path will reprint after the cursor.
     #[cfg(test)]
     pub(crate) fn exit_after_cursor_for_test(&self) -> Option<&str> {
@@ -2910,43 +1828,13 @@ mod tests {
     use pretty_assertions::assert_eq;
     use rstest::rstest;
     use std::borrow::Cow;
-    use std::sync::{Arc, Mutex};
 
-    /// A prompt fragment for the layout tests: any two ASCII columns will do.
+    /// A prompt fragment for the paint tests: any two ASCII columns will do.
     /// It happens to read like [`crate::DEFAULT_PROMPT_INDICATOR`] but is
     /// independent of it, since these tests assert column arithmetic against a
     /// hard-coded 2 and changing a shipped glyph must not rewrite what they
     /// measure. Nothing here renders a [`crate::DefaultPrompt`].
     const TEST_PROMPT: &str = "> ";
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    enum MarkerCall {
-        PromptPrimary,
-        PromptRight,
-        CommandInput,
-    }
-
-    struct RecordingMarkers {
-        calls: Arc<Mutex<Vec<MarkerCall>>>,
-    }
-
-    impl SemanticPromptMarkers for RecordingMarkers {
-        fn prompt_start(&self, kind: PromptKind) -> Cow<'_, str> {
-            let mut calls = self.calls.lock().expect("marker lock poisoned");
-            match kind {
-                PromptKind::Primary => calls.push(MarkerCall::PromptPrimary),
-                PromptKind::Right => calls.push(MarkerCall::PromptRight),
-                PromptKind::Secondary => {}
-            }
-            Cow::Borrowed("")
-        }
-
-        fn command_input_start(&self) -> Cow<'_, str> {
-            let mut calls = self.calls.lock().expect("marker lock poisoned");
-            calls.push(MarkerCall::CommandInput);
-            Cow::Borrowed("")
-        }
-    }
 
     struct TestPrompt;
 
@@ -2989,57 +1877,6 @@ mod tests {
         let stdout = W::sink();
 
         assert!(cursor_position_for_term(&stdout, false).is_err());
-    }
-
-    #[test]
-    fn test_skip_lines() {
-        let string = "sentence1\nsentence2\nsentence3\n";
-
-        assert_eq!(skip_buffer_lines(string, 1, None), "sentence2\nsentence3");
-        assert_eq!(skip_buffer_lines(string, 2, None), "sentence3");
-        assert_eq!(skip_buffer_lines(string, 3, None), "");
-        assert_eq!(skip_buffer_lines(string, 4, None), "");
-    }
-
-    #[test]
-    fn test_skip_lines_no_newline() {
-        let string = "sentence1";
-
-        assert_eq!(skip_buffer_lines(string, 0, None), "sentence1");
-        assert_eq!(skip_buffer_lines(string, 1, None), "");
-    }
-
-    #[test]
-    fn test_skip_lines_with_limit() {
-        let string = "sentence1\nsentence2\nsentence3\nsentence4\nsentence5";
-
-        assert_eq!(
-            skip_buffer_lines(string, 1, Some(1)),
-            "sentence2\nsentence3",
-        );
-
-        assert_eq!(
-            skip_buffer_lines(string, 1, Some(2)),
-            "sentence2\nsentence3\nsentence4",
-        );
-
-        assert_eq!(
-            skip_buffer_lines(string, 2, Some(1)),
-            "sentence3\nsentence4",
-        );
-
-        assert_eq!(
-            skip_buffer_lines(string, 1, Some(10)),
-            "sentence2\nsentence3\nsentence4\nsentence5",
-        );
-
-        assert_eq!(
-            skip_buffer_lines(string, 0, Some(1)),
-            "sentence1\nsentence2",
-        );
-
-        assert_eq!(skip_buffer_lines(string, 0, Some(0)), "sentence1",);
-        assert_eq!(skip_buffer_lines(string, 1, Some(0)), "sentence2",);
     }
 
     #[test]
@@ -3192,6 +2029,21 @@ mod tests {
         );
     }
 
+    /// What a prompt comes back with once the host had the terminal. A new
+    /// prompt starts at the cursor and asks the terminal nothing; one that
+    /// comes back still asks where the cursor is when it anchors, so this is
+    /// the state the tests of that query anchor with.
+    ///
+    /// The stored range is the first row alone, where no test here leaves
+    /// the cursor, so the prompt is never taken for the suspended one.
+    fn after_suspension() -> PainterSuspendedState {
+        PainterSuspendedState {
+            previous_prompt_rows_range: 0..=0,
+            was_flush_at_bottom: false,
+            cursor: None,
+        }
+    }
+
     // Test writers never answer the cursor-position query (see
     // `W::cursor_position`), which is exactly the terminal-didn't-reply case.
     // Anchoring must then degrade rather than fail the whole `read_line`,
@@ -3201,6 +2053,9 @@ mod tests {
     //
     // The leading hide is #1231's: nothing in the anchor runs with the cursor
     // shown.
+    //
+    // Drives the anchor of a prompt after suspension, which is the one that
+    // asks.
     #[test]
     fn test_anchor_prompt_without_answer_assumes_bottom_over_last_known_row() {
         let mut painter = Painter::new(W::capture());
@@ -3208,7 +2063,7 @@ mod tests {
         painter.terminal_size = (20, 10);
         painter.prompt_start_row.mark_verified(4);
 
-        painter.anchor_prompt(None).unwrap();
+        painter.anchor_prompt(Some(&after_suspension())).unwrap();
 
         assert_eq!(painter.prompt_start_row, PromptStartRow::Stale(9));
         assert_eq!(painter.stdout.captured(), b"\x1b[?25l\r\n");
@@ -3227,13 +2082,15 @@ mod tests {
         assert_eq!(painter.remaining_lines_after_scroll(), 9);
     }
 
+    // As above, for a painter that never had a row: also a prompt after
+    // suspension.
     #[test]
     fn test_anchor_prompt_without_answer_and_no_row_assumes_bottom() {
         let mut painter = Painter::new(W::capture());
         painter.term_is_dumb = false;
         painter.terminal_size = (20, 10);
 
-        painter.anchor_prompt(None).unwrap();
+        painter.anchor_prompt(Some(&after_suspension())).unwrap();
 
         assert_eq!(painter.prompt_start_row, PromptStartRow::Stale(9));
         assert_eq!(painter.stdout.captured(), b"\x1b[?25l\r\n");
@@ -3241,6 +2098,8 @@ mod tests {
 
     /// Regression test for nushell/reedline#1010: a terminal that never
     /// answers cost crossterm's 2s timeout on every prompt.
+    ///
+    /// The prompts are ones after suspension, which ask when they anchor.
     #[test]
     fn a_silent_terminal_is_not_asked_for_every_prompt() {
         let mut painter = Painter::new(W::sink());
@@ -3248,7 +2107,7 @@ mod tests {
         painter.terminal_size = (20, 10);
 
         for _ in 0..5 {
-            painter.anchor_prompt(None).unwrap();
+            painter.anchor_prompt(Some(&after_suspension())).unwrap();
         }
 
         assert_eq!(
@@ -3259,6 +2118,8 @@ mod tests {
 
     /// Going silent only drops the wait: the prompt falls back the same way
     /// as after a query that timed out.
+    ///
+    /// A prompt after suspension, the one that would have asked.
     #[test]
     fn a_silent_terminal_anchors_like_a_timed_out_query() {
         let mut painter = Painter::new(W::capture());
@@ -3266,24 +2127,26 @@ mod tests {
         painter.terminal_size = (20, 10);
         painter.query_strikes = silent();
 
-        painter.anchor_prompt(None).unwrap();
+        painter.anchor_prompt(Some(&after_suspension())).unwrap();
 
         assert_eq!(painter.cursor_queries_for_test(), 0);
         assert_eq!(painter.prompt_start_row, PromptStartRow::Stale(9));
         assert_eq!(painter.stdout.captured(), b"\x1b[?25l\r\n");
     }
 
+    /// Three prompts after suspension, each asking as it anchors: only the
+    /// one in the middle is answered.
     #[test]
     fn one_late_answer_does_not_silence_the_terminal() {
         let mut painter = Painter::new(W::sink());
         painter.term_is_dumb = false;
         painter.terminal_size = (20, 10);
 
-        painter.anchor_prompt(None).unwrap();
+        painter.anchor_prompt(Some(&after_suspension())).unwrap();
         painter.stdout = W::sink_with_cursor_at((0, 4));
-        painter.anchor_prompt(None).unwrap();
+        painter.anchor_prompt(Some(&after_suspension())).unwrap();
         painter.stdout = W::sink();
-        painter.anchor_prompt(None).unwrap();
+        painter.anchor_prompt(Some(&after_suspension())).unwrap();
 
         assert_eq!(painter.query_strikes.strikes, 1);
         assert_eq!(painter.cursor_queries_for_test(), 3);
@@ -3292,13 +2155,15 @@ mod tests {
     /// The first paint's drift check follows the anchor query at once. Asking
     /// there again would wait out the same stall and spend the second strike,
     /// so one slow moment would silence the terminal for good.
+    ///
+    /// The anchor query is that of a prompt after suspension.
     #[test]
     fn one_stalled_prompt_spends_one_strike() {
         let mut painter = Painter::new(W::sink());
         painter.term_is_dumb = false;
         painter.terminal_size = (20, 10);
 
-        painter.anchor_prompt(None).unwrap();
+        painter.anchor_prompt(Some(&after_suspension())).unwrap();
         painter.reconcile_stale_anchor();
 
         assert_eq!(painter.cursor_queries_for_test(), 1);
@@ -3308,7 +2173,7 @@ mod tests {
 
         // The terminal is back for the next prompt, which asks again.
         painter.stdout = W::sink_with_cursor_at((0, 4));
-        painter.anchor_prompt(None).unwrap();
+        painter.anchor_prompt(Some(&after_suspension())).unwrap();
 
         assert_eq!(painter.cursor_queries_for_test(), 2);
         assert_eq!(painter.query_strikes, QueryStrikes::default());
@@ -3316,13 +2181,16 @@ mod tests {
 
     /// A resize during the stall asks again, and that query goes unanswered
     /// too. It is the same stall, so it must not spend the second strike.
+    ///
+    /// The stall starts at the anchor query of a prompt after suspension,
+    /// which leaves the prompt a screen row for the resize to ask about.
     #[test]
     fn a_resize_during_a_stall_spends_no_second_strike() {
         let mut painter = Painter::new(W::sink());
         painter.term_is_dumb = false;
         painter.terminal_size = (20, 10);
 
-        painter.anchor_prompt(None).unwrap();
+        painter.anchor_prompt(Some(&after_suspension())).unwrap();
         painter.handle_resize(20, 12);
         painter.handle_resize(20, 10);
 
@@ -3333,6 +2201,8 @@ mod tests {
 
     /// A query that fails at once cost no wait, so it is no reason to stop
     /// asking: only a timeout is.
+    ///
+    /// Asked by prompts after suspension as they anchor.
     #[test]
     fn a_query_that_fails_at_once_is_no_strike() {
         let mut painter = Painter::new(W::fail_once_after(usize::MAX));
@@ -3340,7 +2210,7 @@ mod tests {
         painter.terminal_size = (20, 10);
 
         for _ in 0..3 {
-            painter.anchor_prompt(None).unwrap();
+            painter.anchor_prompt(Some(&after_suspension())).unwrap();
         }
 
         assert_eq!(painter.cursor_queries_for_test(), 3);
@@ -3371,6 +2241,8 @@ mod tests {
 
     /// A terminal that was only slow for two prompts must not lose its anchor
     /// for the rest of the session: it is asked again after a while.
+    ///
+    /// The prompts are ones after suspension, whose anchor is what asks.
     #[test]
     fn a_silent_terminal_is_probed_again_and_can_come_back() {
         let mut painter = Painter::new(W::sink());
@@ -3380,11 +2252,11 @@ mod tests {
         painter.stdout = W::sink_with_cursor_at((0, 4));
 
         for _ in 1..FIRST_PROBE_AFTER {
-            painter.anchor_prompt(None).unwrap();
+            painter.anchor_prompt(Some(&after_suspension())).unwrap();
         }
         assert_eq!(painter.cursor_queries_for_test(), 0, "sat out");
 
-        painter.anchor_prompt(None).unwrap();
+        painter.anchor_prompt(Some(&after_suspension())).unwrap();
         assert_eq!(painter.cursor_queries_for_test(), 1, "the probe");
         assert_eq!(painter.query_strikes, QueryStrikes::default());
         assert_eq!(painter.prompt_start_row, PromptStartRow::Verified(4));
@@ -3416,6 +2288,8 @@ mod tests {
     }
 
     /// Two prompts in a row without an answer are what it takes.
+    ///
+    /// Each is a prompt after suspension, stalled at its anchor query.
     #[test]
     fn two_stalled_prompts_silence_the_terminal() {
         let mut painter = Painter::new(W::sink());
@@ -3423,7 +2297,7 @@ mod tests {
         painter.terminal_size = (20, 10);
 
         for _ in 0..2 {
-            painter.anchor_prompt(None).unwrap();
+            painter.anchor_prompt(Some(&after_suspension())).unwrap();
             painter.reconcile_stale_anchor();
         }
 
@@ -3431,16 +2305,15 @@ mod tests {
         assert!(painter.query_strikes.is_silent());
     }
 
-    /// The frame painter asks nothing when it anchors a prompt, only later,
-    /// after a pause. A query that went unanswered there must not keep every
-    /// later prompt from asking, and prompts without an answer must add up
-    /// to a silent terminal as they do for the streaming painter.
+    /// A new prompt asks nothing when it anchors, only later, after a pause.
+    /// A query that went unanswered there must not keep every later prompt
+    /// from asking, and prompts without an answer must add up to a silent
+    /// terminal as they do for prompts that ask at their anchor.
     #[test]
     fn a_prompt_drawn_from_the_cursor_gets_a_query_of_its_own() {
         let mut painter = Painter::new(W::sink());
         painter.term_is_dumb = false;
         painter.terminal_size = (20, 10);
-        painter.set_paints_frames(true);
 
         painter.anchor_prompt(None).unwrap();
         assert!(painter.measure_cursor_position().is_err());
@@ -3517,7 +2390,7 @@ mod tests {
     /// with a bare cursor.
     #[test]
     fn next_anchor_hides_the_cursor_the_exit_path_left_shown() {
-        let mut p = make_painter(20, 10, false);
+        let mut p = make_painter(20, 10);
         p.stdout = W::capture();
         let lines = make_lines(TEST_PROMPT, "", "", "pwd", "");
         let paint = |p: &mut Painter| {
@@ -3560,7 +2433,7 @@ mod tests {
     /// frame. A write that fails while it draws must not skip that end.
     #[test]
     fn failed_repaint_ends_a_frame_left_open_for_it() {
-        let mut painter = make_painter(80, 10, false);
+        let mut painter = make_painter(80, 10);
         painter.term_is_dumb = false;
         // Room for the commit and for the reset and the hide that open the
         // paint, so the write that fails is one of the draw's.
@@ -3694,14 +2567,13 @@ mod tests {
     /// from a stale anchor at `cursor_row`, the one path where a paint measures
     /// the cursor itself.
     ///
-    /// Returns the anchor after each paint, the final believed height, and
-    /// whether it took the large-buffer branch.
+    /// Returns the anchor after each paint and the final believed height.
     fn repaint_from_stale_anchor(
         believed_height: u16,
         cursor_row: u16,
         buffer: &str,
         paints: usize,
-    ) -> (Vec<u16>, u16, bool) {
+    ) -> (Vec<u16>, u16) {
         repaint_from_stale_anchor_at(believed_height, cursor_row, cursor_row, buffer, paints)
     }
 
@@ -3713,7 +2585,7 @@ mod tests {
         anchor_row: u16,
         buffer: &str,
         paints: usize,
-    ) -> (Vec<u16>, u16, bool) {
+    ) -> (Vec<u16>, u16) {
         let mut painter = Painter::new(W::sink_with_cursor_at((0, cursor_row)));
         painter.terminal_size = (80, believed_height);
 
@@ -3736,7 +2608,7 @@ mod tests {
             })
             .collect();
 
-        (anchors, painter.screen_height(), painter.large_buffer)
+        (anchors, painter.screen_height())
     }
 
     // Regression test for nushell/reedline#1205. The winsize is shorter than the
@@ -3748,11 +2620,10 @@ mod tests {
     fn test_prompt_does_not_climb_when_winsize_under_reports() {
         // The kernel says 10 rows; the window has 50. Each paint re-enters
         // through the reconcile, so a climb would show as a descending series.
-        let (anchors, height, large_buffer) = repaint_from_stale_anchor(10, 35, "show", 4);
+        let (anchors, height) = repaint_from_stale_anchor(10, 35, "show", 4);
 
         assert_eq!(anchors, vec![35; 4], "prompt walked up the screen");
         assert_eq!(height, 36, "measured row 35 did not raise the height");
-        assert!(!large_buffer);
     }
 
     // The same under-reporting winsize, arriving as a resize event. A resize
@@ -3782,39 +2653,36 @@ mod tests {
 
         assert_eq!(anchors, vec![35; 4], "prompt walked up the screen");
         assert_eq!(painter.screen_height(), 36);
-        assert!(!painter.large_buffer);
     }
 
     // An accurately reported screen is untouched: the cursor is already inside
     // it, so there is nothing to raise.
     #[test]
     fn test_accurate_winsize_paints_unchanged() {
-        let (anchors, height, large_buffer) = repaint_from_stale_anchor(50, 35, "show", 4);
+        let (anchors, height) = repaint_from_stale_anchor(50, 35, "show", 4);
 
         assert_eq!(anchors, vec![35; 4]);
         assert_eq!(height, 50, "an accurate height must not be inflated");
-        assert!(!large_buffer);
     }
 
     // The growth lands mid-paint, so the rest of that paint must see it. Reading
-    // the height first leaves `large_buffer` judging a 13-row buffer against the
-    // stale 10 rows, calling it taller than the screen and homing the anchor to 0.
+    // the height first judges a 13-row buffer against the stale 10 rows, calls
+    // it taller than the screen and homes the anchor to 0.
     #[test]
     fn test_growth_is_visible_to_the_rest_of_the_same_paint() {
         let buffer = "line\n".repeat(12);
-        let (anchors, height, large_buffer) = repaint_from_stale_anchor(10, 35, &buffer, 1);
+        let (anchors, height) = repaint_from_stale_anchor(10, 35, &buffer, 1);
 
         assert_eq!(height, 36);
-        assert!(
-            !large_buffer,
-            "a 13-row buffer is not larger than the 36-row screen just measured"
-        );
         // 36 - 35 = 1 row left below the anchor, 13 required, so 12 rows scroll.
+        // A 13-row buffer taken for taller than the screen would start on row 0.
         assert_eq!(anchors, vec![23]);
     }
 
-    // Covers the `initialize_prompt_position` call site. Row 60000 exceeds any
-    // real terminal, so the assertion holds whatever size is passed in.
+    // Covers the `initialize_prompt_position` call site, for a prompt after
+    // suspension: a new one starts at the cursor and measures nothing. Row
+    // 60000 exceeds any real terminal, so the assertion holds whatever size is
+    // passed in.
     #[rstest]
     #[case::under_reported(80, 10)]
     // `(0, 0)` is substituted with 80x24 before the cursor is measured.
@@ -3826,7 +2694,10 @@ mod tests {
         let mut painter = Painter::new(W::sink_with_cursor_at((0, 60000)));
 
         painter
-            .initialize_prompt_position_with_size((reported_width, reported_height), None)
+            .initialize_prompt_position_with_size(
+                (reported_width, reported_height),
+                Some(&after_suspension()),
+            )
             .expect("initialize_prompt_position failed");
 
         assert_eq!(painter.screen_height(), 60001);
@@ -4033,7 +2904,7 @@ mod tests {
     // so the height has to follow the measurement, not just the anchor.
     #[test]
     fn test_growth_follows_a_cursor_below_the_cached_anchor() {
-        let (anchors, height, _) = repaint_from_stale_anchor_at(10, 35, 10, "show", 1);
+        let (anchors, height) = repaint_from_stale_anchor_at(10, 35, 10, "show", 1);
 
         assert_eq!(anchors, vec![10], "cached anchor should be kept");
         assert_eq!(height, 36, "measured row 35 did not raise the height");
@@ -4045,185 +2916,18 @@ mod tests {
     // `remaining_lines()` is 0 and the paint scrolls anyway.
     #[test]
     fn test_growth_fits_the_anchor_not_just_the_measured_row() {
-        let (anchors, height, _) = repaint_from_stale_anchor_at(10, 34, 35, "show", 4);
+        let (anchors, height) = repaint_from_stale_anchor_at(10, 34, 35, "show", 4);
 
         assert_eq!(anchors, vec![35; 4], "anchor was dragged up a row");
         assert_eq!(height, 36);
     }
 
-    fn base_snapshot() -> RenderSnapshot {
-        RenderSnapshot {
-            screen_width: 20,
-            screen_height: 10,
-            prompt_start_row: 0,
-            prompt_height: 1,
-            large_buffer: false,
-            prompt_str_left: TEST_PROMPT.to_string(),
-            prompt_indicator: "".to_string(),
-            before_cursor: "".to_string(),
-            after_cursor: "".to_string(),
-            first_buffer_col: 2,
-            menu_active: false,
-            menu_start_row: None,
-            status_start_row: None,
-            large_buffer_extra_rows_after_prompt: None,
-            large_buffer_offset: None,
-            right_prompt: None,
-        }
-    }
-
-    #[test]
-    fn test_screen_to_buffer_simple() {
-        let mut snapshot = base_snapshot();
-        snapshot.before_cursor = "hello world".to_string();
-
-        let painter = Painter::new(W::sink());
-        assert_eq!(painter.screen_to_buffer_offset(&snapshot, 2, 0), Some(0));
-        assert_eq!(painter.screen_to_buffer_offset(&snapshot, 3, 0), Some(1));
-    }
-
-    #[test]
-    fn test_clicks_past_eol_clamps() {
-        let mut snapshot = base_snapshot();
-        snapshot.before_cursor = "hi".to_string();
-
-        let painter = Painter::new(W::sink());
-        assert_eq!(painter.screen_to_buffer_offset(&snapshot, 10, 0), Some(2));
-    }
-
-    #[test]
-    fn test_wrapped_line_mapping() {
-        let mut snapshot = base_snapshot();
-        snapshot.screen_width = 5;
-        snapshot.before_cursor = "abcdef".to_string();
-
-        let painter = Painter::new(W::sink());
-        assert_eq!(painter.screen_to_buffer_offset(&snapshot, 1, 1), Some(4));
-    }
-
-    #[test]
-    fn test_multiline_mapping() {
-        let mut snapshot = base_snapshot();
-        snapshot.before_cursor = "ab\ncd".to_string();
-
-        let painter = Painter::new(W::sink());
-        assert_eq!(painter.screen_to_buffer_offset(&snapshot, 1, 1), Some(4));
-    }
-
-    #[test]
-    fn test_large_buffer_skips_lines() {
-        let mut snapshot = base_snapshot();
-        snapshot.large_buffer = true;
-        snapshot.first_buffer_col = 0;
-        snapshot.before_cursor = "line1\nline2\nline3".to_string();
-        snapshot.large_buffer_extra_rows_after_prompt = Some(1);
-
-        let painter = Painter::new(W::sink());
-        assert_eq!(painter.screen_to_buffer_offset(&snapshot, 0, 0), Some(6));
-    }
-
-    /// The buffer shows a control char escaped, so a click is measured on
-    /// what is shown and any column of the escape maps back to the char.
-    #[rstest]
-    // `> ab^[cd`: `^[` spans columns 4 and 5.
-    #[case::esc("ab\x1bcd", &[(4, 2), (5, 2), (6, 3), (7, 4), (8, 5)])]
-    // `> a^Mbc`: a lone `\r` no longer returns to the left edge.
-    #[case::carriage_return("a\rbc", &[(3, 1), (4, 1), (5, 2), (6, 3)])]
-    // `> M-^[x`: a C1 char is two bytes and four columns.
-    #[case::c1("\u{9b}x", &[(2, 0), (5, 0), (6, 2)])]
-    fn click_maps_through_shown_control_chars(
-        #[case] buffer: &str,
-        #[case] clicks: &[(u16, usize)],
-    ) {
-        let mut snapshot = base_snapshot();
-        snapshot.before_cursor = buffer.to_string();
-
-        let painter = Painter::new(W::sink());
-        for &(column, offset) in clicks {
-            assert_eq!(
-                painter.screen_to_buffer_offset(&snapshot, column, 0),
-                Some(offset),
-                "column {column}"
-            );
-        }
-    }
-
-    /// The `\r` of a `\r\n` is the line break's own and draws nothing, so a
-    /// CRLF buffer maps clicks like the LF one, one byte further on past the
-    /// break. A phantom `^M` would wrap the line that exactly fits the row.
-    #[rstest]
-    #[case::short("a", "b")]
-    #[case::fills_the_row(&"a".repeat(17), "bcd")]
-    fn click_after_crlf_maps_like_lf(#[case] first: &str, #[case] second: &str) {
-        let painter = Painter::new(W::sink());
-        let offsets = |before_cursor: String| {
-            let mut snapshot = base_snapshot();
-            snapshot.before_cursor = before_cursor;
-            (0..2)
-                .flat_map(|row| (0..20).map(move |column| (column, row)))
-                .map(|(column, row)| painter.screen_to_buffer_offset(&snapshot, column, row))
-                .collect::<Vec<_>>()
-        };
-
-        let lf = offsets(format!("{first}\n{second}"));
-        let crlf = offsets(format!("{first}\r\n{second}"));
-
-        let break_at = first.len();
-        let shifted: Vec<_> = lf
-            .iter()
-            .map(|offset| offset.map(|o| if o > break_at { o + 1 } else { o }))
-            .collect();
-        assert_eq!(crlf, shifted);
-    }
-
-    #[test]
-    fn test_click_in_right_prompt_ignored() {
-        let mut snapshot = base_snapshot();
-        snapshot.before_cursor = "hello".to_string();
-        snapshot.right_prompt = Some(RightPromptBounds {
-            row: 0,
-            start_col: 10,
-            end_col: 12,
-        });
-
-        let painter = Painter::new(W::sink());
-        assert_eq!(painter.screen_to_buffer_offset(&snapshot, 10, 0), None);
-    }
-
-    #[test]
-    fn test_click_in_menu_ignored() {
-        let mut snapshot = base_snapshot();
-        snapshot.menu_active = true;
-        snapshot.menu_start_row = Some(2);
-
-        let painter = Painter::new(W::sink());
-        assert_eq!(painter.screen_to_buffer_offset(&snapshot, 0, 2), None);
-    }
-
-    /// With a menu open the status line takes the row below the cursor, where
-    /// the text after the cursor would continue. That text is erased, so a
-    /// click there must not land in it.
-    #[test]
-    fn test_click_in_status_ignored() {
-        let mut snapshot = base_snapshot();
-        snapshot.before_cursor = "a".to_string();
-        snapshot.after_cursor = "\nb".to_string();
-        snapshot.menu_active = true;
-        snapshot.status_start_row = Some(1);
-        snapshot.menu_start_row = Some(2);
-
-        let painter = Painter::new(W::sink());
-        assert_eq!(painter.screen_to_buffer_offset(&snapshot, 0, 1), None);
-        assert_eq!(painter.screen_to_buffer_offset(&snapshot, 2, 0), Some(0));
-    }
-
-    fn make_painter(width: u16, height: u16, large_buffer: bool) -> Painter {
+    fn make_painter(width: u16, height: u16) -> Painter {
         let mut p = Painter::new(W::sink());
         p.terminal_size = (width, height);
         p.term_is_dumb = false;
         p.prompt_start_row.mark_verified(0);
         p.prompt_height = 1;
-        p.large_buffer = large_buffer;
         p
     }
 
@@ -4251,12 +2955,13 @@ mod tests {
     }
 
     /// Paint once into a capture buffer, returning the bytes emitted, the rows
-    /// the paint reserved, and whether it took the large-buffer path.
+    /// the paint reserved, and whether that is more rows than the screen has.
     ///
     /// `anchor_row` is marked verified so the painter takes the no-drift path
-    /// and never queries the real terminal. `large_buffer` comes back so a case
-    /// can assert it exercised the path it meant to, since it turns on at
-    /// `required_lines >= screen_height` rather than at anything stated here.
+    /// and never queries the real terminal. Whether the block is taller than
+    /// the screen comes back so a case can assert it exercised the paint it
+    /// meant to, since that follows from the rows counted rather than from
+    /// anything stated here.
     fn capture_repaint(lines: &PromptLines, anchor_row: u16) -> (String, u16, bool) {
         let mut p = Painter::new(W::capture());
         p.terminal_size = (20, 10);
@@ -4275,7 +2980,7 @@ mod tests {
         (
             String::from_utf8_lossy(p.stdout.captured()).into_owned(),
             p.last_required_lines,
-            p.large_buffer,
+            p.last_required_lines > p.screen_height(),
         )
     }
 
@@ -4289,7 +2994,7 @@ mod tests {
         #[case] vi_visual: Option<SetCursorStyle>,
         #[case] expected: &str,
     ) {
-        let mut p = make_painter(20, 10, false);
+        let mut p = make_painter(20, 10);
         p.stdout = W::capture();
         let shapes = Some(CursorConfig {
             vi_normal: Some(SetCursorStyle::SteadyBlock),
@@ -4390,17 +3095,17 @@ mod tests {
         assert!(painter.exit_right_prompt.is_none());
     }
 
-    /// A paint on its own sends no synchronized-update marker, on the small-
-    /// and the large-buffer path alike: a multiplexer redraws the whole pane
-    /// at each end marker, which flickered on every keystroke (#1302).
+    /// A paint on its own sends no synchronized-update marker, whether or not
+    /// the buffer fits the screen: a multiplexer redraws the whole pane at
+    /// each end marker, which flickered on every keystroke (#1302).
     #[rstest]
-    #[case::small_buffer("abc", false)]
-    #[case::large_buffer("l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11", true)]
-    fn a_plain_paint_sends_no_frame_marker(#[case] before: &str, #[case] expect_large: bool) {
+    #[case::fits_the_screen("abc", false)]
+    #[case::taller_than_the_screen("l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11", true)]
+    fn a_plain_paint_sends_no_frame_marker(#[case] before: &str, #[case] expect_taller: bool) {
         let lines = make_lines("> ", "", "", before, "");
-        let (out, _, large) = capture_repaint(&lines, 0);
+        let (out, _, taller) = capture_repaint(&lines, 0);
 
-        assert_eq!(large, expect_large);
+        assert_eq!(taller, expect_taller);
         assert!(!out.contains("\x1b[?2026"), "{out:?}");
     }
 
@@ -4547,7 +3252,7 @@ mod tests {
     }
 
     #[test]
-    fn term_dumb_small_buffer_emits_no_save_or_restore_position() {
+    fn term_dumb_paint_emits_no_save_or_restore_position() {
         let mut painter = Painter::new(W::capture());
         painter.terminal_size = (20, 10);
         painter.term_is_dumb = true;
@@ -4572,7 +3277,7 @@ mod tests {
     }
 
     #[test]
-    fn term_dumb_large_buffer_emits_no_save_or_restore_position() {
+    fn term_dumb_paint_taller_than_the_screen_emits_no_save_or_restore_position() {
         let mut painter = Painter::new(W::capture());
         painter.terminal_size = (20, 10);
         painter.term_is_dumb = true;
@@ -4593,8 +3298,8 @@ mod tests {
             .unwrap();
 
         assert!(
-            painter.large_buffer,
-            "setup must exercise large-buffer paint"
+            painter.last_required_lines > painter.screen_height(),
+            "setup must paint more rows than the screen has"
         );
         let out = String::from_utf8_lossy(painter.stdout.captured());
         assert!(!out.contains("\x1b7"), "emitted ESC 7: {out:?}");
@@ -4649,25 +3354,29 @@ mod tests {
         );
     }
 
-    /// The large-buffer path prints line-skipped text, so the margin has to be
-    /// judged from what was emitted rather than from the whole buffer.
+    /// A paint taller than the screen draws only part of the buffer, so the
+    /// margin has to be judged from what was emitted rather than from the
+    /// whole buffer.
     ///
     /// The bulk sits *after* the cursor deliberately: on this 20x10 terminal the
-    /// ~200 columns that turn `large_buffer` on would, placed before the cursor,
-    /// also fill the screen and put the margin out of reach (see
-    /// [`a_paint_that_fills_the_screen_does_not_move_off_it`]). `n == 37` is the
-    /// off-margin control.
+    /// ~200 columns that make the block taller than the screen would, placed
+    /// before the cursor, also fill the screen and put the margin out of reach
+    /// (see [`a_paint_that_fills_the_screen_does_not_move_off_it`]). `n == 37`
+    /// is the off-margin control.
     #[rstest]
     #[case(38)]
     #[case(58)]
     #[case(78)]
     #[case(37)]
-    fn a_large_buffer_paint_pins_the_cursor_too(#[case] n: usize) {
+    fn a_paint_taller_than_the_screen_pins_the_cursor_too(#[case] n: usize) {
         let before = "a".repeat(n);
         let after = "y".repeat(220);
         let lines = make_lines(TEST_PROMPT, "", "", &before, &after);
-        let (out, _reserved, large) = capture_repaint(&lines, 0);
-        assert!(large, "n={n}: meant to exercise the large-buffer path");
+        let (out, _reserved, taller) = capture_repaint(&lines, 0);
+        assert!(
+            taller,
+            "n={n}: meant to paint more rows than the screen has"
+        );
 
         let (first, second) = (replay(&out, 20, true), replay(&out, 20, false));
         assert_eq!(
@@ -4682,8 +3391,8 @@ mod tests {
         let hint = "long ".repeat(80);
         let mut lines = make_lines("prompt", "> ", "", "{", "");
         lines.hint = &hint;
-        let (out, _, large) = capture_repaint(&lines, 0);
-        assert!(large);
+        let (out, _, taller) = capture_repaint(&lines, 0);
+        assert!(taller);
 
         let mut screen = TestScreen::new(20, 10);
         screen.feed(out.as_bytes());
@@ -4692,19 +3401,20 @@ mod tests {
         assert_eq!(screen.scrolled(), 0);
     }
 
-    /// Regression: `skip_buffer_lines` trimmed the prompt's trailing newline, so
-    /// a two-line prompt collapsed onto one row and the input painted over it.
+    /// Regression: a paint taller than the screen once trimmed the prompt's
+    /// trailing newline, so a two-line prompt collapsed onto one row and the
+    /// input painted over it.
     ///
     /// Content after the cursor stands in for the tall completion menu that
-    /// reaches this in practice: both turn `large_buffer` on without adding rows
-    /// before the cursor, so `extra_rows` stays 0 and the whole prompt is still
+    /// reaches this in practice: both make the block taller than the screen
+    /// without adding rows before the cursor, so the whole prompt is still
     /// meant to be drawn.
     #[test]
-    fn a_large_buffer_keeps_the_prompts_trailing_newline() {
+    fn a_paint_taller_than_the_screen_keeps_the_prompts_trailing_newline() {
         let after = "y".repeat(200);
         let lines = make_lines("ab\n", TEST_PROMPT, "", "Z", &after);
-        let (out, _reserved, large) = capture_repaint(&lines, 0);
-        assert!(large, "meant to exercise the large-buffer path");
+        let (out, _reserved, taller) = capture_repaint(&lines, 0);
+        assert!(taller, "meant to paint more rows than the screen has");
 
         let mut screen = TestScreen::new(20, 10);
         screen.feed(out.as_bytes());
@@ -4716,22 +3426,22 @@ mod tests {
         assert_eq!(screen.cursor(), (3, 1));
     }
 
-    /// The right prompt saves and restores around its own `MoveTo`, and that
-    /// save is a second place a deferred wrap can be recorded ambiguously.
+    /// A right prompt is drawn out of row order, and a save and restore
+    /// around it would be a second place a deferred wrap can be recorded
+    /// ambiguously.
     ///
-    /// Reaching it needs a *multi-line* left prompt. Placement is judged by
-    /// `estimate_right_prompt_line_width`, which for a one-row prompt adds the
-    /// indicator and input width and so overflows the margin case out of
-    /// existence; past one row it counts only the first line. A short first line
-    /// therefore leaves room for the right prompt while the last line still
-    /// fills the width, which is exactly when the save happens on the margin.
+    /// The margin case needs a *multi-line* left prompt. On a one-row prompt
+    /// the indicator and the input share the right prompt's row, so a row
+    /// that fills the width has no room for one. A short first line leaves
+    /// room for the right prompt while the last line still fills the width,
+    /// which puts the deferred wrap right where the right prompt is drawn.
     #[test]
     fn a_right_prompt_paint_pins_the_cursor_too() {
         // 20 columns: a 2-column first line, a second that fills the width.
         let left = format!("ab\n{}", "x".repeat(20));
         let lines = make_lines(&left, "", "R", "Z", "");
-        let (out, reserved, large) = capture_repaint(&lines, 0);
-        assert!(!large, "meant to exercise the small-buffer path");
+        let (out, reserved, taller) = capture_repaint(&lines, 0);
+        assert!(!taller, "meant to paint a block that fits the screen");
 
         let (first, second) = (replay(&out, 20, true), replay(&out, 20, false));
 
@@ -4752,24 +3462,25 @@ mod tests {
         assert_eq!(second.screen, expected, "screen was corrupted");
     }
 
-    /// The same save, on the large-buffer path, which prints a *skipped* prompt
-    /// and so has to judge the margin from that rather than from `lines`.
+    /// The same right prompt, on a paint taller than the screen.
     ///
-    /// The two flags look mutually exclusive and are not: `large_buffer` is
-    /// `required_lines >= screen_height` over the whole content, while
-    /// `extra_rows` counts only what precedes the cursor. Content after the
-    /// cursor therefore turns the large-buffer path on while leaving the prompt
-    /// unscrolled, which is the one combination that still paints a right
-    /// prompt (`extra_rows > 0` suppresses it).
+    /// Content after the cursor makes the block taller than the screen while
+    /// the prompt's first row stays on it, which is the one such paint that
+    /// still shows a right prompt: rows before the cursor would scroll the
+    /// prompt, and its right prompt with it, off the top.
     #[test]
-    fn a_large_buffer_right_prompt_paint_pins_the_cursor_too() {
+    fn a_right_prompt_paint_taller_than_the_screen_pins_the_cursor_too() {
         let left = format!("ab\n{}", "x".repeat(20));
-        // 20x10 terminal: the trailing content pushes `required_lines` past the
-        // height without adding rows before the cursor.
+        // 20x10 terminal: the trailing content pushes the rows required past
+        // the height without adding rows before the cursor.
         let after = "y".repeat(200);
         let lines = make_lines(&left, "", "R", "Z", &after);
-        let (out, _reserved, large) = capture_repaint(&lines, 0);
-        assert!(large, "meant to exercise the large-buffer path");
+        let (out, _reserved, taller) = capture_repaint(&lines, 0);
+        assert!(taller, "meant to paint more rows than the screen has");
+        assert!(
+            out.contains('R'),
+            "meant to draw a right prompt; emitted {out:?}"
+        );
 
         let (first, second) = (replay(&out, 20, true), replay(&out, 20, false));
 
@@ -4778,8 +3489,9 @@ mod tests {
             "cursor depends on how DECSC treats the pending-wrap flag across the \
              right prompt's save/restore; emitted {out:?}"
         );
-        // Asserted against each other rather than a literal: what a large buffer
-        // puts on screen is a trimmed window, but it must not differ by terminal.
+        // Asserted against each other rather than a literal: what a paint taller
+        // than the screen shows is a window of it, but it must not differ by
+        // terminal.
         assert_eq!(
             first.screen, second.screen,
             "screen depends on the DECSC convention"
@@ -4813,6 +3525,44 @@ mod tests {
         }
     }
 
+    /// The tmux trigger of #1062, see
+    /// [`repaint_at_row_0_does_not_erase_from_home_cell`], for a new prompt.
+    /// It is drawn from the cursor, on a row that may well be the screen's
+    /// first, so its erase-below never starts on the first column of that
+    /// row: the row is cleared on its own and the rest from its second
+    /// column.
+    #[test]
+    fn a_new_prompt_does_not_erase_from_home_cell() {
+        for before in [&*"a".repeat(18), "hello"] {
+            let mut p = Painter::new(W::capture());
+            p.term_is_dumb = false;
+            p.initialize_prompt_position_with_size((20, 10), None)
+                .expect("anchor failed");
+            p.repaint_buffer(
+                &TestPrompt,
+                &make_lines(TEST_PROMPT, "", "RP", before, ""),
+                PromptEditMode::Default,
+                None,
+                false,
+                &None,
+            )
+            .expect("repaint_buffer failed");
+            let out = String::from_utf8_lossy(p.stdout.captured()).into_owned();
+
+            // Clear to the end of the row, MoveToColumn(1) == "\x1b[2G", then
+            // the erase-below.
+            assert!(
+                out.contains("\x1b[K\x1b[2G\x1b[J"),
+                "expected the erase-below from the second column; emitted: {out:?}"
+            );
+            assert_eq!(
+                out.matches("\x1b[J").count(),
+                1,
+                "an erase-below from somewhere else; emitted: {out:?}"
+            );
+        }
+    }
+
     #[test]
     fn repaint_at_row_0_does_not_erase_from_home_cell() {
         // tmux `scroll-on-clear` (default on) copies the whole screen into
@@ -4822,8 +3572,10 @@ mod tests {
         // Deliberately coupled to crossterm's escape encoding — it's the
         // byte-level contract we care about.
         //
-        // Both kinds of paint: one that erases first, since its line reaches
-        // the margin of the 20 columns, and one drawn in place.
+        // The first paint of a prompt whose screen row is known to be row 0,
+        // as after a suspension or a resize: nothing of it is on screen yet,
+        // so it erases from its anchor down. A line that reaches the margin
+        // of the 20 columns and one that does not.
         for before in [&*"a".repeat(18), "hello"] {
             let (out, ..) = capture_repaint(&make_lines(TEST_PROMPT, "", "RP", before, ""), 0);
             assert!(
@@ -4843,9 +3595,8 @@ mod tests {
         // correct (tmux is not triggered), so the workaround must not apply
         // there. MoveTo(0,3) == "\x1b[4;1H".
         //
-        // The line reaches the margin of the 20 columns, which keeps this
-        // paint on the erase-first path; a shorter one is drawn in place and
-        // erases nothing from the anchor.
+        // The first paint of a prompt on a known screen row, which has
+        // nothing on screen to write over and so erases from the anchor.
         let before = "a".repeat(18);
         let (out, ..) = capture_repaint(&make_lines(TEST_PROMPT, "", "RP", &before, ""), 3);
         assert!(
@@ -4934,26 +3685,6 @@ mod tests {
         }
     }
 
-    /// Paint a menu into a capture buffer and return the emitted bytes, with the
-    /// menu starting at `menu_start_row` (None exercises the `unwrap_or(0)`).
-    fn capture_print_menu(menu: &dyn Menu, menu_start_row: Option<u16>) -> String {
-        let mut p = Painter::new(W::capture());
-        p.terminal_size = (20, 10);
-        let layout = PromptLayout {
-            extra_rows: 0,
-            extra_rows_after_prompt: 0,
-            large_buffer_offset: None,
-            right_prompt: None,
-            menu_start_row,
-            status_start_row: None,
-            status_with_footer: false,
-            first_buffer_col: 0,
-        };
-        p.print_menu(menu, false, &layout)
-            .expect("print_menu failed");
-        String::from_utf8_lossy(p.stdout.captured()).into_owned()
-    }
-
     /// Paint, then leave through the exit path, replaying the whole stream.
     /// Same setup as `capture_repaint`, so the two stay comparable.
     fn capture_repaint_then_exit(lines: &PromptLines, menu: Option<&ReedlineMenu>) -> Replayed {
@@ -4980,9 +3711,14 @@ mod tests {
     /// Set aside the rows the status line and footer of `lines` take, as the
     /// engine does before each paint.
     pub(super) fn reserve_status(p: &mut Painter, lines: &PromptLines) {
-        let width = p.screen_width();
-        let room = p.status_room(lines.required_lines(width, false, None));
-        p.reserve_status_and_footer_rows(lines.status_rows(width), lines.footer_rows(width), room);
+        // The prompt gives the layout its colors only, which take no rows.
+        let block_rows = p.measure_block_rows(&crate::DefaultPrompt::default(), lines, false);
+        let room = p.status_room(block_rows);
+        let (status_rows, footer_rows) = (
+            p.frame_rows_of(&lines.status),
+            p.frame_rows_of(&lines.footer),
+        );
+        p.reserve_status_and_footer_rows(status_rows, footer_rows, room);
     }
 
     /// The status line is commentary, like a hint, so the exit path leaves
@@ -5006,9 +3742,8 @@ mod tests {
     /// The exit path is the last thing to touch the screen, so what it leaves
     /// below the cursor is what the host prints over. A menu and a hint both sit
     /// there and neither is user input, so both go; the command stays, as the
-    /// record of what was rejected. One bug, two symptoms: `print_small_buffer`
-    /// draws menu or hint from the same branch, and the erase used to be gated
-    /// on after-cursor text, which is unrelated to either.
+    /// record of what was rejected. One bug, two symptoms: the erase used to
+    /// be gated on after-cursor text, which is unrelated to either.
     ///
     /// Every case types `pwd`, so the surviving screen is always `"> pwd"`.
     #[rstest]
@@ -5042,40 +3777,6 @@ mod tests {
             "exit parked the cursor on row {}, not on the first free row",
             replayed.cursor.0
         );
-    }
-
-    #[test]
-    fn print_menu_at_row_0_does_not_erase_from_home_cell() {
-        // Same tmux trigger as the prompt path, latent in print_menu via
-        // `menu_start_row.unwrap_or(0)`: a menu drawn at row 0 must not emit the
-        // home-cell erase-below (#1062).
-        let menu = TestMenu::new("item1\nitem2");
-        let out = capture_print_menu(&menu, Some(0));
-        assert!(
-            !out.contains("\x1b[1;1H\x1b[J"),
-            "erase-below at home cell (0,0) would make tmux snapshot to history; emitted: {out:?}"
-        );
-    }
-
-    #[test]
-    fn print_menu_none_start_row_treated_as_row_0() {
-        // `unwrap_or(0)` makes a None start row clear from row 0, so it must
-        // honour the same guard.
-        let menu = TestMenu::new("item1");
-        let out = capture_print_menu(&menu, None);
-        assert!(
-            !out.contains("\x1b[1;1H\x1b[J"),
-            "None start row falls back to row 0 and must not erase from home cell; emitted: {out:?}"
-        );
-    }
-
-    #[test]
-    fn print_menu_sends_every_line_break_as_crlf() {
-        // Menus join their rows with `\n`. A host's own menu may still send
-        // `\r\n`, which must not gain a second `\r`.
-        let menu = TestMenu::new("item1\nitem2\r\nitem3\n");
-        let out = capture_print_menu(&menu, Some(1));
-        assert!(out.ends_with("item1\r\nitem2\r\nitem3"), "emitted: {out:?}");
     }
 
     /// What reaches the output when `writes` go through a [`W`] one by one.
@@ -5118,156 +3819,6 @@ mod tests {
         assert!(writer.has_failed());
         assert_eq!(writer.write(b"\nb").unwrap(), 1);
         assert_eq!(writer.captured(), b"a\r\n");
-    }
-
-    #[test]
-    fn test_layout_small_buffer_defaults() {
-        let painter = make_painter(20, 10, false);
-        let lines = make_lines(TEST_PROMPT, "", "", "hello", "");
-        let layout = painter.compute_layout(&lines, None, 0, 0);
-
-        assert_eq!(layout.extra_rows, 0);
-        assert_eq!(layout.extra_rows_after_prompt, 0);
-        assert_eq!(layout.large_buffer_offset, None);
-        assert_eq!(layout.first_buffer_col, 2); // TEST_PROMPT is 2 chars wide
-        assert_eq!(layout.menu_start_row, None);
-    }
-
-    #[test]
-    fn test_layout_right_prompt_rendered() {
-        let painter = make_painter(40, 10, false);
-        let lines = make_lines(TEST_PROMPT, "", "RP", "hi", "");
-        let layout = painter.compute_layout(&lines, None, 0, 0);
-
-        let rp = layout
-            .right_prompt
-            .expect("right prompt should be rendered");
-        assert_eq!(rp.row, 0);
-        assert_eq!(rp.start_col, 38); // 40 - 2
-        assert_eq!(rp.end_col, 40);
-    }
-
-    #[test]
-    fn test_layout_right_prompt_hidden_for_term_dumb() {
-        let mut painter = make_painter(40, 10, false);
-        painter.term_is_dumb = true;
-        let lines = make_lines(TEST_PROMPT, "", "RP", "hi", "");
-        let layout = painter.compute_layout(&lines, None, 0, 0);
-
-        assert!(layout.right_prompt.is_none());
-    }
-
-    #[test]
-    fn test_layout_right_prompt_hidden_when_input_too_wide() {
-        let painter = make_painter(10, 10, false);
-        // Prompt TEST_PROMPT (2) + before "12345678" (8) = 10 which equals start_position (10-2=8)
-        // input_width(10) > start_position(8) so right prompt should not render
-        let lines = make_lines(TEST_PROMPT, "", "RP", "12345678", "");
-        let layout = painter.compute_layout(&lines, None, 0, 0);
-
-        assert!(layout.right_prompt.is_none());
-    }
-
-    #[test]
-    fn test_layout_large_buffer_extra_rows() {
-        // Screen is 5 lines tall, buffer content exceeds it.
-        // prompt_height(TEST_PROMPT) - 1 = 0
-        // prompt_indicator_lines("") = 1, the row it shares with the prompt
-        // before_cursor has 7 lines
-        // total_lines_before = 0 + 1 + 7 - 1 = 7
-        // extra_rows = 7 - 5 = 2
-        // extra_rows_after_prompt = 2 - 0 = 2
-        let painter = make_painter(20, 5, true);
-        let lines = make_lines(TEST_PROMPT, "", "", "l1\nl2\nl3\nl4\nl5\nl6\nl7", "");
-        let layout = painter.compute_layout(&lines, None, 0, 0);
-
-        assert_eq!(layout.extra_rows, 2);
-        assert_eq!(layout.extra_rows_after_prompt, 2);
-        assert_eq!(layout.first_buffer_col, 0); // scrolled, so col 0
-    }
-
-    #[test]
-    fn test_layout_large_buffer_empty_buffer_does_not_underflow() {
-        // A one-line prompt with an empty indicator and an empty buffer once
-        // made every line count in the large-buffer math zero:
-        // prompt_height(TEST_PROMPT) - 1 = 0
-        // prompt_indicator_lines("") = 0, before the indicator's row counted
-        // before_cursor_lines("") = 0
-        // total_lines_before = 0 + 0 + 0 - 1 used to underflow, independent of
-        // screen height. `make_painter(.., true)` forces the large-buffer path.
-        let painter = make_painter(120, 24, true);
-        let lines = make_lines(TEST_PROMPT, "", "", "", "");
-        let layout = painter.compute_layout(&lines, None, 0, 0);
-
-        assert_eq!(layout.extra_rows, 0);
-        assert_eq!(layout.extra_rows_after_prompt, 0);
-    }
-
-    #[test]
-    fn test_layout_right_prompt_suppressed_in_large_buffer() {
-        // When extra_rows > 0 the prompt has scrolled off, so right prompt
-        // should not be rendered — this was a bug in the old render_snapshot.
-        let painter = make_painter(20, 5, true);
-        let lines = make_lines(TEST_PROMPT, "", "RP", "l1\nl2\nl3\nl4\nl5\nl6\nl7", "");
-        let layout = painter.compute_layout(&lines, None, 0, 0);
-
-        assert!(layout.extra_rows > 0);
-        assert!(layout.right_prompt.is_none());
-    }
-
-    #[test]
-    fn test_layout_large_buffer_no_scroll_keeps_right_prompt() {
-        // Large buffer flag set but content fits — extra_rows == 0
-        // Right prompt should still render
-        let painter = make_painter(20, 10, true);
-        let lines = make_lines(TEST_PROMPT, "", "RP", "short", "");
-        let layout = painter.compute_layout(&lines, None, 0, 0);
-
-        assert_eq!(layout.extra_rows, 0);
-        assert!(layout.right_prompt.is_some());
-    }
-
-    #[test]
-    fn test_layout_first_buffer_col_with_multiline_prompt() {
-        let painter = make_painter(20, 10, false);
-        // Multi-line prompt: last line is "$ " (2 chars)
-        let lines = make_lines("line1\n$ ", "", "", "hello", "");
-        let layout = painter.compute_layout(&lines, None, 0, 0);
-
-        assert_eq!(layout.first_buffer_col, 2);
-    }
-
-    #[test]
-    fn test_prompt_marker_order_in_small_buffer() {
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let markers = RecordingMarkers {
-            calls: Arc::clone(&calls),
-        };
-
-        let mut painter = Painter::new(W::sink());
-        painter.term_is_dumb = false;
-        painter.terminal_size = (20, 10);
-        painter.prompt_start_row.mark_verified(0);
-        painter.prompt_height = 1;
-        painter.set_semantic_markers(Some(Box::new(markers)));
-
-        let prompt = TestPrompt;
-        let lines = PromptLines::new(&prompt, PromptEditMode::Default, None, "", "", "");
-        let layout = painter.compute_layout(&lines, None, 0, 0);
-
-        painter
-            .print_small_buffer(&prompt, &lines, None, false, &layout)
-            .expect("print_small_buffer failed");
-
-        let recorded = calls.lock().expect("marker lock poisoned").clone();
-        assert_eq!(
-            recorded,
-            vec![
-                MarkerCall::PromptPrimary,
-                MarkerCall::PromptRight,
-                MarkerCall::CommandInput
-            ]
-        );
     }
 
     const SGR_GREEN: &str = "\x1b[92m"; // DEFAULT_PROMPT_COLOR (LightGreen, palette 10)
@@ -5314,8 +3865,8 @@ mod tests {
         }
     }
     /// Like `capture_repaint`, but with configurable ANSI coloring. Also returns
-    /// whether the paint took the large-buffer branch, since `repaint_buffer`
-    /// recomputes that field and a caller cannot force it.
+    /// whether the paint needed more rows than the screen has, which follows
+    /// from the rows counted and is nothing a caller can force.
     fn capture_repaint_ansi(
         prompt: &dyn Prompt,
         lines: &PromptLines,
@@ -5335,10 +3886,10 @@ mod tests {
             &None,
         )
         .expect("repaint_buffer failed");
-        let large = p.large_buffer;
+        let taller = p.last_required_lines > p.screen_height();
         (
             String::from_utf8_lossy(p.stdout.captured()).into_owned(),
-            large,
+            taller,
         )
     }
 
@@ -5385,15 +3936,22 @@ mod tests {
     }
 
     /// The trait's default colors reach the terminal as the expected SGR
-    /// sequences, on the small-buffer path.
-    #[test]
-    fn default_prompt_colors_emit_expected_sgr() {
-        let (out, _) = capture_repaint_ansi(
+    /// sequences, also from a paint taller than the screen, whose bulk sits
+    /// after the cursor so the prompt's row stays on screen.
+    ///
+    /// The indicator draws something here: one that is empty has no cell to
+    /// color, and its color is not sent.
+    #[rstest]
+    #[case::fits_the_screen("", false)]
+    #[case::taller_than_the_screen(&"line\n".repeat(15), true)]
+    fn default_prompt_colors_emit_expected_sgr(#[case] after: &str, #[case] expect_taller: bool) {
+        let (out, taller) = capture_repaint_ansi(
             &TestPrompt,
-            &make_lines(TEST_PROMPT, "", "RP", "hi", ""),
+            &make_lines(TEST_PROMPT, "$ ", "RP", "hi", after),
             true,
         );
 
+        assert_eq!(taller, expect_taller);
         assert!(
             out.contains(SGR_GREEN),
             "left prompt color missing: {out:?}"
@@ -5425,33 +3983,6 @@ mod tests {
         assert!(
             !out.contains(SGR_GREEN),
             "no default color should leak through: {out:?}"
-        );
-    }
-
-    /// `print_large_buffer` has its own three color call sites that the other
-    /// capture tests never reach.
-    ///
-    /// The bulk sits in `after_cursor` so `extra_rows` stays 0 and the right
-    /// prompt is still drawn; a tall `before_cursor` would suppress it (see
-    /// `test_layout_right_prompt_suppressed_in_large_buffer`).
-    #[test]
-    fn large_buffer_path_emits_prompt_colors() {
-        let tall = "line\n".repeat(15);
-        let (out, large) = capture_repaint_ansi(
-            &TestPrompt,
-            &make_lines(TEST_PROMPT, "", "RP", "hi", &tall),
-            true,
-        );
-
-        assert!(large, "expected the large-buffer path to be taken");
-        assert!(
-            out.contains(SGR_GREEN),
-            "left prompt color missing: {out:?}"
-        );
-        assert!(out.contains(SGR_CYAN), "indicator color missing: {out:?}");
-        assert!(
-            out.contains(SGR_PURPLE),
-            "right prompt color missing: {out:?}"
         );
     }
 

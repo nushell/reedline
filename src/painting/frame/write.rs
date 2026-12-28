@@ -219,7 +219,12 @@ pub(crate) fn write_frame(
     match on_screen {
         None if anchor < height => {
             moves.to(0, 0, out)?;
-            if cursor.is_some() {
+            // Never an erase-below from the home cell, which makes tmux's
+            // `scroll-on-clear` copy the whole screen into scrollback
+            // (#1062): the row is cleared to its end and the erase starts a
+            // cell in. Also from a cursor whose row is not known, which may
+            // be the first.
+            if cursor.is_some() || anchor == 0 {
                 out.queue(Clear(ClearType::UntilNewLine))?;
                 moves.to(1, 0, out)?;
             }
