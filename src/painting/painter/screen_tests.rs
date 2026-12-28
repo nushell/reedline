@@ -4006,7 +4006,7 @@ fn a_shrink_that_wraps_the_right_prompt_leaves_no_row_behind(
     #[case] row_is: fn(&mut Session),
     #[case] queries: usize,
 ) {
-    let prompt = FixedPrompt::new("~/dir\n", "> ").with_right("RIGHT", false);
+    let prompt = FixedPrompt::new("~/dir\n", "> ").with_right("12:30", false);
     let mut s = from_the_cursor(20, 8, &["out"], "");
     s.paint(&prompt, "ab", "");
     row_is(&mut s);
@@ -4015,14 +4015,14 @@ fn a_shrink_that_wraps_the_right_prompt_leaves_no_row_behind(
     s.screen.resize(19, 8);
     s.painter.stdout.terminal_screen().resize(19, 8);
     // As a terminal reflows it. The test screen cannot.
-    s.host_output(b"\x1b[2;1H\x1b[J~/dir          RIGH\r\nT\r\n> ab");
+    s.host_output(b"\x1b[2;1H\x1b[J~/dir          12:3\r\n0\r\n> ab");
     s.painter.stdout.terminal_is_now((19, 8));
     s.painter.handle_resize(19, 8);
     s.paint(&prompt, "ab", "");
 
     assert_eq!(
         s.screen.rows()[..4],
-        ["out", "~/dir         RIGHT", "> ab", ""]
+        ["out", "~/dir         12:30", "> ab", ""]
     );
     assert_eq!(s.screen.cursor(), (4, 2));
     assert_eq!(s.painter.cursor_queries_for_test() - asked, queries);
