@@ -407,10 +407,15 @@ enum PromptRowSelector {
 /// which keeps terminal I/O testable.
 fn cursor_position_for_term(stdout: &W, is_term_dumb: bool) -> Result<Option<(u16, u16)>> {
     if is_term_dumb {
-        Ok(None)
-    } else {
-        stdout.cursor_position().map(Some)
+        return Ok(None);
     }
+    let (column, row) = stdout.cursor_position()?;
+    // crossterm takes one off each number of the reply unchecked, so a
+    // terminal that answers `0` arrives as `u16::MAX`: no cell to draw from.
+    if column == u16::MAX || row == u16::MAX {
+        return Err(std::io::Error::other("a cursor position off any screen"));
+    }
+    Ok(Some((column, row)))
 }
 
 /// The lines an external message prints as. A newline ends a line rather
@@ -1734,7 +1739,8 @@ impl Painter {
     fn queue_universal_scroll(&mut self, num: u16) -> Result<()> {
         // If cursor is not near end of screen printing new will not scroll terminal.
         // Move it to the last line to ensure that every newline results in scroll
-        self.stdout.queue(MoveTo(0, self.screen_height() - 1))?;
+        self.stdout
+            .queue(MoveTo(0, self.screen_height().saturating_sub(1)))?;
         for _ in 0..num {
             self.stdout.queue(Print("\n"))?;
         }
@@ -1832,6 +1838,8 @@ impl Painter {
 
 mod frame;
 pub(crate) use frame::FrameClick;
+#[cfg(test)]
+mod random_tests;
 #[cfg(test)]
 mod screen_tests;
 

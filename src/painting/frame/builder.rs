@@ -245,9 +245,14 @@ impl Builder {
     ///
     /// All its rows are the block's: the status line and the footer take
     /// none, until the layout says which they put.
-    pub(super) fn frame(mut self, cursor: Position, prompt_rows: u16) -> Frame {
+    ///
+    /// Rows past the last one a `u16` counts are cut, and a cursor below
+    /// them goes on the last row kept.
+    pub(super) fn frame(mut self, mut cursor: Position, prompt_rows: u16) -> Frame {
         self.ensure_row(cursor.row);
+        self.rows.truncate(usize::from(u16::MAX));
         let height = u16::try_from(self.rows.len()).unwrap_or(u16::MAX);
+        cursor.row = cursor.row.min(height.saturating_sub(1));
         Frame {
             rows: self.rows,
             cursor,
