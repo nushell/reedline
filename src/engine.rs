@@ -8399,6 +8399,94 @@ mod tests {
         }
     }
 
+    /// Turning a page asks for the same line again, so an answer that comes
+    /// late to it replaces no rows of another line and keeps the page.
+    #[rstest]
+    #[case::pending_then_fresh(true)]
+    #[case::always_stale(false)]
+    fn a_late_answer_to_a_page_turn_keeps_the_page(#[case] settles: bool) {
+        let rows: Vec<String> = (0..60).map(|row| format!("row{row}")).collect();
+        let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+        let fresh = fresh_rows(&rows);
+        let late = if settles {
+            CompletionResult::Pending
+        } else {
+            CompletionResult::Stale {
+                suggestions: fresh.clone().into_shared().unwrap(),
+                origin: CompletionOrigin::new("x", 1),
+                partial: None,
+            }
+        };
+        let turns = 3;
+        // The first row of each page, over a list searched for `x`.
+        let pages = |answers: Vec<CompletionResult>, settles: bool| -> Vec<String> {
+            let menu = Box::new(ListMenu::default().with_name("menu"));
+            let mut reedline = engine_with_open_menu(menu, answers);
+            send_edit(&mut reedline, EditCommand::InsertChar('x'));
+            repaint_output(&mut reedline);
+            (0..turns)
+                .map(|_| {
+                    send(&mut reedline, ReedlineEvent::MenuPageNext);
+                    repaint_output(&mut reedline);
+                    if settles {
+                        settle(&mut reedline);
+                        repaint_output(&mut reedline);
+                    }
+                    reedline.menus[0].get_values()[0].value.clone()
+                })
+                .collect()
+        };
+
+        let expected = pages(vec![fresh.clone()], false);
+        assert_ne!(expected.first(), expected.last());
+
+        let mut answers = vec![fresh.clone(), fresh.clone()];
+        for _ in 0..turns {
+            answers.push(late.clone());
+            if settles {
+                answers.push(fresh.clone());
+            }
+        }
+        assert_eq!(pages(answers, settles), expected);
+    }
+
+    /// Closing a menu forgets its last answer, so it opens like the first time.
+    #[rstest]
+    #[case::list(Box::new(ListMenu::default().with_name("menu")))]
+    #[case::description(Box::new(crate::DescriptionMenu::default().with_name("menu")))]
+    fn a_reopened_menu_waits_for_its_first_answer(#[case] menu: Box<dyn Menu>) {
+        let rows = fresh_rows(&["first", "second"]);
+        let mut reedline =
+            engine_with_open_menu(menu, [rows.clone(), CompletionResult::Pending, rows]);
+        assert!(reedline.menus[0].is_visible());
+
+        send(&mut reedline, ReedlineEvent::Esc);
+        send(&mut reedline, ReedlineEvent::Menu("menu".into()));
+        repaint_output(&mut reedline);
+        assert!(!reedline.menus[0].is_visible());
+
+        settle(&mut reedline);
+        assert!(reedline.menus[0].is_visible());
+    }
+
+    /// A move in the same batch as the opening must not take the place of the
+    /// request for the first rows.
+    #[rstest]
+    #[case::list(Box::new(ListMenu::default().with_name("menu")))]
+    #[case::description(Box::new(crate::DescriptionMenu::default().with_name("menu")))]
+    fn a_move_before_the_first_paint_still_opens_the_menu(#[case] menu: Box<dyn Menu>) {
+        let mut reedline = Reedline::create()
+            .with_completer(Box::new(ScriptedCompleter::new([fresh_rows(&[
+                "first", "second",
+            ])])))
+            .with_menu(ReedlineMenu::EngineCompleter(menu));
+        send(&mut reedline, ReedlineEvent::Menu("menu".into()));
+        send(&mut reedline, ReedlineEvent::MenuNext);
+        repaint_output(&mut reedline);
+
+        assert!(reedline.menus[0].is_visible());
+    }
+
     /// The regression: a lone suggestion that arrives after the menu opened must still be
     /// accepted, exactly as a synchronous completer's would have been.
     #[test]

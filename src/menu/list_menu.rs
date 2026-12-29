@@ -62,6 +62,9 @@ pub struct ListMenu {
     active: bool,
     /// Whether this activation has received its first final answer.
     phase: CompletionPhase,
+    /// Whether the rows shown still are those of the line before the last edit
+    /// or activation, whose own answer is not in yet.
+    rows_outdated: bool,
     /// Cached values collected when querying the completer.
     /// When collecting chronological values, the menu only caches at least
     /// page_size records.
@@ -98,6 +101,7 @@ impl Default for ListMenu {
             page_size: 10,
             active: false,
             phase: CompletionPhase::default(),
+            rows_outdated: false,
             values: Suggestions::default(),
             row_position: 0,
             page: 0,
@@ -436,9 +440,16 @@ impl Menu for ListMenu {
             }
         }
 
-        let was_provisional = self.results_are_provisional();
         let result = completer.complete(&input, pos);
         self.phase.note(&result);
+        // Turning a page asks for the same line again, and outdates no rows.
+        let new_line = matches!(
+            self.event,
+            Some(MenuEvent::Activate(_) | MenuEvent::Edit(_))
+        );
+        let answered = !self.results_are_provisional();
+        let replaces_outdated = answered && self.rows_outdated;
+        self.rows_outdated = !answered && (self.rows_outdated || new_line);
         // A stale answer belongs to another line. Only an already open menu can reuse it.
         if self.is_awaiting_first_answer() {
             return;
@@ -446,7 +457,7 @@ impl Menu for ListMenu {
         // A pending answer leaves the current suggestions in place.
         if let Some(mut values) = result.into_shared() {
             // The pages and the selection were made for the rows these replace.
-            if was_provisional {
+            if replaces_outdated {
                 self.reset_position();
             }
             self.query_size = None;
