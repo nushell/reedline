@@ -1046,9 +1046,14 @@ impl Painter {
     pub(crate) fn state_before_suspension(&self) -> PainterSuspendedState {
         // One DSR round-trip per suspension is cheap next to whatever the host
         // is about to run, and it turns "might have scrolled" into a fact.
-        let cursor = cursor_position_for_term(&self.stdout, self.term_is_dumb)
-            .ok()
-            .flatten();
+        // A terminal that went silent is not asked, as everywhere else.
+        let cursor = if self.query_strikes.should_ask() {
+            cursor_position_for_term(&self.stdout, self.term_is_dumb)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         // A prompt whose row was never asked for is that many rows above
         // the cursor just read.
         let start_row = match (self.prompt_start_row.rows_below_start(), cursor) {
@@ -1061,15 +1066,7 @@ impl Painter {
             // `final_row` can overshoot the last visible row for a prompt at the very
             // bottom, so this is `>=` rather than an equality.
             was_flush_at_bottom: final_row >= self.screen_height().saturating_sub(1),
-            // One DSR round-trip per suspension is cheap next to whatever the host
-            // is about to run, and it turns "might have scrolled" into a fact.
-            cursor: if self.query_strikes.should_ask() {
-                cursor_position_for_term(&self.stdout, self.term_is_dumb)
-                    .ok()
-                    .flatten()
-            } else {
-                None
-            },
+            cursor,
         }
     }
 
