@@ -529,6 +529,13 @@ impl Painter {
                 .saturating_add(1),
         )?;
 
+        // A block held to a row needs the row it is on now. Asked for here,
+        // since the answer can grow the height too, and the block is placed
+        // by that.
+        if self.prompt_anchor != PromptAnchor::Flow {
+            self.settle_floating_anchor();
+        }
+
         // The reconcile can also find the prompt on another row, and then
         // the full prompt start is due again. The marks take no column, so
         // the frame laid out again has the rows and the cursor of the first.
@@ -567,8 +574,7 @@ impl Painter {
         // after. One the terminal does not answer for stays drawn from the
         // cursor.
         let runs_over = any_may_run_over(&frame, &shown, width);
-        // A block held to a row needs the row it is on now, too.
-        if runs_over || self.prompt_anchor != PromptAnchor::Flow {
+        if runs_over {
             self.settle_floating_anchor();
         }
         let previous = self.painted_frame.take();

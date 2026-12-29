@@ -4089,6 +4089,23 @@ fn an_anchored_prompt_keeps_the_output_on_a_screen_taller_than_known() {
     assert_eq!(session.history(), ["o1", "o2", "o3", "> hi", "o4"]);
 }
 
+// The row the cursor is on says that the screen has it. The block is placed
+// on that screen, and not scrolled up to the last row of the one before.
+#[test]
+fn a_bottom_anchor_goes_by_the_height_the_cursor_shows() {
+    let mut session = Session::after_output(20, 6, &["o1", "o2", "o3", "o4", "o5"]);
+    session.painter.terminal_size = (20, 3);
+
+    session.new_prompt(PromptAnchor::Bottom);
+    session.paint(&FixedPrompt::new("> ", ""), "hi", "");
+
+    assert_eq!(
+        session.screen.rows(),
+        ["o1", "o2", "o3", "o4", "o5", "> hi"]
+    );
+    assert_eq!(session.screen.scrolled(), 0);
+}
+
 impl Session {
     /// A session with `output` on screen and a new prompt set up under
     /// `anchor`, as the start of `read_line` leaves it.
