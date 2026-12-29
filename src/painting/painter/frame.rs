@@ -724,7 +724,7 @@ impl Painter {
                     // scrolled by what the anchor says is missing.
                     None => {
                         if room.scroll > 0 {
-                            self.queue_universal_scroll(room.scroll)?;
+                            self.queue_scroll_at_the_real_bottom(room.scroll)?;
                         }
                         // The rows between the output and an anchored
                         // block: a block that moved down left its old rows

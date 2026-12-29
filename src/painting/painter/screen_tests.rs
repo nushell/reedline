@@ -4071,6 +4071,24 @@ fn a_prompt_that_asks_for_its_row_keeps_an_unended_line(
 
 // A prompt block held to a row of the screen, see `PromptAnchor`.
 
+// A window that grew has its new height some time before the painter hears of
+// it (tmux waits up to 250 ms). What is scrolled for the block has to leave the
+// screen all the same, or the block is drawn over the output.
+#[test]
+fn an_anchored_prompt_keeps_the_output_on_a_screen_taller_than_known() {
+    let mut session = Session::after_output(20, 10, &["o1", "o2", "o3"]);
+    session.painter.terminal_size = (20, 4);
+    let prompt = FixedPrompt::new("> ", "");
+
+    session.new_prompt(PromptAnchor::Row(0));
+    session.paint(&prompt, "hi", "");
+    assert_eq!(session.history(), ["o1", "o2", "o3", "> hi"]);
+
+    session.leave();
+    session.host_output(b"o4\r\n");
+    assert_eq!(session.history(), ["o1", "o2", "o3", "> hi", "o4"]);
+}
+
 impl Session {
     /// A session with `output` on screen and a new prompt set up under
     /// `anchor`, as the start of `read_line` leaves it.

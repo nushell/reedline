@@ -1717,7 +1717,7 @@ impl Painter {
         let scroll = cursor_row.saturating_sub(row.min(last_row));
         if scroll > 0 {
             self.stdout.queue(SavePosition)?;
-            self.queue_universal_scroll(scroll)?;
+            self.queue_scroll_at_the_real_bottom(scroll)?;
             self.stdout
                 .queue(RestorePosition)?
                 .queue(cursor::MoveUp(scroll))?;
@@ -1922,6 +1922,24 @@ impl Painter {
         // If cursor is not near end of screen printing new will not scroll terminal.
         // Move it to the last line to ensure that every newline results in scroll
         self.stdout.queue(MoveTo(0, self.screen_height() - 1))?;
+        for _ in 0..num {
+            self.stdout.queue(Print("\n"))?;
+        }
+        Ok(())
+    }
+
+    /// As [`Painter::queue_universal_scroll`], from the last row the terminal
+    /// has rather than the last one the painter knows of.
+    ///
+    /// A window that grew has its new height before the painter hears of it,
+    /// and a line feed on a row that is no longer the last one scrolls
+    /// nothing. What is drawn next would then cover the output that was to
+    /// make room. A terminal stops a move past its last row on that row.
+    ///
+    /// The row the cursor is left on is not known, so move to one after.
+    fn queue_scroll_at_the_real_bottom(&mut self, num: u16) -> Result<()> {
+        const PAST_ANY_SCREEN: u16 = 9998;
+        self.stdout.queue(MoveTo(0, PAST_ANY_SCREEN))?;
         for _ in 0..num {
             self.stdout.queue(Print("\n"))?;
         }
