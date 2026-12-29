@@ -1933,7 +1933,23 @@ impl Reedline {
                 }
                 if let Ok(event) = ReedlineRawEvent::try_from(event) {
                     match self.edit_mode.parse_event(event) {
-                        ReedlineEvent::Edit(edit) => edits.extend(edit),
+                        ReedlineEvent::Edit(edit) => {
+                            if self.abbreviations.is_empty() {
+                                edits.extend(edit);
+                            } else {
+                                // Flush right after `InsertChar(' ')` so space-triggered
+                                // abbreviation expansion runs at each word boundary even when
+                                // multiple keystrokes arrive in one coalesced batch.
+                                for cmd in edit {
+                                    let is_space = matches!(cmd, EditCommand::InsertChar(' '));
+                                    edits.push(cmd);
+                                    if is_space {
+                                        reedline_events
+                                            .push(ReedlineEvent::Edit(std::mem::take(&mut edits)));
+                                    }
+                                }
+                            }
+                        }
                         ReedlineEvent::Resize(x, y) => match resize_at {
                             // Later sizes replace the first, which keeps its place.
                             Some(at) => reedline_events[at] = ReedlineEvent::Resize(x, y),
@@ -2448,9 +2464,12 @@ impl Reedline {
                     self.close_a_menu_past_its_word(&commands);
                 }
 
-                // Check if a space was just inserted and try to expand abbreviations
+                // Check if a space was just inserted and try to expand abbreviations.
+                // Check `last()` rather than `first()` because `process_input_batch`
+                // coalesces consecutive typed characters into one `Edit` batch and
+                // flushes at each space boundary.
                 if status == EditCommandStatus::Applied
-                    && matches!(commands.first(), Some(EditCommand::InsertChar(' ')))
+                    && matches!(commands.last(), Some(EditCommand::InsertChar(' ')))
                 {
                     if let Some(event) = self.try_expand_abbreviation_at_cursor(false) {
                         return self.handle_editor_event(prompt, event);
@@ -7726,6 +7745,156 @@ mod tests {
         let _ = step_key(&mut rl, key(KeyCode::Esc)); // vi normal, caret on 'c'
         match step_key(&mut rl, key(KeyCode::Enter)) {
             ControlFlow::Break(Signal::Success(buf)) => assert_eq!(buf, "git commit"),
+            other => panic!("expected submit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn abbreviation_expands_on_space_in_coalesced_batch() {
+        let abbreviations = HashMap::from([("gst".to_string(), "git status".to_string())]);
+        let mut rl = seam_engine(Box::<crate::Vi>::default()).with_abbreviations(abbreviations);
+        let events = vec![
+            Event::Key(ch('g')),
+            Event::Key(ch('s')),
+            Event::Key(ch('t')),
+            Event::Key(ch(' ')),
+            Event::Key(key(KeyCode::Enter)),
+        ];
+        match rl
+            .process_input_batch(&DefaultPrompt::default(), events)
+            .expect("batch ok")
+        {
+            ControlFlow::Break(Signal::Success(buf)) => assert_eq!(buf, "git status "),
+            other => panic!("expected submit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn abbreviation_expands_mid_batch_when_keys_follow_space() {
+        let abbreviations = HashMap::from([("gst".to_string(), "git status".to_string())]);
+        let mut rl = seam_engine(Box::<crate::Vi>::default()).with_abbreviations(abbreviations);
+        let events = vec![
+            Event::Key(ch('g')),
+            Event::Key(ch('s')),
+            Event::Key(ch('t')),
+            Event::Key(ch(' ')),
+            Event::Key(ch('-')),
+            Event::Key(ch('s')),
+            Event::Key(key(KeyCode::Enter)),
+        ];
+        match rl
+            .process_input_batch(&DefaultPrompt::default(), events)
+            .expect("batch ok")
+        {
+            ControlFlow::Break(Signal::Success(buf)) => assert_eq!(buf, "git status -s"),
+            other => panic!("expected submit, got {other:?}"),
+        }
+
+        let abbreviations = HashMap::from([
+            ("gc".to_string(), "git commit".to_string()),
+            ("gst".to_string(), "git status".to_string()),
+        ]);
+        let mut rl = seam_engine(Box::<crate::Vi>::default()).with_abbreviations(abbreviations);
+        let events = vec![
+            Event::Key(ch('g')),
+            Event::Key(ch('c')),
+            Event::Key(ch(' ')),
+            Event::Key(ch('&')),
+            Event::Key(ch('&')),
+            Event::Key(ch(' ')),
+            Event::Key(ch('g')),
+            Event::Key(ch('s')),
+            Event::Key(ch('t')),
+            Event::Key(ch(' ')),
+            Event::Key(key(KeyCode::Enter)),
+        ];
+        match rl
+            .process_input_batch(&DefaultPrompt::default(), events)
+            .expect("batch ok")
+        {
+            ControlFlow::Break(Signal::Success(buf)) => {
+                assert_eq!(buf, "git commit && git status ")
+            }
+            other => panic!("expected submit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn abbreviation_does_not_expand_on_pasted_text_with_spaces() {
+        let abbreviations = HashMap::from([("gst".to_string(), "git status".to_string())]);
+        let mut rl = seam_engine(Box::<crate::Vi>::default()).with_abbreviations(abbreviations);
+        let flow = rl
+            .process_input_batch(
+                &DefaultPrompt::default(),
+                vec![Event::Paste("gst -s".to_string())],
+            )
+            .expect("batch ok");
+        assert!(matches!(flow, ControlFlow::Continue(())));
+        assert_eq!(rl.current_buffer_contents(), "gst -s");
+    }
+
+    #[test]
+    fn abbreviation_respects_highlighter_veto_in_coalesced_batch() {
+        struct FirstWordOnly;
+        impl Highlighter for FirstWordOnly {
+            fn highlight(&self, line: &str, _cursor: usize) -> crate::StyledText {
+                let mut styled = crate::StyledText::new();
+                styled.push((nu_ansi_term::Style::new(), line.to_string()));
+                styled
+            }
+
+            fn should_expand_abbr(
+                &self,
+                _line: &str,
+                cursor: usize,
+                _context: AbbrExpandContext,
+            ) -> bool {
+                cursor == 0
+            }
+        }
+
+        let abbreviations = HashMap::from([("gst".to_string(), "git status".to_string())]);
+        let mut rl = seam_engine(Box::<crate::Vi>::default())
+            .with_highlighter(Box::new(FirstWordOnly))
+            .with_abbreviations(abbreviations);
+        let events = vec![
+            Event::Key(ch('e')),
+            Event::Key(ch('c')),
+            Event::Key(ch('h')),
+            Event::Key(ch('o')),
+            Event::Key(ch(' ')),
+            Event::Key(ch('g')),
+            Event::Key(ch('s')),
+            Event::Key(ch('t')),
+            Event::Key(ch(' ')),
+            Event::Key(key(KeyCode::Enter)),
+        ];
+        match rl
+            .process_input_batch(&DefaultPrompt::default(), events)
+            .expect("batch ok")
+        {
+            ControlFlow::Break(Signal::Success(buf)) => assert_eq!(buf, "echo gst "),
+            other => panic!("expected submit, got {other:?}"),
+        }
+
+        let abbreviations = HashMap::from([("gst".to_string(), "git status".to_string())]);
+        let mut rl = seam_engine(Box::<crate::Vi>::default())
+            .with_highlighter(Box::new(FirstWordOnly))
+            .with_abbreviations(abbreviations);
+        let events = vec![
+            Event::Key(ch('g')),
+            Event::Key(ch('s')),
+            Event::Key(ch('t')),
+            Event::Key(ch(' ')),
+            Event::Key(ch('-')),
+            Event::Key(ch('s')),
+            Event::Key(key(KeyCode::Enter)),
+        ];
+        match rl
+            .process_input_batch(&DefaultPrompt::default(), events)
+            .expect("batch ok")
+        {
+            ControlFlow::Break(Signal::Success(buf)) => assert_eq!(buf, "git status -s"),
             other => panic!("expected submit, got {other:?}"),
         }
     }
