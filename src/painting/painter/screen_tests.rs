@@ -3700,6 +3700,50 @@ fn a_prompt_drawn_from_the_cursor_is_suspended_with_its_screen_rows() {
     assert_eq!(*state.previous_prompt_rows_range.start(), 1);
 }
 
+/// A host command that scrolled the screen leaves the cursor on column 0 of
+/// the last row. A prompt suspended with its cursor there is not on that row
+/// anymore, and drawn where it was it would cover the output.
+#[rstest::rstest]
+#[case::suspended_on_column_0("a\n", &["p1", "p2", "p3", "p4", "> a", ""])]
+#[case::suspended_behind_text("a\nb", &["p1", "p2", "p3", "p4", "> a", "b"])]
+fn a_suspended_prompt_does_not_cover_output_that_scrolled(
+    #[case] buffer: &str,
+    #[case] rows: &[&str],
+) {
+    let prompt = FixedPrompt::new("> ", "");
+    let mut s = from_the_cursor(20, 6, &["o1", "o2", "o3", "o4"], "");
+    s.paint(&prompt, buffer, "");
+
+    let state = s.painter.state_before_suspension();
+    s.host_output(b"\r\np1\r\np2\r\np3\r\np4\r\n");
+    s.painter
+        .initialize_prompt_position_with_size((20, 6), Some(&state))
+        .expect("initialize_prompt_position failed");
+    s.screen.sync(s.painter.stdout.captured());
+    s.paint(&prompt, buffer, "");
+
+    assert_eq!(s.screen.rows(), rows);
+}
+
+/// Above the last row nothing scrolled, so a prompt with its cursor on
+/// column 0 is drawn again where it was.
+#[test]
+fn a_prompt_suspended_on_column_0_above_the_last_row_is_drawn_in_place() {
+    let prompt = FixedPrompt::new("> ", "");
+    let mut s = from_the_cursor(20, 6, &["o1", "o2", "o3"], "");
+    // The block ends on the last row, the cursor is on the one above.
+    s.paint(&prompt, "a\n", "\nb");
+
+    let state = s.painter.state_before_suspension();
+    s.painter
+        .initialize_prompt_position_with_size((20, 6), Some(&state))
+        .expect("initialize_prompt_position failed");
+    s.screen.sync(s.painter.stdout.captured());
+    s.paint(&prompt, "a\n", "\nb");
+
+    assert_eq!(s.screen.rows(), ["o1", "o2", "o3", "> a", "", "b"]);
+}
+
 /// On the way out the right prompt is drawn again and the text after the
 /// cursor put back: the screen is the one a prompt with a known row
 /// leaves.

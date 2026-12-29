@@ -364,8 +364,9 @@ pub(crate) struct PainterSuspendedState {
     /// been resized by whatever ran in between.
     was_flush_at_bottom: bool,
     /// The cell the cursor sat on when the painter was suspended, `None` when the
-    /// terminal could not be queried. An in-place return lands on exactly this
-    /// cell again; a program that scrolled the screen does not.
+    /// terminal could not be queried or when the cell was column 0 of the last row.
+    /// An in-place return lands on exactly this cell again; a program that scrolled
+    /// the screen does not.
     cursor: Option<(u16, u16)>,
 }
 
@@ -1061,12 +1062,15 @@ impl Painter {
             _ => self.prompt_start_row.last_known_row(),
         };
         let final_row = start_row.saturating_add(self.last_required_lines);
+        let last_row = self.screen_height().saturating_sub(1);
         PainterSuspendedState {
             previous_prompt_rows_range: start_row..=final_row,
             // `final_row` can overshoot the last visible row for a prompt at the very
             // bottom, so this is `>=` rather than an equality.
-            was_flush_at_bottom: final_row >= self.screen_height().saturating_sub(1),
-            cursor,
+            was_flush_at_bottom: final_row >= last_row,
+            // Output that scrolled the screen ends on column 0 of the last row
+            // too, so finding the cursor there again proves nothing.
+            cursor: cursor.filter(|&(column, row)| column > 0 || row < last_row),
         }
     }
 
