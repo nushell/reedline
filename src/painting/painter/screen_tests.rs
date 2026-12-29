@@ -4096,7 +4096,7 @@ fn a_bottom_anchor_goes_by_the_height_the_cursor_shows() {
     let mut session = Session::after_output(20, 6, &["o1", "o2", "o3", "o4", "o5"]);
     session.painter.terminal_size = (20, 3);
 
-    session.new_prompt(PromptAnchor::Bottom);
+    session.new_prompt(PromptAnchor::Bottom(0));
     session.paint(&FixedPrompt::new("> ", ""), "hi", "");
 
     assert_eq!(
@@ -4124,6 +4124,33 @@ impl Session {
             .initialize_prompt_position_with_size(size, None)
             .expect("initialize_prompt_position failed");
         self.screen.sync(self.painter.stdout.captured());
+    }
+
+    /// The terminal gets another size and says so. No row may need to wrap.
+    ///
+    /// A terminal that gets shorter keeps the cursor's row, and scrolls for
+    /// it. Returns how many empty rows that sends to scrollback, where no
+    /// program can take them back from.
+    fn resize(&mut self, width: u16, height: u16) -> usize {
+        let rows = self.screen.rows();
+        let old_height = rows.len();
+        let (column, row) = self.screen.cursor();
+        let above = (row + 1).saturating_sub(height);
+        let sent = rows.iter().take(above.into());
+        let sent_empty = sent.filter(|row| row.is_empty()).count();
+        let scroll = format!(
+            "\x1b[{old_height};1H{}\x1b[{};{}H",
+            "\n".repeat(above.into()),
+            row - above + 1,
+            column + 1
+        );
+        for screen in [&mut self.screen, self.painter.stdout.terminal_screen()] {
+            screen.feed(scroll.as_bytes());
+            screen.resize(width, height);
+        }
+        self.painter.stdout.terminal_is_now((width, height));
+        self.painter.handle_resize(width, height);
+        sent_empty
     }
 
     /// Leave `read_line`, as a submitted line does.
@@ -4223,7 +4250,7 @@ fn output_ending_on_the_last_row_without_a_line_break_scrolls_whole() {
 // from the empty rows above it rather than from the output.
 #[test]
 fn a_prompt_of_two_rows_under_the_bottom_anchor_scrolls_nothing() {
-    let mut session = Session::anchored(PromptAnchor::Bottom, 20, 6, &["o1"]);
+    let mut session = Session::anchored(PromptAnchor::Bottom(0), 20, 6, &["o1"]);
 
     session.paint(&FixedPrompt::new("abc\n", "> "), "hi", "");
 
@@ -4234,7 +4261,7 @@ fn a_prompt_of_two_rows_under_the_bottom_anchor_scrolls_nothing() {
 
 #[test]
 fn a_block_under_the_bottom_anchor_grows_up_and_shrinks_back_down() {
-    let mut session = Session::anchored(PromptAnchor::Bottom, 20, 6, &["o1"]);
+    let mut session = Session::anchored(PromptAnchor::Bottom(0), 20, 6, &["o1"]);
     let prompt = FixedPrompt::new("> ", "");
 
     session.paint(&prompt, "a", "");
@@ -4364,7 +4391,7 @@ fn a_submitted_entry_is_scrolled_by_its_rows_after_the_cursor_too() {
 // Under the bottom anchor the line break has scrolled the entry already.
 #[test]
 fn a_submitted_entry_under_the_bottom_anchor_scrolls_once() {
-    let mut session = Session::anchored(PromptAnchor::Bottom, 20, 6, &["o1"]);
+    let mut session = Session::anchored(PromptAnchor::Bottom(0), 20, 6, &["o1"]);
     session.paint(&FixedPrompt::new("> ", ""), "hi", "");
 
     session.leave();
@@ -4374,21 +4401,118 @@ fn a_submitted_entry_under_the_bottom_anchor_scrolls_once() {
     assert_eq!(session.screen.scrolled(), 1);
 }
 
-// The paint that ends an entry is shorter than the ones before it. It stays
-// on the row the block is on, so no empty rows are left above the entry.
+// The block had to scroll the output for a while, and went back down with
+// empty rows above it. The entry goes right below the output as it ends, or
+// those rows would be part of the scrollback from then on.
+#[rstest::rstest]
+#[case::bottom(PromptAnchor::Bottom(0), ["o3", "o4", "", "", "", "> a"])]
+#[case::above_the_bottom(PromptAnchor::Bottom(1), ["o4", "", "", "", "> a", ""])]
+#[case::a_row(PromptAnchor::Row(4), ["o3", "o4", "", "", "> a", ""])]
+fn an_entry_ends_right_below_the_output(#[case] anchor: PromptAnchor, #[case] typed: [&str; 6]) {
+    let mut session = Session::anchored(anchor, 20, 6, &["o1", "o2", "o3", "o4"]);
+    let prompt = FixedPrompt::new("> ", "");
+    session.paint(&prompt, "a\nb\nc\nd", "");
+    session.paint(&prompt, "a", "");
+    assert_eq!(session.screen.rows(), typed);
+
+    session.painter.end_the_entry_below_the_output();
+    session.paint(&prompt, "a", "");
+    session.leave();
+    session.host_output(b"out\r\n");
+
+    assert_eq!(session.history(), ["o1", "o2", "o3", "o4", "> a", "out"]);
+}
+
+// An editor that had the screen gives it back as it was, and the rows above
+// the prompt are still empty. One that printed leaves the cursor elsewhere, or
+// on column 0, and then nothing above the prompt is taken for empty.
+#[rstest::rstest]
+#[case::nothing_printed("a", "", &["o1", "o2", "o3", "> a"])]
+#[case::printed("a", "\r\np1\r\np2\r\n", &["o1", "o2", "o3", "", "", "> a", "p1", "p2", "> a"])]
+#[case::printed_and_back_on_the_same_cell(
+    "a\n",
+    "\r\np1\r\np2\r\np3\r\np4\r\n",
+    &["o1", "o2", "o3", "", "> a", "", "p1", "p2", "p3", "> a", ""]
+)]
+fn a_host_command_keeps_the_empty_rows_only_if_it_printed_nothing(
+    #[case] buffer: &str,
+    #[case] printed: &str,
+    #[case] history: &[&str],
+) {
+    let mut session = Session::anchored(PromptAnchor::Bottom(0), 20, 6, &["o1", "o2", "o3"]);
+    let prompt = FixedPrompt::new("> ", "");
+    session.paint(&prompt, buffer, "");
+
+    let state = session.painter.state_before_suspension();
+    session.host_output(printed.as_bytes());
+    let size = session.painter.terminal_size;
+    session
+        .painter
+        .initialize_prompt_position_with_size(size, Some(&state))
+        .expect("initialize_prompt_position failed");
+    session.screen.sync(session.painter.stdout.captured());
+    session.painter.end_the_entry_below_the_output();
+    session.paint(&prompt, buffer, "");
+    session.leave();
+
+    let mut expected = history.to_vec();
+    while expected.last() == Some(&"") {
+        expected.pop();
+    }
+    assert_eq!(session.history(), expected);
+}
+
+// The block has to scroll the output to grow, with free rows below it that
+// it does not take.
 #[test]
-fn the_paint_that_ends_an_entry_under_the_bottom_anchor_stays_on_its_row() {
-    let mut session = Session::anchored(PromptAnchor::Bottom, 20, 6, &["o1"]);
+fn a_block_above_the_bottom_grows_by_scrolling_the_output() {
+    let mut session = Session::anchored(PromptAnchor::Bottom(2), 20, 6, &["o1", "o2", "o3"]);
+    let prompt = FixedPrompt::new("> ", "");
+    session.paint(&prompt, "a", "");
+    assert_eq!(session.screen.rows(), ["o1", "o2", "o3", "> a", "", ""]);
+
+    session.paint(&prompt, "a\nb", "");
+    assert_eq!(session.screen.rows(), ["o2", "o3", "> a", "b", "", ""]);
+
+    session.paint(&prompt, "a\nb\nc", "");
+    assert_eq!(session.screen.rows(), ["o3", "> a", "b", "c", "", ""]);
+    assert_eq!(session.screen.scrollback_rows(), ["o1", "o2"]);
+}
+
+// A menu takes the rows left free below the block, and only what it needs on
+// top of them from the rows above.
+#[test]
+fn a_menu_fills_the_rows_below_the_anchor_first() {
+    let mut session = Session::anchored(PromptAnchor::Bottom(2), 20, 8, &["o1"]);
+    let prompt = FixedPrompt::new("> ", "");
+    let menu = |text| ReedlineMenu::EngineCompleter(Box::new(super::tests::TestMenu::new(text)));
+
+    session.paint_with(&prompt, "pwd", "", "", Some(&menu("m1\r\nm2")));
+    assert_eq!(session.screen.rows()[5..], ["> pwd", "m1", "m2"]);
+
+    session.paint_with(&prompt, "pwd", "", "", Some(&menu("m1\r\nm2\r\nm3")));
+    assert_eq!(session.screen.rows()[4..], ["> pwd", "m1", "m2", "m3"]);
+
+    session.paint_with(&prompt, "pwd", "", "", None);
+    assert_eq!(session.screen.rows()[5..], ["> pwd", "", ""]);
+    assert_eq!(session.screen.scrolled(), 0);
+}
+
+// The paint that ends an entry is shorter than the ones before it, and leaves
+// no empty rows above the entry.
+#[test]
+fn the_paint_that_ends_an_entry_under_the_bottom_anchor_leaves_no_gap() {
+    let mut session = Session::anchored(PromptAnchor::Bottom(0), 20, 6, &["o1"]);
     let prompt = FixedPrompt::new("> ", "");
     session.paint_with(&prompt, "hi", "", "status", None);
     assert_eq!(session.screen.rows(), ["o1", "", "", "", "> hi", "status"]);
 
-    session.painter.end_the_entry_on_its_row();
+    session.painter.end_the_entry_below_the_output();
     session.paint(&prompt, "hi", "");
     session.leave();
 
-    assert_eq!(session.screen.rows(), ["o1", "", "", "", "> hi", ""]);
-    assert_eq!(session.screen.cursor(), (0, 5));
+    assert_eq!(session.screen.rows(), ["o1", "> hi", "", "", "", ""]);
+    assert_eq!(session.screen.cursor(), (0, 2));
     assert_eq!(session.screen.scrolled(), 0);
 }
 
@@ -4431,13 +4555,15 @@ impl Anchored {
     }
 
     /// `block` is on the row the anchor asks for, or as far above it as it
-    /// needs to fit, with nothing below it.
-    fn check_place(&self, block: &[String]) {
+    /// needs to fit, with nothing below it. Its last `menu` rows are a menu.
+    fn check_place(&self, block: &[String], menu: usize) {
         let last_start = self.height - block.len();
-        let start = match self.anchor {
-            PromptAnchor::Row(row) => usize::from(row).min(last_start),
-            _ => last_start,
+        let wanted = match self.anchor {
+            PromptAnchor::Row(row) => usize::from(row),
+            PromptAnchor::Bottom(free) => (last_start + menu).saturating_sub(free.into()),
+            PromptAnchor::Flow => unreachable!("only an anchored block has a place"),
         };
+        let start = wanted.min(last_start);
         let mut expected = block.to_vec();
         expected.resize(self.height - start, String::new());
         assert_eq!(
@@ -4457,7 +4583,9 @@ impl Anchored {
 #[case::middle(PromptAnchor::Row(4))]
 #[case::last_row(PromptAnchor::Row(8))]
 #[case::past_the_screen(PromptAnchor::Row(40))]
-#[case::bottom(PromptAnchor::Bottom)]
+#[case::bottom(PromptAnchor::Bottom(0))]
+#[case::above_the_bottom(PromptAnchor::Bottom(3))]
+#[case::above_the_top(PromptAnchor::Bottom(40))]
 fn an_anchor_only_moves_the_text_of_a_session(#[case] anchor: PromptAnchor) {
     const HEIGHT: usize = 9;
     let menu = ReedlineMenu::EngineCompleter(Box::new(super::tests::TestMenu::new("m1\r\nm2")));
@@ -4482,10 +4610,9 @@ fn an_anchor_only_moves_the_text_of_a_session(#[case] anchor: PromptAnchor) {
                 })
                 .collect()
         };
-        // An entry leaves empty rows above it only where the first prompts
-        // found the screen empty, or where its own block was taller before.
-        let mut may_be_empty = HEIGHT;
 
+        // The empty rows a terminal that got shorter sent to scrollback.
+        let mut sent_empty = 0;
         for entry in 0..8 {
             // The command before this prompt, whose last line may lack its
             // line break.
@@ -4498,7 +4625,6 @@ fn an_anchor_only_moves_the_text_of_a_session(#[case] anchor: PromptAnchor) {
                 session.new_prompt(anchor);
             });
 
-            let (mut tallest, mut last) = (0, 0);
             for paint in 0..=drawn(&mut seed, 5) {
                 // `read_line` paints before it asks for messages.
                 if paint > 0 && drawn(&mut seed, 4) == 0 {
@@ -4507,6 +4633,15 @@ fn an_anchor_only_moves_the_text_of_a_session(#[case] anchor: PromptAnchor) {
                     run.steps.push(format!("message {messages:?}"));
                     run.flow.commit(&messages);
                     run.held.commit(&messages);
+                }
+                // A message is followed by a paint before anything else. Wide
+                // enough that no row wraps, high enough for any block.
+                else if paint > 0 && drawn(&mut seed, 4) == 0 {
+                    let (width, height) = (12 + drawn(&mut seed, 9), HEIGHT + drawn(&mut seed, 5));
+                    run.height = height;
+                    run.steps.push(format!("resize {width}x{height}"));
+                    run.flow.resize(width as u16, height as u16);
+                    sent_empty += run.held.resize(width as u16, height as u16);
                 }
                 let mut block = entry_rows(entry, 1 + drawn(&mut seed, 5));
                 let buffer = block.join("\n");
@@ -4523,9 +4658,7 @@ fn an_anchor_only_moves_the_text_of_a_session(#[case] anchor: PromptAnchor) {
                 if menu.is_some() {
                     block.extend(["m1".into(), "m2".into()]);
                 }
-                run.check_place(&block);
-                last = block.len();
-                tallest = tallest.max(last);
+                run.check_place(&block, if menu.is_some() { 2 } else { 0 });
             }
 
             // Submitted with the cursor on any of its rows.
@@ -4534,17 +4667,17 @@ fn an_anchor_only_moves_the_text_of_a_session(#[case] anchor: PromptAnchor) {
             let before = rows[..=cursor].join("\n");
             let after: String = rows[cursor + 1..].iter().flat_map(|r| ["\n", r]).collect();
             run.both(format!("submit {before:?} {after:?}"), |session, _| {
-                session.painter.end_the_entry_on_its_row();
+                session.painter.end_the_entry_below_the_output();
                 session.paint(&prompt, &before, &after);
                 session.leave();
             });
-            may_be_empty += tallest - last;
-            let empty = run.held.history().iter().filter(|r| r.is_empty()).count();
+            // What is output by now has no empty rows, wherever the block was.
+            let history = run.held.history();
+            let empty = history.iter().filter(|row| row.is_empty()).count();
             assert!(
-                empty <= may_be_empty,
-                "{anchor:?}: {empty} empty rows, {may_be_empty} expected: {:#?}\n{:#?}",
-                run.steps,
-                run.held.history()
+                empty <= sent_empty,
+                "{anchor:?}: {:#?}\n{history:#?}",
+                run.steps
             );
         }
     }

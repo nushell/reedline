@@ -4,8 +4,9 @@
 //
 // Flags, in any order:
 //   --vi | --helix   the edit mode to start in (emacs without one)
-//   --anchor=<row>   hold the prompt to a screen row: `top`, `bottom` or a
-//                    row counted from 0 (below the output without one)
+//   --anchor=<row>   hold the prompt to a screen row: `top`, `bottom`, a row
+//                    counted from 0, or from the last one, which is -1 (below
+//                    the output without one)
 //
 // Type `help` at the prompt for the keys and for the commands that change the
 // prompt, the status line and the footer while the demo runs.
@@ -169,6 +170,18 @@ struct Options {
     anchor: PromptAnchor,
 }
 
+/// A row to start on counted from 0, or one to end on counted from the last
+/// one, which is -1.
+fn parse_row(row: &str) -> Option<PromptAnchor> {
+    match row.strip_prefix('-') {
+        Some(from_last) => {
+            let free = from_last.parse::<u16>().ok()?.checked_sub(1)?;
+            Some(PromptAnchor::Bottom(free))
+        }
+        None => row.parse().ok().map(PromptAnchor::Row),
+    }
+}
+
 /// Reads the flags in any order. Two mode flags or an unknown one is an error.
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut mode = None;
@@ -177,11 +190,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options, String> {
         if let Some(row) = arg.strip_prefix("--anchor=") {
             anchor = match row {
                 "top" => PromptAnchor::Row(0),
-                "bottom" => PromptAnchor::Bottom,
-                row => PromptAnchor::Row(
-                    row.parse()
-                        .map_err(|_| format!("`{row}` is no row to anchor the prompt to"))?,
-                ),
+                "bottom" => PromptAnchor::Bottom(0),
+                row => parse_row(row)
+                    .ok_or_else(|| format!("`{row}` is no row to anchor the prompt to"))?,
             };
             continue;
         }

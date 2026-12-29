@@ -554,13 +554,11 @@ impl Painter {
         // open, so that closing it scrolls nothing: the screen moves once,
         // when the menu opens, and by no more than the taller of the two
         // frames needs. One more layout, on a paint with a menu only.
-        let room_for = match slot {
-            Some(_) => {
-                let closed = lay_out_with(&marks, height, None).viewport(height);
-                visible.max(rows_in(&closed))
-            }
+        let without_menu = match slot {
+            Some(_) => rows_in(&lay_out_with(&marks, height, None).viewport(height)),
             None => visible,
         };
+        let room_for = visible.max(without_menu);
 
         // No synchronized update of its own, as in `repaint_buffer` (#1302).
         // One `print_external_message` left open is still ended below.
@@ -587,21 +585,20 @@ impl Painter {
         };
         // Where a block held to a row goes: see `PromptAnchor`. One drawn
         // from the cursor, as on a terminal that does not say where that
-        // is, stays in the flow.
+        // is, stays in the flow. The paint that ends an entry goes right
+        // below the output.
         let anchor_before = self.prompt_start_row.last_known_row();
         let ending_entry = std::mem::take(&mut self.ending_entry);
+        let floor = match self.empty_above.take() {
+            Some(rows) => anchor_before.saturating_sub(rows),
+            None => self.floor_of(anchor_before),
+        };
         let placement = self
             .prompt_anchor
-            .wanted_row(room_for.min(height), height)
-            .filter(|_| floating.is_none() && !ending_entry)
-            .map(|wanted| {
-                place_block(
-                    wanted,
-                    self.floor_of(anchor_before),
-                    room_for.min(height),
-                    height,
-                )
-            });
+            .wanted_row(without_menu.min(height), height)
+            .filter(|_| floating.is_none())
+            .map(|wanted| if ending_entry { floor } else { wanted })
+            .map(|wanted| place_block(wanted, floor, room_for.min(height), height));
         // A scroll takes the rows of the last paint up with it. A block
         // that lands anywhere else has moved over the screen, and the
         // prompt is on another row than the one marked: the full prompt
@@ -718,6 +715,13 @@ impl Painter {
                 // screen where it runs out of rows. That needs no count of
                 // the rows below, which is the anchor's, and scrolls by the
                 // same rows when the anchor is right.
+                // A block held above the last row leaves rows free below it.
+                // It is fed past those, down to the last row and from there
+                // by what the screen has to scroll.
+                Some(painted) if placement.is_some() && room.scroll > 0 => {
+                    let last = height.saturating_sub(painted.anchor) + room.scroll - 1;
+                    Some(self.feed_down_to(painted.cursor().row, last)?)
+                }
                 Some(painted) if rows > painted.room => {
                     Some(self.feed_down_to(painted.cursor().row, rows - 1)?)
                 }

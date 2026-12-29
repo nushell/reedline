@@ -3922,7 +3922,7 @@ impl Reedline {
     /// cursor at the end. What stays in the scrollback is this paint.
     fn paint_the_line_left_behind(&mut self, prompt: &dyn Prompt) -> io::Result<()> {
         self.hide_hints = true;
-        self.painter.end_the_entry_on_its_row();
+        self.painter.end_the_entry_below_the_output();
         // A buffer taller than the screen is shown down to its cursor's
         // row, and scrollback holds the rows above the screen. A cursor
         // moved up among them would leave them on the screen below their

@@ -212,4 +212,7 @@ def main [examples: path] {
     run-test "a prompt anchored to the bottom stays on the last row" {|dir|
         test anchor $dir $examples bottom {|height| $height - 1 }
     }
+    run-test "a prompt anchored above the bottom stays there" {|dir|
+        test anchor $dir $examples "-2" {|height| $height - 2 }
+    }
 }
