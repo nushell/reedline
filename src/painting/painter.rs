@@ -379,8 +379,9 @@ impl PainterSuspendedState {
     /// nushell/reedline#1130: a program that scrolled the terminal also returns
     /// inside the stored range. The recorded `cursor` tells the two apart, and
     /// nushell/reedline#1196 is what happens when it is not consulted. A cursor
-    /// that could not be recorded counts as moved: without a measurement there
-    /// is no ground to claim the screen is untouched.
+    /// that was not recorded counts as moved: without a measurement, or on the
+    /// cell where scrolled output ends too, there is no ground to claim the
+    /// screen is untouched.
     fn can_reuse_prompt_at(&self, (column, row): (u16, u16)) -> bool {
         let inside_range = self.previous_prompt_rows_range.contains(&row);
         let cursor_unmoved = Some((column, row)) == self.cursor;
@@ -1044,17 +1045,10 @@ impl Painter {
     /// Returns the state necessary before suspending the painter (to run a host command event).
     ///
     /// This state will be used to re-initialize the painter to re-use last prompt if possible.
-    pub(crate) fn state_before_suspension(&self) -> PainterSuspendedState {
+    pub(crate) fn state_before_suspension(&mut self) -> PainterSuspendedState {
         // One DSR round-trip per suspension is cheap next to whatever the host
         // is about to run, and it turns "might have scrolled" into a fact.
-        // A terminal that went silent is not asked, as everywhere else.
-        let cursor = if self.query_strikes.should_ask() {
-            cursor_position_for_term(&self.stdout, self.term_is_dumb)
-                .ok()
-                .flatten()
-        } else {
-            None
-        };
+        let cursor = self.measure_cursor_position().ok().flatten();
         // A prompt whose row was never asked for is that many rows above
         // the cursor just read.
         let start_row = match (self.prompt_start_row.rows_below_start(), cursor) {
@@ -1070,7 +1064,7 @@ impl Painter {
             was_flush_at_bottom: final_row >= last_row,
             // Output that scrolled the screen ends on column 0 of the last row
             // too, so finding the cursor there again proves nothing.
-            cursor: cursor.filter(|&(column, row)| column > 0 || row < last_row),
+            cursor: cursor.filter(|&(column, row)| (column, row) != (0, last_row)),
         }
     }
 
