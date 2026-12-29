@@ -10,20 +10,29 @@ pub(crate) fn is_whitespace_str(s: &str) -> bool {
 }
 
 pub(crate) fn get_first_token(string: &str) -> String {
+    let mut result = String::new();
+    let mut pending = String::new();
     let mut reached_content = false;
-    let result = string
-        .split_word_bounds()
-        .take_while(|word| match (is_whitespace_str(word), reached_content) {
-            (_, true) => false,
-            (true, false) => true,
-            (false, false) => {
-                reached_content = true;
-                true
+    for word in string.split_word_bounds() {
+        if is_whitespace_str(word) {
+            if reached_content {
+                break;
             }
-        })
-        .collect::<Vec<&str>>()
-        .join("")
-        .to_string();
+            result.push_str(word);
+        } else if word.chars().any(char::is_alphanumeric) {
+            // Word boundaries separate leading punctuation (the dashes of
+            // "-la" or "--amend") from the word it introduces, so keep both.
+            result.push_str(&pending);
+            result.push_str(word);
+            return result;
+        } else if reached_content {
+            pending.push_str(word);
+        } else {
+            reached_content = true;
+            // A token made only of punctuation keeps its first segment.
+            result.push_str(word);
+        }
+    }
     result
 }
 
@@ -66,5 +75,22 @@ pub trait Hinter: Send {
     /// can only be accepted with the cursor there.
     fn continues_text_before_cursor(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::get_first_token;
+    use rstest::rstest;
+
+    #[rstest]
+    #[case::short_flag(" -la", " -la")]
+    #[case::long_flag("--amend", "--amend")]
+    #[case::plain_word("commit", "commit")]
+    #[case::leading_whitespace(" commit", " commit")]
+    #[case::word_then_punctuation("tat).branch", "tat")]
+    #[case::punctuation_only(") | lines", ")")]
+    fn first_token_of_the_hint(#[case] hint: &str, #[case] token: &str) {
+        assert_eq!(get_first_token(hint), token);
     }
 }
