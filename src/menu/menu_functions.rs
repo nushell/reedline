@@ -58,7 +58,9 @@ pub fn completer_input(
         InputMode::CursorPrefix => {
             // TODO previously, all but the list menu replaced newlines with spaces here
             // The completers should be adapted to account for this, and tests need to be added
-            (buffer[..insertion_point].to_owned(), insertion_point)
+            // Floored: a menu outside reedline passes its own insertion point.
+            let end = buffer.floor_char_boundary(insertion_point);
+            (buffer[..end].to_owned(), end)
         }
         InputMode::Diff => {
             if let Some(old_string) = prev_input {
@@ -1812,5 +1814,19 @@ mod tests {
         let escaped = escape_suggestions(vec![suggestion].into());
         assert_eq!(escaped[0].display_value(), "^G\u{301}b");
         assert_eq!(escaped[0].match_indices, Some(vec![2]));
+    }
+
+    #[rstest]
+    #[case::inside_a_character(2, "a", 1)]
+    #[case::past_the_end(9, "aé", 3)]
+    fn cursor_prefix_ends_on_a_character(
+        #[case] insertion_point: usize,
+        #[case] input: &str,
+        #[case] end: usize,
+    ) {
+        assert_eq!(
+            completer_input("aé", insertion_point, None, InputMode::CursorPrefix),
+            (input.to_string(), end)
+        );
     }
 }

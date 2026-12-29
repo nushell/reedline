@@ -904,4 +904,76 @@ mod tests {
             assert_eq!(values, [source]);
         }
     }
+
+    fn row(value: impl Into<String>) -> Suggestion {
+        Suggestion {
+            value: value.into(),
+            description: Some("about it".into()),
+            ..Default::default()
+        }
+    }
+
+    fn bare_rows(count: usize) -> Vec<Suggestion> {
+        let row = Suggestion {
+            value: "ab".into(),
+            ..Default::default()
+        };
+        vec![row; count]
+    }
+
+    /// Rows and settings come from the host, and columns and rows are counted
+    /// in `u16`: none of them may overflow the layout, at any terminal size.
+    #[rstest]
+    #[case::columnar_padding(ColumnarMenu::default().with_column_padding(usize::MAX), bare_rows(2))]
+    #[case::description_padding(DescriptionMenu::default().with_column_padding(usize::MAX), bare_rows(2))]
+    #[case::description_width(DescriptionMenu::default().with_column_width(Some(65_536)), bare_rows(2))]
+    #[case::description_rows(DescriptionMenu::default().with_description_rows(usize::MAX), bare_rows(2))]
+    #[case::description_selection_rows(DescriptionMenu::default().with_selection_rows(u16::MAX), bare_rows(2))]
+    #[case::description_long_value(DescriptionMenu::default(), vec![row("x".repeat(65_540)), row("y")])]
+    #[case::description_many_rows(DescriptionMenu::default().with_columns(7), bare_rows(65_535))]
+    #[case::ide_long_value(IdeMenu::default().with_default_border(), vec![row("x".repeat(65_535))])]
+    #[case::ide_many_rows(IdeMenu::default().with_default_border(), bare_rows(65_535))]
+    #[case::ide_padding(IdeMenu::default().with_padding(u16::MAX), bare_rows(2))]
+    #[case::ide_cursor_offset(IdeMenu::default().with_cursor_offset(i16::MAX), bare_rows(2))]
+    #[case::ide_min_width(IdeMenu::default().with_min_completion_width(u16::MAX), vec![row("a")])]
+    #[case::list_entry_lines(ListMenu::default().with_max_entry_lines(u16::MAX), bare_rows(2))]
+    #[case::list_page_size(ListMenu::default().with_page_size(usize::MAX), bare_rows(40))]
+    #[case::list_long_value(ListMenu::default(), vec![row("x".repeat(70_000)), row("y")])]
+    fn no_row_or_setting_overflows_a_menu(
+        #[case] mut menu: impl Menu,
+        #[case] rows: Vec<Suggestion>,
+    ) {
+        struct Rows(crate::Suggestions);
+        impl Completer for Rows {
+            fn complete(&mut self, _line: &str, _pos: usize) -> crate::CompletionResult {
+                crate::CompletionResult::fresh(self.0.clone())
+            }
+        }
+
+        let mut completer = Rows(rows.into());
+        let mut editor = Editor::default();
+        let mut painter = Painter::new(crate::painting::W::sink());
+        menu.menu_event(MenuEvent::Activate(false));
+        for (width, height) in [(80, 24), (6, 24), (4, 24), (2, 3), (1, 1), (0, 0), (80, 24)] {
+            painter.handle_resize(width, height);
+            menu.set_cursor_pos((width.min(1), 0));
+            for event in [
+                None,
+                Some(MenuEvent::PreviousElement),
+                Some(MenuEvent::NextElement),
+                Some(MenuEvent::NextPage),
+                Some(MenuEvent::NextPage),
+            ] {
+                if let Some(event) = event {
+                    menu.menu_event(event);
+                }
+                menu.update_working_details(&mut editor, &mut completer, &painter);
+                menu.menu_required_lines(width);
+                menu.min_rows();
+                menu.menu_string(height, true);
+                menu.menu_string(height, false);
+                menu.selection_at(width, height, width, height);
+            }
+        }
+    }
 }
