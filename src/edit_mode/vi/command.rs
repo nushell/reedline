@@ -184,7 +184,7 @@ pub(super) enum Command {
 }
 
 impl Command {
-    pub fn whole_line_char(&self) -> Option<char> {
+    pub(super) fn whole_line_char(&self) -> Option<char> {
         match self {
             Command::Delete => Some('d'),
             Command::Change => Some('c'),
@@ -193,11 +193,11 @@ impl Command {
         }
     }
 
-    pub fn requires_motion(&self) -> bool {
+    pub(super) fn requires_motion(&self) -> bool {
         matches!(self, Command::Delete | Command::Change | Command::Yank)
     }
 
-    pub fn to_reedline(&self, vi_state: &mut Vi) -> Vec<ReedlineOption> {
+    pub(super) fn to_reedline(&self, vi_state: &mut Vi) -> Vec<ReedlineOption> {
         match self {
             Self::EnterViInsert => vec![ReedlineOption::Event(ReedlineEvent::Repaint)],
             Self::EnterViAppend => vec![ReedlineOption::Edit(EditCommand::MoveRight {
@@ -297,7 +297,7 @@ impl Command {
         }
     }
 
-    pub fn to_reedline_with_motion(
+    pub(super) fn to_reedline_with_motion(
         &self,
         motion: &Motion,
         vi_state: &mut Vi,

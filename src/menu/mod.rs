@@ -187,6 +187,13 @@ pub trait Menu: Send {
     /// Resets the menu's selection back to its initial position.
     fn reset_position(&mut self);
 
+    /// Whether to draw the selected entry as selected. The engine hides it
+    /// while a menu built [`with_preselect(false)`](MenuBuilder::with_preselect)
+    /// has no entry chosen. A menu that ignores this always draws it, so one
+    /// built `with_preselect(false)` has to honor it, or it shows an entry as
+    /// selected that Enter does not take.
+    fn set_selection_shown(&mut self, _shown: bool) {}
+
     /// Handles a menu event that reloads the menu's contents
     fn reload(&mut self, updated: bool, editor: &mut Editor, completer: &mut dyn Completer) {
         self.reset_position();
@@ -263,12 +270,6 @@ pub trait Menu: Send {
     /// `use_ansi_coloring` is what `menu_string` is called with, for a
     /// menu that draws something more without color, as a selection marker
     /// beside its entries.
-    ///
-    /// Only the frame painter
-    /// ([`Reedline::with_frame_painter`](crate::Reedline::with_frame_painter))
-    /// asks. The streaming painter prints every menu on rows of its own,
-    /// and an anchored menu is drawn there as before, the columns outside
-    /// its rectangle blank.
     fn placement(&self, _use_ansi_coloring: bool) -> MenuPlacement {
         MenuPlacement::Block
     }
@@ -311,6 +312,12 @@ pub struct MenuSettings {
     /// at the end of the word it was opened for. `None` keeps it open for the
     /// rest of the line.
     word_chars: Option<String>,
+    /// Whether the first entry counts as chosen when the menu opens. Without
+    /// it, Enter submits the line until the user moves to an entry.
+    preselect: bool,
+    /// Whether the selected entry is drawn as selected right now. Kept by the
+    /// engine through [`Menu::set_selection_shown`], not configured.
+    pub(crate) selection_shown: bool,
 }
 
 impl Default for MenuSettings {
@@ -323,6 +330,8 @@ impl Default for MenuSettings {
             input_mode: None,
             output_mode: None,
             word_chars: None,
+            preselect: true,
+            selection_shown: true,
         }
     }
 }
@@ -378,6 +387,20 @@ impl MenuSettings {
     pub fn with_word_chars(mut self, word_chars: impl Into<String>) -> Self {
         self.word_chars = Some(word_chars.into());
         self
+    }
+
+    /// Whether the first entry counts as chosen when the menu opens. See
+    /// [`MenuBuilder::with_preselect`].
+    #[must_use]
+    pub fn with_preselect(mut self, preselect: bool) -> Self {
+        self.preselect = preselect;
+        self
+    }
+
+    /// Whether the first entry counts as chosen when the menu opens. True
+    /// unless set otherwise.
+    pub fn preselects(&self) -> bool {
+        self.preselect
     }
 
     /// Whether `c` ends the word this menu was opened for. Always false when
@@ -521,6 +544,28 @@ pub trait MenuBuilder: Menu + Sized {
     #[must_use]
     fn with_word_chars(mut self, word_chars: impl Into<String>) -> Self {
         self.settings_mut().word_chars = Some(word_chars.into());
+        self
+    }
+
+    /// Whether the first entry counts as chosen when the menu opens, as it
+    /// does by default.
+    ///
+    /// With `false` nothing is chosen until the user moves to an entry or
+    /// clicks one: the first [`MenuNext`](crate::ReedlineEvent::MenuNext),
+    /// [`MenuDown`](crate::ReedlineEvent::MenuDown) or
+    /// [`MenuRight`](crate::ReedlineEvent::MenuRight) chooses the first one,
+    /// typed text that refilters the menu clears the choice again, and until
+    /// then Enter submits the line as typed and closes the menu, instead of
+    /// accepting an entry the user never looked at. A lone suggestion that
+    /// quick completions accept is still accepted. A menu filtering on whole
+    /// command lines, such as a history menu, wants the default.
+    ///
+    /// The engine cannot tell whether a menu acted on a move, so one the menu
+    /// ignores chooses the first entry as well. A menu of your own has to
+    /// implement [`Menu::set_selection_shown`] to go with this.
+    #[must_use]
+    fn with_preselect(mut self, preselect: bool) -> Self {
+        self.settings_mut().preselect = preselect;
         self
     }
 }
@@ -691,6 +736,10 @@ impl Menu for ReedlineMenu {
 
     fn reset_position(&mut self) {
         self.as_mut().reset_position();
+    }
+
+    fn set_selection_shown(&mut self, shown: bool) {
+        self.as_mut().set_selection_shown(shown);
     }
 
     fn update_working_details(

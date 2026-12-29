@@ -1,8 +1,3 @@
-// The derives on `EditCommand` (strum's `From` impls in particular) are sibling
-// items, so only a module-level allow reaches them while the deprecated
-// `MoveWordRightEnd` is still defined here.
-#![allow(deprecated)]
-
 use crate::core_editor::EditCommandStatus;
 use crate::PromptEditMode;
 use crossterm::event::{Event, KeyEvent, KeyEventKind};
@@ -112,6 +107,9 @@ pub enum TextObjectType {
         /// right character of the pair
         right: char,
     },
+    /// The innermost bracket or quote pair around the cursor, whichever kind
+    /// it is (helix's `m` object)
+    AnyPair,
 }
 
 impl TextObjectType {
@@ -135,13 +133,23 @@ impl TextObjectType {
         }
     }
 
+    /// Whether the object is delimited by a pair of characters, known or
+    /// found in the buffer, as opposed to a word
+    pub(crate) fn is_pair(self) -> bool {
+        match self {
+            Self::Word | Self::BigWord => false,
+            Self::Brackets(_) | Self::Quotes(_) | Self::Pair { .. } | Self::AnyPair => true,
+        }
+    }
+
     /// Returns the pair of character if any is associated
     pub fn to_chars(self) -> Option<(char, char)> {
         match self {
             Self::Word
             | Self::BigWord
             | Self::Brackets(TextObjectBracket::All)
-            | Self::Quotes(TextObjectQuote::All) => None,
+            | Self::Quotes(TextObjectQuote::All)
+            | Self::AnyPair => None,
             Self::Brackets(TextObjectBracket::Parenthesis) => Some(('(', ')')),
             Self::Brackets(TextObjectBracket::SquareBracket) => Some(('[', ']')),
             Self::Brackets(TextObjectBracket::CurlyBracket) => Some(('{', '}')),
@@ -294,6 +302,10 @@ pub enum MotionTarget {
     /// A byte position, clamped into the buffer — measured from the buffer
     /// start, not a displacement from the cursor.
     Position(usize),
+    /// The bracket that pairs with the one under the cursor, counting nesting
+    /// (helix `mm`). Off a bracket, or on one without its partner, the motion
+    /// stays put.
+    MatchingBracket,
 }
 
 impl MotionTarget {
@@ -331,6 +343,7 @@ impl MotionTarget {
             // cursor, so callers resolve first and compare after.
             MotionTarget::Position(_) => None,
             MotionTarget::LineStartNonBlank => None,
+            MotionTarget::MatchingBracket => None,
         }
     }
 }
@@ -430,19 +443,6 @@ pub enum EditCommand {
 
     /// Move one WORD to the right, stop at start of WORD
     MoveBigWordRightStart {
-        /// Select the text between the current cursor position and destination
-        select: bool,
-    },
-
-    /// Move one word to the right, stop at end of word
-    ///
-    /// The same move as [`EditCommand::MoveWordRight`], which lands where the
-    /// active caret shows a word's end.
-    #[deprecated(
-        since = "0.53.0",
-        note = "use `EditCommand::MoveWordRight`, the same move"
-    )]
-    MoveWordRightEnd {
         /// Select the text between the current cursor position and destination
         select: bool,
     },
@@ -993,7 +993,6 @@ impl EditCommand {
             | EditCommand::MoveWordRight { select, .. }
             | EditCommand::MoveWordRightStart { select, .. }
             | EditCommand::MoveBigWordRightStart { select, .. }
-            | EditCommand::MoveWordRightEnd { select, .. }
             | EditCommand::MoveBigWordRightEnd { select, .. }
             | EditCommand::MoveRightUntil { select, .. }
             | EditCommand::MoveRightBefore { select, .. }
@@ -1310,7 +1309,40 @@ pub enum ReedlineEvent {
     /// active one has nothing to accept, so it composes: `UntilFound` falls through to
     /// the next event, and `Multiple` can follow it with an edit, e.g. a space that
     /// accepts the completion and keeps typing.
+    ///
+    /// # Example
+    ///
+    /// With a completion menu configured, this Emacs binding makes an unmodified
+    /// `/` accept the highlighted item when possible, or insert a slash otherwise.
+    ///
+    /// ```
+    /// use reedline::{
+    ///     default_emacs_keybindings, EditCommand, Emacs, KeyCode, KeyModifiers, Reedline,
+    ///     ReedlineEvent,
+    /// };
+    ///
+    /// let mut keybindings = default_emacs_keybindings();
+    /// keybindings.add_binding(
+    ///     KeyModifiers::NONE,
+    ///     KeyCode::Char('/'),
+    ///     ReedlineEvent::UntilFound(vec![
+    ///         ReedlineEvent::MenuAccept,
+    ///         ReedlineEvent::Edit(vec![EditCommand::InsertChar('/')]),
+    ///     ]),
+    /// );
+    /// let _editor = Reedline::create().with_edit_mode(Box::new(Emacs::new(keybindings)));
+    /// ```
     MenuAccept,
+
+    /// Close the active menu without leaving the edit mode, as `Esc` does in vi
+    /// insert mode on top of switching to normal mode (zsh's `send-break`).
+    ///
+    /// When the menu put text in the line, a common prefix spliced in as it
+    /// opened, and the line is still as the menu left it, the line goes back to
+    /// what it was before the menu opened. Text typed while the menu was open
+    /// is kept. Inapplicable when no menu is active, so `UntilFound` falls
+    /// through to the next event.
+    MenuCancel,
 
     /// Next element in the menu
     MenuNext,

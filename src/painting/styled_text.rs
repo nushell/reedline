@@ -104,7 +104,10 @@ impl StyledText {
                     semantic_markers,
                 ));
             } else if pair.1.len() + current_idx > insertion_point {
-                let offset = insertion_point - current_idx;
+                // `insertion_point` is a public byte offset and can land inside
+                // a multi-byte character or a combining sequence. Snap it to
+                // the start of the containing grapheme, as `style_range` does.
+                let offset = ensure_grapheme_boundary_prev(&pair.1, insertion_point - current_idx);
 
                 let left_side = pair.1[..offset].to_string();
                 let right_side = pair.1[offset..].to_string();
@@ -172,7 +175,9 @@ impl StyledText {
             } else if end <= insertion_point {
                 before.push(span(style, text));
             } else {
-                let (left, right) = text.split_at(insertion_point - start);
+                // Split where `render_around_insertion_point` splits it.
+                let offset = ensure_grapheme_boundary_prev(text, insertion_point - start);
+                let (left, right) = text.split_at(offset);
                 before.push(span(style, left));
                 after.push(span(style, right));
             }
@@ -214,7 +219,7 @@ fn shows_on_a_blank_cell(style: &Style) -> bool {
 /// (`\n` + `A;k=s` + indicator + `B`).
 ///
 /// `reflowed` takes [`SemanticPromptMarkers::reflowed_prompt_start`] as the
-/// `A`, for text the frame painter draws.
+/// `A`, for text the painter draws.
 fn format_continuation(
     multiline_prompt: &str,
     semantic_markers: Option<&dyn SemanticPromptMarkers>,
@@ -243,14 +248,13 @@ fn format_continuation(
 /// at the newline, so it is drawn like the hint and marks those rows as not
 /// typed yet, rather than in the prompt's multiline color.
 ///
-/// `reflowed` is set when the frame painter draws the hint, see
+/// A marked indicator gets the reflowed prompt start, see
 /// [`SemanticPromptMarkers::reflowed_prompt_start`].
 pub(crate) fn continue_hint_lines(
     hint: String,
     prompt: &dyn Prompt,
     use_ansi_coloring: bool,
     semantic_markers: Option<&dyn SemanticPromptMarkers>,
-    reflowed: bool,
 ) -> String {
     if !hint.contains('\n') {
         return hint;
@@ -261,7 +265,7 @@ pub(crate) fn continue_hint_lines(
     let continuation = format_continuation(
         &strip_ansi(&prompt.render_prompt_multiline_indicator()),
         semantic_markers,
-        reflowed,
+        true,
     );
     // Without coloring the buffer drops its markers too, see
     // `render_around_insertion_point`.
@@ -458,6 +462,35 @@ mod test {
         styled.style_range(from, to, after_style);
         // Whatever the split policy, the text itself must survive intact.
         assert_eq!(styled.raw_string(), text);
+    }
+
+    /// `insertion_point` is a byte offset from a caller of the public API; one
+    /// derived from chars or graphemes can land inside a multi-byte character.
+    /// Both paint paths must split without panicking or losing text.
+    #[rstest]
+    #[case::inside_a_char("é", 1)]
+    #[case::inside_a_combining_sequence("e\u{301}x", 1)]
+    fn insertion_point_inside_a_multibyte_char_does_not_panic(
+        #[case] text: &str,
+        #[case] insertion_point: usize,
+    ) {
+        let mut styled = StyledText::new();
+        styled.push((Style::new(), text.into()));
+        let (left, right) = styled.render_around_insertion_point(
+            insertion_point,
+            &crate::DefaultPrompt::default(),
+            false,
+            None,
+        );
+        assert_eq!(format!("{}{}", strip_ansi(&left), strip_ansi(&right)), text);
+
+        let (before, after) = styled.render_buffer_around(insertion_point, false);
+        let joined: String = before
+            .iter()
+            .chain(&after)
+            .map(|span| span.text.as_str())
+            .collect();
+        assert_eq!(joined, text);
     }
 
     #[test]
@@ -776,7 +809,6 @@ mod test {
                 &DefaultPrompt::default(),
                 false,
                 None,
-                false,
             );
             assert_eq!(hint, "\n:::   foo: S,\n::: }");
         }
@@ -785,7 +817,7 @@ mod test {
         fn a_single_line_hint_is_left_alone() {
             let hint = "\x1b[2mfoo\x1b[0m";
             assert_eq!(
-                continue_hint_lines(hint.into(), &DefaultPrompt::default(), true, None, false),
+                continue_hint_lines(hint.into(), &DefaultPrompt::default(), true, None),
                 hint
             );
         }
@@ -797,7 +829,6 @@ mod test {
                 &DefaultPrompt::default(),
                 true,
                 None,
-                false,
             );
             assert_eq!(hint, "\x1b[2;37mab\n::: cd\x1b[0m");
         }
@@ -832,13 +863,8 @@ mod test {
 
         #[test]
         fn a_styled_indicator_does_not_end_the_hint_style() {
-            let hint = continue_hint_lines(
-                "\x1b[2mab\ncd\x1b[0m".into(),
-                &StyledIndicator,
-                true,
-                None,
-                false,
-            );
+            let hint =
+                continue_hint_lines("\x1b[2mab\ncd\x1b[0m".into(), &StyledIndicator, true, None);
             assert_eq!(hint, "\x1b[2mab\n::: cd\x1b[0m");
         }
     }

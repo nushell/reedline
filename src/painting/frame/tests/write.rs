@@ -48,6 +48,7 @@ fn prompt_input<'a>(before: &'a str, after: &'a str, width: u16) -> LayoutInput<
         footer: "",
         prompt_right: "",
         right_prompt_on_last_line: false,
+        right_margin: 0,
         marks: None,
         menu: None,
         width,
@@ -239,7 +240,7 @@ fn run(prefix: &str, text: &str) -> Span {
 fn a_plain_row_is_written_without_any_style() {
     assert_eq!(
         written(&frame("ab", "", 10), 10),
-        "\x1b[1;1H\x1b[J> ab\x1b[1;5H"
+        "\x1b[1;1H\x1b[K\x1b[1;2H\x1b[J\x1b[1;1H> ab\x1b[1;5H"
     );
 }
 
@@ -264,7 +265,7 @@ fn a_row_is_written_in_the_styles_of_its_cells() {
     assert_eq!(
         written(&frame, 20),
         concat!(
-            "\x1b[1;1H\x1b[J",
+            "\x1b[1;1H\x1b[K\x1b[1;2H\x1b[J\x1b[1;1H",
             "\x1b[96m> ",
             "\x1b[0m\x1b[1ma",
             "\x1b[0m\x1b[31mあ^A",
@@ -284,7 +285,7 @@ fn a_style_is_ended_on_every_row_and_started_again_on_the_next() {
     assert_eq!(
         written(&frame, 4),
         concat!(
-            "\x1b[1;1H\x1b[J",
+            "\x1b[1;1H\x1b[K\x1b[1;2H\x1b[J\x1b[1;1H",
             "> \x1b[41mab\x1b[0m",
             "\x1b[41mc\x1b[2;2Hd\x1b[0m",
             "\x1b[2;3H"
@@ -320,7 +321,12 @@ fn the_terminal_wraps_onto_a_row_the_text_wrapped_onto() {
 fn a_row_the_text_wrapped_onto_is_written_from_a_move_after_its_first_cell() {
     assert_eq!(
         written(&lines("abcdefg", "", 4), 4),
-        concat!("\x1b[1;1H\x1b[J", "abcd", "e\x1b[2;2Hfg", "\x1b[2;4H")
+        concat!(
+            "\x1b[1;1H\x1b[K\x1b[1;2H\x1b[J\x1b[1;1H",
+            "abcd",
+            "e\x1b[2;2Hfg",
+            "\x1b[2;4H"
+        )
     );
 }
 
@@ -374,7 +380,7 @@ fn the_screen_is_cleared_from_the_first_column_before_any_row_is_written() {
     .unwrap();
     assert_eq!(
         String::from_utf8(out).unwrap(),
-        "\x1b[2;1H\x1b[Jab\x1b[3;1Hcd\x1b[3;3H"
+        "\x1b[2;1H\x1b[Jab\r\ncd\x1b[3;3H"
     );
 }
 
@@ -386,7 +392,12 @@ fn a_row_a_wide_grapheme_did_not_fit_on_is_a_line_of_its_own() {
     let frame = lines("abcあd", "", 4);
     assert_eq!(
         written(&frame, 4),
-        concat!("\x1b[1;1H\x1b[J", "abc", "\x1b[2;1Hあd", "\x1b[2;4H")
+        concat!(
+            "\x1b[1;1H\x1b[K\x1b[1;2H\x1b[J\x1b[1;1H",
+            "abc\r\n",
+            "あd",
+            "\x1b[2;4H"
+        )
     );
 }
 
@@ -413,9 +424,9 @@ fn a_row_ending_in_an_escape_that_is_no_style_is_not_wrapped_off() {
     assert_eq!(
         written(&frame, 4),
         concat!(
-            "\x1b[1;1H\x1b[J",
-            "abcd\x1b[?25h",
-            "\x1b[2;1Hef",
+            "\x1b[1;1H\x1b[K\x1b[1;2H\x1b[J\x1b[1;1H",
+            "abcd\x1b[?25h\r\n",
+            "ef",
             "\x1b[2;3H"
         )
     );
@@ -430,7 +441,7 @@ fn the_first_row_shown_starts_from_a_move() {
     write_frame(&frame, 1..3, ON_TOP, None, 4, 2, &mut out).unwrap();
     assert_eq!(
         String::from_utf8(out).unwrap(),
-        "\x1b[1;1H\x1b[Jefghi\x1b[2;2Hj\x1b[2;3H"
+        "\x1b[1;1H\x1b[K\x1b[1;2H\x1b[J\x1b[1;1Hefghi\x1b[2;2Hj\x1b[2;3H"
     );
 }
 
@@ -460,7 +471,7 @@ fn an_aside_is_written_in_its_own_style_between_two_parts_of_a_styled_row() {
     assert_eq!(
         written(&frame, 10),
         concat!(
-            "\x1b[1;1H\x1b[J",
+            "\x1b[1;1H\x1b[K\x1b[1;2H\x1b[J\x1b[1;1H",
             "\x1b[1m~ ",
             "\x1b[1;10H\x1b[0m\x1b[35mR\x1b[0m",
             "\x1b[1;3H\x1b[1mls\x1b[0m",
@@ -1051,4 +1062,14 @@ fn the_reflow_is_counted_by_the_lines_the_terminal_knows(
         rows_above_cursor_after_reflow(&frame, &(0..rows), rows, frame.cursor(), width, new_width),
         below
     );
+}
+
+/// A row that wrapped in the frame before and does not any more is ended by
+/// a line break, which is what makes ConPTY forget that it wrapped.
+#[test]
+fn a_row_that_stops_wrapping_ends_with_a_line_break() {
+    let before = lines("abcdef", "", 4);
+    let after = lines("ab\nef", "", 4);
+    let sent = written_over(&before, &after, 4);
+    assert!(sent.contains("ab\r\nef"), "{sent:?}");
 }

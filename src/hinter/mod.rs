@@ -5,11 +5,11 @@ pub use default::DefaultHinter;
 
 use unicode_segmentation::UnicodeSegmentation;
 
-pub fn is_whitespace_str(s: &str) -> bool {
+pub(crate) fn is_whitespace_str(s: &str) -> bool {
     s.chars().all(char::is_whitespace)
 }
 
-pub fn get_first_token(string: &str) -> String {
+pub(crate) fn get_first_token(string: &str) -> String {
     let mut reached_content = false;
     let result = string
         .split_word_bounds()

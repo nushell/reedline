@@ -1,0 +1,5 @@
+# The one test on the real OS clipboard. Windows lets a single process open the
+# clipboard at a time, so anything else reading it can make a run fail.
+[[profile.default.overrides]]
+filter = 'test(=core_editor::clip_buffer::tests::reads_back_system)'
+retries = { backoff = "fixed", count = 3, delay = "1s" }

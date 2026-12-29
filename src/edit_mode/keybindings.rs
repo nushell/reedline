@@ -87,7 +87,7 @@ impl Keybindings {
     }
 }
 
-pub fn edit_bind(command: EditCommand) -> ReedlineEvent {
+pub(super) fn edit_bind(command: EditCommand) -> ReedlineEvent {
     ReedlineEvent::Edit(vec![command])
 }
 
@@ -96,7 +96,7 @@ pub fn edit_bind(command: EditCommand) -> ReedlineEvent {
 /// `Ctrl-C`, `Ctrl-D`, `Ctrl-O`, `Ctrl-R`
 /// + `Esc`
 /// + `Ctrl-O` to open the external editor
-pub fn add_common_control_bindings(kb: &mut Keybindings) {
+pub(super) fn add_common_control_bindings(kb: &mut Keybindings) {
     use KeyCode as KC;
     use KeyModifiers as KM;
 
@@ -108,7 +108,7 @@ pub fn add_common_control_bindings(kb: &mut Keybindings) {
     kb.add_binding(KM::CONTROL, KC::Char('o'), ReedlineEvent::OpenEditor);
 }
 /// Add the arrow navigation and its `Ctrl` variants
-pub fn add_common_navigation_bindings(kb: &mut Keybindings) {
+pub(super) fn add_common_navigation_bindings(kb: &mut Keybindings) {
     use EditCommand as EC;
     use KeyCode as KC;
     use KeyModifiers as KM;
@@ -300,7 +300,7 @@ pub(crate) fn add_extending_navigation_bindings(
 /// Add basic functionality to edit
 ///
 /// `Delete`, `Backspace` and the basic variants do delete words
-pub fn add_common_edit_bindings(kb: &mut Keybindings) {
+pub(super) fn add_common_edit_bindings(kb: &mut Keybindings) {
     use EditCommand as EC;
     use KeyCode as KC;
     use KeyModifiers as KM;
@@ -334,7 +334,7 @@ pub fn add_common_edit_bindings(kb: &mut Keybindings) {
     kb.add_binding(KM::CONTROL, KC::Char('j'), ReedlineEvent::Enter);
 }
 
-pub fn add_common_selection_bindings(kb: &mut Keybindings) {
+pub(super) fn add_common_selection_bindings(kb: &mut Keybindings) {
     use EditCommand as EC;
     use KeyCode as KC;
     use KeyModifiers as KM;

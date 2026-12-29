@@ -34,10 +34,19 @@ pub(super) fn tty() -> Option<std::os::fd::OwnedFd> {
 
 #[cfg(unix)]
 impl TtyModeGuard {
-    pub fn save() -> Option<Self> {
+    pub(crate) fn save() -> Option<Self> {
         let tty = tty()?;
         let termios = rustix::termios::tcgetattr(&tty).ok()?;
         Some(Self { tty, termios })
+    }
+}
+
+#[cfg(unix)]
+impl TtyModeGuard {
+    /// The terminal whose mode this guard puts back.
+    pub(super) fn tty(&self) -> std::os::fd::BorrowedFd<'_> {
+        use std::os::fd::AsFd;
+        self.tty.as_fd()
     }
 }
 
@@ -56,11 +65,17 @@ pub(crate) struct TtyModeGuard {
     mode: u32,
 }
 
+/// The console input crossterm switches into raw mode
+#[cfg(windows)]
+pub(super) fn console() -> Option<crossterm_winapi::ConsoleMode> {
+    let handle = crossterm_winapi::Handle::current_in_handle().ok()?;
+    Some(crossterm_winapi::ConsoleMode::from(handle))
+}
+
 #[cfg(windows)]
 impl TtyModeGuard {
-    pub fn save() -> Option<Self> {
-        let handle = crossterm_winapi::Handle::current_in_handle().ok()?;
-        let console = crossterm_winapi::ConsoleMode::from(handle);
+    pub(crate) fn save() -> Option<Self> {
+        let console = console()?;
         let mode = console.mode().ok()?;
         Some(Self { console, mode })
     }

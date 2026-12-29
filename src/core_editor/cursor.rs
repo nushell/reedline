@@ -8,7 +8,7 @@ use crate::core_editor::graphemes::{next_grapheme_boundary, prev_grapheme_bounda
 // selection-aware motions (Vi visual / Helix) are wired through `Cursor`.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Direction {
+pub(crate) enum Direction {
     /// Head is at or after anchor.
     Forward,
     /// Head is before anchor.
@@ -104,7 +104,7 @@ fn flip_anchor(buf: &str, anchor: usize, old_head: usize, new_head: usize, block
 /// A "point" cursor (`anchor == head`) is the degenerate empty range and
 /// behaves like a plain insertion point. Wider cursors model selections.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Cursor {
+pub(crate) struct Cursor {
     /// The anchor of the cursor: the side that doesn't move when extending.
     anchor: usize,
     /// The head of the cursor: moved when extending or moving.
@@ -113,37 +113,37 @@ pub struct Cursor {
 
 impl Cursor {
     /// Construct a cursor with explicit anchor and head positions.
-    pub fn new(anchor: usize, head: usize) -> Self {
+    pub(crate) fn new(anchor: usize, head: usize) -> Self {
         Self { anchor, head }
     }
 
     /// A zero-width cursor at `head`.
-    pub fn point(head: usize) -> Self {
+    pub(crate) fn point(head: usize) -> Self {
         Self::new(head, head)
     }
 
     /// The anchor position.
-    pub fn anchor(&self) -> usize {
+    pub(crate) fn anchor(&self) -> usize {
         self.anchor
     }
 
     /// The head position. This is what most callers think of as "the cursor".
-    pub fn head(&self) -> usize {
+    pub(crate) fn head(&self) -> usize {
         self.head
     }
 
     /// Start of the range.
-    pub fn start(&self) -> usize {
+    pub(crate) fn start(&self) -> usize {
         self.anchor.min(self.head)
     }
 
     /// End of the range.
-    pub fn end(&self) -> usize {
+    pub(crate) fn end(&self) -> usize {
         self.anchor.max(self.head)
     }
 
     /// `true` when anchor and head are at the same position.
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.anchor == self.head
     }
 }
@@ -154,17 +154,17 @@ impl Cursor {
 #[allow(dead_code)]
 impl Cursor {
     /// `(start, end)` as a `Range<usize>`, for consumers that want it.
-    pub fn to_range(self) -> std::ops::Range<usize> {
+    pub(crate) fn to_range(self) -> std::ops::Range<usize> {
         self.start()..self.end()
     }
 
     /// Total byte length of the range.
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.end() - self.start()
     }
 
     /// `Forward` when `head >= anchor`, `Backward` otherwise.
-    pub fn direction(&self) -> Direction {
+    pub(crate) fn direction(&self) -> Direction {
         if self.head < self.anchor {
             Direction::Backward
         } else {
@@ -173,7 +173,7 @@ impl Cursor {
     }
 
     /// Swap anchor and head.
-    pub fn flip(self) -> Self {
+    pub(crate) fn flip(self) -> Self {
         Self {
             anchor: self.head,
             head: self.anchor,
@@ -181,7 +181,7 @@ impl Cursor {
     }
 
     /// Return the cursor if it already points in `direction`, otherwise flip it.
-    pub fn with_direction(self, direction: Direction) -> Self {
+    pub(crate) fn with_direction(self, direction: Direction) -> Self {
         if self.direction() == direction {
             self
         } else {
@@ -190,7 +190,7 @@ impl Cursor {
     }
 
     /// Move head to `new_head`, preserving anchor. Used for selecting motions.
-    pub fn move_head(self, new_head: usize) -> Self {
+    pub(crate) fn move_head(self, new_head: usize) -> Self {
         Self {
             anchor: self.anchor,
             head: new_head,
@@ -198,12 +198,12 @@ impl Cursor {
     }
 
     /// Collapse to a point at `head`. Used for non-selecting motions.
-    pub fn collapse_to(self, head: usize) -> Self {
+    pub(crate) fn collapse_to(self, head: usize) -> Self {
         Self::point(head)
     }
 
     /// Collapse to a point at the current head position.
-    pub fn collapse(self) -> Self {
+    pub(crate) fn collapse(self) -> Self {
         Self::point(self.head)
     }
 
@@ -212,7 +212,7 @@ impl Cursor {
     ///
     /// If the cursor is currently `Forward`, the anchor can only move left and
     /// the head can only move right. If `Backward`, the roles are inverted.
-    pub fn extend(self, from: usize, to: usize) -> Self {
+    pub(crate) fn extend(self, from: usize, to: usize) -> Self {
         debug_assert!(from <= to);
         if self.anchor <= self.head {
             Self {
@@ -228,12 +228,12 @@ impl Cursor {
     }
 
     /// `true` if `pos` lies inside the range (left-inclusive, right-exclusive).
-    pub fn contains(&self, pos: usize) -> bool {
+    pub(crate) fn contains(&self, pos: usize) -> bool {
         self.start() <= pos && pos < self.end()
     }
 
     /// The visible caret position
-    pub fn caret(&self, buf: &str) -> usize {
+    pub(crate) fn caret(&self, buf: &str) -> usize {
         if self.head > self.anchor {
             prev_grapheme_boundary(buf, self.head)
         } else {
@@ -255,7 +255,7 @@ impl Cursor {
     /// `target`'s grapheme is covered; a `Bar` (emacs / Between) cursor places the
     /// head exactly on `target`. It only affects the forward head — a backward
     /// range already covers `target` at its low end, and a collapse ignores it.
-    pub fn put_cursor(
+    pub(crate) fn put_cursor(
         self,
         buf: &str,
         target: usize,

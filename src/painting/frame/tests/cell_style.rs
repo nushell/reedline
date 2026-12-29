@@ -2,13 +2,13 @@
 //! [`Frame::style_map`]: where a style a part of the paint leaves open
 //! reaches into the next part, and where it does not.
 //!
-//! One style runs through the block in the order the streaming painter
-//! prints its parts: left prompt, indicator, buffer with its
-//! continuations, hint, status line, footer. Nothing but the text ends a
-//! style, so what the painter hands over decides: it ends the indicator,
-//! the continuation, the status line and the footer with a reset while
-//! coloring is on, and a highlighted run ends itself. The right prompt is
-//! laid out apart and has a style of its own.
+//! One style runs through the block in the order of its parts: left
+//! prompt, indicator, buffer with its continuations, hint, status line,
+//! footer. Nothing but the text ends a style, so what the painter hands
+//! over decides: it ends the indicator, the continuation, the status line
+//! and the footer with a reset while coloring is on, and a highlighted run
+//! ends itself. The right prompt is laid out apart and has a style of its
+//! own.
 
 use crate::painting::frame::grid::{Frame, Source};
 use crate::painting::frame::layout::{layout, BufferText, LayoutInput, Marks, Span};
@@ -30,6 +30,7 @@ fn colored<'a>(before: BufferText<'a>, after: BufferText<'a>) -> LayoutInput<'a>
         footer: "",
         prompt_right: "",
         right_prompt_on_last_line: false,
+        right_margin: 0,
         marks: None,
         menu: None,
         width: 20,
@@ -137,8 +138,7 @@ fn a_run_takes_every_sequence_of_its_prefix() {
     );
 }
 
-/// Nothing ends a style between the buffer and the hint, as nothing does
-/// in what the streaming painter prints.
+/// Nothing ends a style between the buffer and the hint.
 #[test]
 fn the_hint_starts_in_what_the_buffer_left_on() {
     let ended = layout(&LayoutInput {

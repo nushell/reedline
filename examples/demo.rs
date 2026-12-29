@@ -1,10 +1,9 @@
-// Show everything reedline can draw in one program, on either painter.
+// Show everything reedline can draw in one program.
 // cargo run --example demo
-// cargo run --example demo -- --vi --frame
+// cargo run --example demo -- --vi
 //
-// Flags, in any order:
+// Flags:
 //   --vi | --helix   the edit mode to start in (emacs without one)
-//   --frame          paint through the frame painter instead of the default
 //
 // Type `help` at the prompt for the keys and for the commands that change the
 // prompt, the status line and the footer while the demo runs.
@@ -165,19 +164,13 @@ enum StartMode {
 /// What the command line asked for.
 struct Options {
     mode: StartMode,
-    frame: bool,
 }
 
-/// Reads the flags in any order. Two mode flags or an unknown one is an error.
+/// Reads the flags. Two mode flags or an unknown one is an error.
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut mode = None;
-    let mut frame = false;
     for arg in args {
         let requested = match arg.as_str() {
-            "--frame" => {
-                frame = true;
-                continue;
-            }
             "--vi" => StartMode::Vi,
             "--helix" => StartMode::Helix,
             _ => return Err(format!("unknown argument `{arg}`")),
@@ -188,7 +181,6 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options, String> {
     }
     Ok(Options {
         mode: mode.unwrap_or(StartMode::Emacs),
-        frame,
     })
 }
 
@@ -388,7 +380,7 @@ fn main() -> reedline::Result<()> {
     let options = match parse_args(std::env::args().skip(1)) {
         Ok(options) => options,
         Err(message) => {
-            eprintln!("{message}\nusage: demo [--vi | --helix] [--frame]");
+            eprintln!("{message}\nusage: demo [--vi | --helix]");
             std::process::exit(2);
         }
     };
@@ -478,20 +470,14 @@ fn main() -> reedline::Result<()> {
     Ok(())
 }
 
-/// Says which painter and edit mode are active and how to drive the demo.
+/// Says which edit mode is active and how to drive the demo.
 fn print_banner(options: &Options) {
-    let painter = if options.frame {
-        "frame (--frame)"
-    } else {
-        "streaming (the default; --frame switches)"
-    };
     let mode = match options.mode {
         StartMode::Emacs => "emacs",
         StartMode::Vi => "vi (--vi)",
         StartMode::Helix => "helix (--helix)",
     };
     println!("reedline demo");
-    println!("  painter:   {painter}");
     println!("  edit mode: {mode}");
     print_table(KEYS);
     println!("Type `help` for the commands that change the prompt while it runs.");
@@ -551,8 +537,6 @@ fn create_editor(
         .collect();
 
     let line_editor = Reedline::create()
-        // Off unless asked for: without it the default painter draws.
-        .with_frame_painter(options.frame)
         .with_history_session_id(history_session_id)
         .with_history(history)
         .with_history_exclusion_prefix(Some(" ".to_string()))

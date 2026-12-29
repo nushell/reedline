@@ -18,6 +18,7 @@ fn input<'a>(before: &'a str, after: &'a str) -> LayoutInput<'a> {
         footer: "",
         prompt_right: "",
         right_prompt_on_last_line: false,
+        right_margin: 0,
         marks: None,
         menu: None,
         width: 10,
@@ -477,6 +478,23 @@ fn the_right_prompt_ends_on_the_margin_of_the_first_row() {
     assert_eq!(frame.cursor, Position { row: 0, col: 4 });
 }
 
+/// The columns of the margin stay free, and the buffer hides the right
+/// prompt that many columns earlier.
+#[rstest]
+#[case::no_margin(0, "0123456789abc", Some(15))]
+#[case::a_free_column(1, "0123456789ab", Some(14))]
+#[case::a_free_column_and_no_room(1, "0123456789abc", None)]
+#[case::room_for_nothing_else(15, "", None)]
+#[case::wider_than_the_screen(30, "", None)]
+fn the_right_prompt_keeps_its_margin_free(
+    #[case] margin: u16,
+    #[case] buffer: &str,
+    #[case] column: Option<u16>,
+) {
+    let frame = with_right(buffer, |input| input.right_margin = margin);
+    assert_eq!(frame.right_prompt().map(|right| right.at.col), column);
+}
+
 /// Under a prompt of several rows it is on the first unless the prompt
 /// asks for the last, which is the row the buffer starts on.
 #[rstest]
@@ -676,8 +694,7 @@ fn the_gap_before_the_right_prompt_is_past_the_end_of_the_row() {
     assert_eq!(hit(20), Some(Hit::After(Source::BufferEnd)));
 }
 
-// The semantic marks: cells of no width, each where the streaming painter
-// prints its marker.
+// The semantic marks: cells of no width, each where its marker is sent.
 
 /// Short stand-ins for the four markers, so a row's text shows which is
 /// where.

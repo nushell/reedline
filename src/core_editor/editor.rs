@@ -3,7 +3,9 @@ use super::{
 };
 #[cfg(feature = "system_clipboard")]
 use crate::core_editor::get_system_clipboard;
-use crate::core_editor::graphemes::{next_grapheme_boundary, prev_grapheme_boundary};
+use crate::core_editor::graphemes::{
+    ensure_grapheme_boundary_prev, next_grapheme_boundary, prev_grapheme_boundary,
+};
 use crate::core_editor::resolve::resolve_selection;
 use crate::core_editor::{commit, line, operator_span, resolve_motion, RestPolicy};
 use crate::enums::{
@@ -23,10 +25,23 @@ use std::ops::{DerefMut, Range};
 /// overflows.
 const MAX_PASTE_COUNT: usize = u16::MAX as usize;
 
-/// Stateful editor executing changes to the underlying [`LineBuffer`]
+/// The brackets, then the quotes. `AnyPair` searches all of them.
+const ANY_PAIRS: &[(char, char)] = &[
+    ('(', ')'),
+    ('[', ']'),
+    ('{', '}'),
+    ('<', '>'),
+    ('\'', '\''),
+    ('"', '"'),
+    ('`', '`'),
+];
+pub(super) const BRACKET_PAIRS: &[(char, char)] = ANY_PAIRS.split_at(4).0;
+const QUOTE_PAIRS: &[(char, char)] = ANY_PAIRS.split_at(4).1;
+
+/// The line being edited: its text, the cursor and any selection
 ///
-/// In comparison to the state-less [`LineBuffer`] the [`Editor`] keeps track of
-/// the undo/redo history and has facilities for cut/copy/yank/paste
+/// The [`Editor`] also keeps the undo/redo history and has facilities for
+/// cut/copy/yank/paste
 pub struct Editor {
     line_buffer: LineBuffer,
     cut_buffer: Box<dyn Clipboard>,
@@ -96,7 +111,7 @@ impl Default for Editor {
 
 impl Editor {
     /// Get the current [`LineBuffer`]
-    pub const fn line_buffer(&self) -> &LineBuffer {
+    pub(crate) const fn line_buffer(&self) -> &LineBuffer {
         &self.line_buffer
     }
 
@@ -147,9 +162,6 @@ impl Editor {
             EditCommand::MoveBigWordRightStart { select } => {
                 self.move_big_word_right_start(*select)
             }
-            // Deprecated alias: the same word-end target as `MoveWordRight` (#766).
-            #[allow(deprecated)]
-            EditCommand::MoveWordRightEnd { select } => self.move_word_right(*select),
             EditCommand::MoveBigWordRightEnd { select } => self.move_big_word_right_end(*select),
             EditCommand::Move(t) => {
                 let head = self.resolve_head(*t);
@@ -582,8 +594,9 @@ impl Editor {
     fn update_selection_anchor(&mut self, select: bool) {
         if select {
             if self.line_buffer.selection_anchor().is_none() {
+                let head = self.line_buffer.cursor().head();
                 self.line_buffer
-                    .set_selection_anchor(Some(self.insertion_point()));
+                    .set_cursor(Cursor::new(self.insertion_point(), head));
             }
         } else {
             self.clear_selection();
@@ -654,7 +667,14 @@ impl Editor {
     /// so selections get the inclusive anchor-flip.
     #[cfg(test)]
     fn move_to_position(&mut self, position: usize, select: bool) {
-        self.line_buffer.move_head(position, select);
+        // Extending from a point plants the anchor at the old head, which is
+        // what opens the selection.
+        let cursor = if select {
+            self.line_buffer.cursor().move_head(position)
+        } else {
+            Cursor::point(position)
+        };
+        self.line_buffer.set_cursor(cursor);
     }
 
     /// Resolve a motion target to the byte the caret should land on.
@@ -823,13 +843,13 @@ impl Editor {
         }
     }
 
-    /// Get the text of the current [`LineBuffer`]
+    /// Get the text of the buffer
     pub fn get_buffer(&self) -> &str {
         self.line_buffer.get_buffer()
     }
 
     /// Edit the [`LineBuffer`] in an undo-safe manner.
-    pub fn edit_buffer<F>(&mut self, func: F, undo_behavior: UndoBehavior)
+    pub(crate) fn edit_buffer<F>(&mut self, func: F, undo_behavior: UndoBehavior)
     where
         F: FnOnce(&mut LineBuffer),
     {
@@ -837,9 +857,9 @@ impl Editor {
         func(&mut self.line_buffer);
     }
 
-    /// Set the text of the current [`LineBuffer`] given the specified [`UndoBehavior`]
-    /// Insertion point update to the end of the buffer.
-    pub(crate) fn set_buffer(&mut self, buffer: String, undo_behavior: UndoBehavior) {
+    /// Replace the text of the buffer and put the cursor at its end, with the
+    /// given [`UndoBehavior`].
+    pub fn set_buffer(&mut self, buffer: String, undo_behavior: UndoBehavior) {
         self.line_buffer.set_buffer(buffer);
         // History navigation replaces the buffer outside the command path, so
         // normalize the cursor here too (e.g. Vi normal must not sit past the end).
@@ -847,7 +867,18 @@ impl Editor {
         self.update_undo_state(undo_behavior);
     }
 
-    pub(crate) fn insertion_point(&self) -> usize {
+    /// Move the cursor to the byte offset `offset`, dropping any selection.
+    ///
+    /// An offset past the end of the buffer or inside a grapheme moves back to
+    /// the nearest grapheme boundary, and the edit mode may adjust it further:
+    /// a block cursor never rests past the last grapheme of a line.
+    pub fn set_insertion_point(&mut self, offset: usize) {
+        let offset = ensure_grapheme_boundary_prev(self.line_buffer.get_buffer(), offset);
+        self.place(Cursor::point(offset));
+    }
+
+    /// The byte offset of the cursor in the buffer: where an insertion lands.
+    pub fn insertion_point(&self) -> usize {
         // The visible / edit position is policy-dependent: a `Between` (bar)
         // cursor sits at the head; a `Block` cursor sits at the caret (its left
         // edge). This is the one place that distinction lives — motions, edits
@@ -1898,6 +1929,13 @@ impl Editor {
         matching_pair_group: &[(char, char)],
         check_next: bool,
     ) -> Option<Range<usize>> {
+        let scoped = |pair_range: Range<usize>| match text_object_scope {
+            TextObjectScope::Inner => Some(pair_range),
+            TextObjectScope::Around => self.expand_range_to_include_pair(pair_range),
+        };
+        if let Some(selection) = self.selection_wider_than_the_caret() {
+            return self.pair_around_selection(selection, matching_pair_group, scoped);
+        }
         self.line_buffer
             .range_inside_current_pair_in_group(matching_pair_group)
             .or_else(|| {
@@ -1908,10 +1946,45 @@ impl Editor {
                     None
                 }
             })
-            .and_then(|pair_range| match text_object_scope {
-                TextObjectScope::Inner => Some(pair_range),
-                TextObjectScope::Around => self.expand_range_to_include_pair(pair_range),
-            })
+            .and_then(scoped)
+    }
+
+    /// The selection, when it covers more than the grapheme under a block
+    /// caret.
+    fn selection_wider_than_the_caret(&self) -> Option<Range<usize>> {
+        let cursor = self.line_buffer.cursor();
+        let caret = self.line_buffer.insertion_point();
+        let caret_block = caret..self.line_buffer.grapheme_right_index_from_pos(caret);
+        (!cursor.is_empty() && cursor.to_range() != caret_block).then(|| cursor.to_range())
+    }
+
+    /// The innermost pair, as `scoped` makes it, that holds more than
+    /// `selection`. A pair the selection already covers is stepped out of,
+    /// so that selecting a pair again grows the selection to the next one
+    /// around it, as helix and vim visual mode do.
+    fn pair_around_selection(
+        &self,
+        selection: Range<usize>,
+        matching_pair_group: &[(char, char)],
+        scoped: impl Fn(Range<usize>) -> Option<Range<usize>>,
+    ) -> Option<Range<usize>> {
+        let mut from = self.line_buffer.insertion_point();
+        while let Some(inside) = self
+            .line_buffer
+            .range_inside_pair_in_group_at(from, matching_pair_group)
+        {
+            let range = scoped(inside.clone())?;
+            if range.start <= selection.start && selection.end <= range.end && range != selection {
+                return Some(range);
+            }
+            // Past this pair's closing delimiter, inside the one around it.
+            let past = self.line_buffer.grapheme_right_index_from_pos(inside.end);
+            if past <= from {
+                return None;
+            }
+            from = past;
+        }
+        None
     }
 
     /// Returns `Some(Range<usize>)` for range inside brackets (`()`, `[]`, `{}`)
@@ -1930,7 +2003,6 @@ impl Editor {
         brackets_type: TextObjectBracket,
         check_next: bool,
     ) -> Option<Range<usize>> {
-        const BRACKET_PAIRS: &[(char, char)] = &[('(', ')'), ('[', ']'), ('{', '}'), ('<', '>')];
         let pairs = match brackets_type {
             TextObjectBracket::Parenthesis => &BRACKET_PAIRS[0..1],
             TextObjectBracket::SquareBracket => &BRACKET_PAIRS[1..2],
@@ -1958,7 +2030,6 @@ impl Editor {
         quote_type: TextObjectQuote,
         check_next: bool,
     ) -> Option<Range<usize>> {
-        const QUOTE_PAIRS: &[(char, char)] = &[('\'', '\''), ('"', '"'), ('`', '`')];
         let pairs = match quote_type {
             TextObjectQuote::SingleQuote => &QUOTE_PAIRS[0..1],
             TextObjectQuote::DoubleQuote => &QUOTE_PAIRS[1..2],
@@ -1986,7 +2057,33 @@ impl Editor {
                 &[(left, right)],
                 text_object.check_next,
             ),
+            TextObjectType::AnyPair => self.matching_pair_group_text_object_range(
+                text_object.scope,
+                ANY_PAIRS,
+                text_object.check_next,
+            ),
         }
+    }
+
+    /// The range inside the pair around the cursor and the byte lengths of its
+    /// two delimiters, or `None` for a word. The lengths come from the buffer,
+    /// since `AnyPair` and the `All` groups only know which pair they matched
+    /// once it is found.
+    fn surrounding_pair(
+        &self,
+        text_object: TextObjectType,
+    ) -> Option<(Range<usize>, usize, usize)> {
+        if !text_object.is_pair() {
+            return None;
+        }
+        let inner = self.text_object_range(TextObject {
+            scope: TextObjectScope::Inner,
+            object_type: text_object,
+            check_next: false,
+        })?;
+        let outer = self.expand_range_to_include_pair(inner.clone())?;
+        let (left_len, right_len) = (inner.start - outer.start, outer.end - inner.end);
+        Some((inner, left_len, right_len))
     }
 
     fn cut_text_object(&mut self, text_object: TextObject) {
@@ -2018,22 +2115,27 @@ impl Editor {
     }
 
     fn remove_text_object(&mut self, text_object: TextObjectType) {
-        let Some((left_len, right_len)) = text_object
-            .to_chars()
-            .map(|(l, r)| (l.len_utf8(), r.len_utf8()))
-        else {
-            return;
-        };
         let cursor = self.line_buffer.cursor();
-        self.line_buffer.set_cursor(Cursor::point(cursor.head()));
-        let Some(range) = self.text_object_range(TextObject {
-            scope: TextObjectScope::Inner,
-            object_type: text_object,
-            check_next: false,
-        }) else {
+        // Searched from the caret, as selecting the pair is: the head of a
+        // block caret is past the grapheme it covers.
+        self.line_buffer
+            .set_cursor(Cursor::point(self.line_buffer.insertion_point()));
+        let Some((range, left_len, right_len)) = self.surrounding_pair(text_object) else {
             self.line_buffer.set_cursor(cursor);
             return;
         };
+        self.remove_pair_at(cursor, range, left_len, right_len);
+    }
+
+    /// Deletes the delimiters around `range`, the inside of a pair, and keeps
+    /// `cursor` on the same text.
+    fn remove_pair_at(
+        &mut self,
+        cursor: Cursor,
+        range: Range<usize>,
+        left_len: usize,
+        right_len: usize,
+    ) {
         let range = range.start - left_len..range.end;
         self.line_buffer
             .clear_range(range.end..range.end + right_len);
@@ -2058,27 +2160,24 @@ impl Editor {
         self.place(new_cursor);
     }
     fn replace_text_object(&mut self, old: TextObjectType, new: TextObjectType) {
-        let Some((old_left_len, old_right_len)) =
-            old.to_chars().map(|(l, r)| (l.len_utf8(), r.len_utf8()))
-        else {
-            return;
-        };
         let Some((new_left_len, new_right_len)) =
             new.to_chars().map(|(l, r)| (l.len_utf8(), r.len_utf8()))
         else {
             return;
         };
         let cursor = self.line_buffer.cursor();
-        self.line_buffer.set_cursor(Cursor::point(cursor.head()));
-        let Some(range) = self.text_object_range(TextObject {
-            scope: TextObjectScope::Inner,
-            object_type: old,
-            check_next: false,
-        }) else {
+        self.line_buffer
+            .set_cursor(Cursor::point(self.line_buffer.insertion_point()));
+        let Some((range, old_left_len, old_right_len)) = self.surrounding_pair(old) else {
             self.line_buffer.set_cursor(cursor);
             return;
         };
-        self.remove_text_object(old);
+        self.remove_pair_at(
+            Cursor::point(cursor.head()),
+            range.clone(),
+            old_left_len,
+            old_right_len,
+        );
         self.line_buffer.set_cursor(Cursor::new(
             range.start - old_left_len,
             range.end - old_left_len,
@@ -2491,6 +2590,48 @@ mod test {
         editor.run_edit_command(&EditCommand::MoveLeft { select: true });
         assert_eq!(editor.get_selection(), Some((1, 3)), "setup");
         assert_eq!(editor.selection_head_cell(), Some((1, 2)));
+    }
+
+    // --- set_insertion_point: the cursor setter a host gets ------------------
+
+    #[test]
+    fn set_insertion_point_moves_the_cursor() {
+        let mut editor = editor_with("hello world");
+        editor.set_insertion_point(5);
+        assert_eq!(editor.insertion_point(), 5);
+    }
+
+    #[test]
+    fn set_insertion_point_stops_at_the_end_of_the_buffer() {
+        let mut editor = editor_with("hello");
+        editor.set_insertion_point(42);
+        assert_eq!(editor.insertion_point(), 5);
+    }
+
+    #[test]
+    fn set_insertion_point_moves_back_out_of_a_grapheme() {
+        // The thumbs-up is four bytes, from 1 to 5.
+        let mut editor = editor_with("a\u{1f44d}b");
+        editor.set_insertion_point(3);
+        assert_eq!(editor.insertion_point(), 1);
+        assert!(editor.line_buffer.is_valid());
+    }
+
+    #[test]
+    fn set_insertion_point_drops_a_selection() {
+        let mut editor = editor_with("hello world");
+        editor.run_edit_command(&EditCommand::MoveLeft { select: true });
+        assert!(editor.get_selection().is_some(), "setup");
+        editor.set_insertion_point(2);
+        assert_eq!(editor.get_selection(), None);
+        assert_eq!(editor.insertion_point(), 2);
+    }
+
+    #[test]
+    fn set_insertion_point_keeps_a_block_cursor_on_the_last_grapheme() {
+        let mut editor = vi_editor("hello", PromptViMode::Normal);
+        editor.set_insertion_point(5);
+        assert_eq!(editor.insertion_point(), 4);
     }
 
     #[test]
@@ -3360,11 +3501,10 @@ mod test {
         #[case] big: bool,
         #[case] expected: usize,
     ) {
-        #[allow(deprecated)] // `MoveWordRightEnd` keeps working until it is removed
         let command = if big {
             EditCommand::MoveBigWordRightEnd { select: false }
         } else {
-            EditCommand::MoveWordRightEnd { select: false }
+            EditCommand::MoveWordRight { select: false }
         };
         let mut editor = vi_editor("this is some/cmd", mode);
         editor.run_edit_command(&EditCommand::MoveToPosition {
@@ -3376,13 +3516,12 @@ mod test {
     }
 
     #[test]
-    #[allow(deprecated)]
-    fn visual_move_word_right_end_select_covers_last_grapheme() {
+    fn visual_move_word_right_select_covers_last_grapheme() {
         // #9: a selecting word-end motion must cover the word's last grapheme
         // (inclusive block geometry), not stop one grapheme short.
         let mut editor = vi_editor("foo bar", PromptViMode::Visual);
         editor.run_edit_command(&EditCommand::MoveToStart { select: false });
-        editor.run_edit_command(&EditCommand::MoveWordRightEnd { select: true });
+        editor.run_edit_command(&EditCommand::MoveWordRight { select: true });
         assert_eq!(selected_text(&editor), "foo");
     }
 
@@ -3946,27 +4085,20 @@ mod test {
         use super::*;
         #[test]
         fn test_cut_selection_system() {
-            let mut editor = editor_with("This is a test!");
-            // Build the whole-buffer selection head-first: under the unified
-            // Cursor model, anchoring where the head already sits makes an empty
-            // cursor that the next head move would collapse, so move the head to
-            // the start first, then drop the anchor at the end.
-            editor.line_buffer.set_insertion_point(0);
-            editor
-                .line_buffer
-                .set_selection_anchor(Some(editor.line_buffer.len()));
+            let mut editor = with_local_system_clipboard(editor_with("This is a test!"), "");
+            // Select the whole buffer backward: anchor at the end, head at the start.
+            let end = editor.line_buffer.len();
+            editor.line_buffer.set_cursor(Cursor::new(end, 0));
             editor.run_edit_command(&EditCommand::CutSelectionSystem);
             assert!(editor.line_buffer.get_buffer().is_empty());
         }
         #[test]
         fn test_copypaste_selection_system() {
             let s = "This is a test!";
-            let mut editor = editor_with(s);
-            // Head-first selection build; see `test_cut_selection_system`.
-            editor.line_buffer.set_insertion_point(0);
-            editor
-                .line_buffer
-                .set_selection_anchor(Some(editor.line_buffer.len()));
+            let mut editor = with_local_system_clipboard(editor_with(s), "");
+            // The whole buffer, selected backward as in `test_cut_selection_system`.
+            let end = editor.line_buffer.len();
+            editor.line_buffer.set_cursor(Cursor::new(end, 0));
             editor.run_edit_command(&EditCommand::CopySelectionSystem);
             editor.run_edit_command(&EditCommand::PasteSystem);
             pretty_assertions::assert_eq!(editor.line_buffer.len(), s.len() * 2);
@@ -4493,6 +4625,72 @@ mod test {
         }
     }
 
+    /// Counted vi cuts typed as key events, on the plain cut buffer.
+    mod typed_counted_cut {
+        use super::*;
+        use crate::{EditMode, ReedlineEvent, ReedlineRawEvent, Vi};
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        use pretty_assertions::assert_eq;
+
+        fn run(editor: &mut Editor, event: ReedlineEvent) {
+            match event {
+                ReedlineEvent::Edit(commands) => commands.iter().for_each(|command| {
+                    editor.run_edit_command(command);
+                }),
+                ReedlineEvent::Multiple(events) => events.into_iter().for_each(|e| run(editor, e)),
+                _ => {}
+            }
+        }
+
+        /// Type `keys` in vi normal mode at the start of `buffer`.
+        fn typed(buffer: &str, keys: &str) -> Editor {
+            let mut editor = vi_editor(buffer, PromptViMode::Normal);
+            editor.move_to_position(0, false);
+            editor.cut_buffer.set("reg", Granularity::CharWise);
+            let mut vi = Vi::default();
+            for code in std::iter::once(KeyCode::Esc).chain(keys.chars().map(KeyCode::Char)) {
+                let modifiers = match code {
+                    KeyCode::Char('A'..='Z') => KeyModifiers::SHIFT,
+                    _ => KeyModifiers::NONE,
+                };
+                let key = Event::Key(KeyEvent::new(code, modifiers));
+                let event = vi.parse_event(ReedlineRawEvent::try_from(key).unwrap());
+                editor.sync_edit_mode(vi.edit_mode());
+                run(&mut editor, event);
+                editor.set_edit_mode(vi.edit_mode());
+            }
+            editor
+        }
+
+        #[rstest]
+        #[case::chars("abcdef", "3x", "abc", "def")]
+        #[case::chars_to_the_left("abcdef", "$3X", "cde", "abf")]
+        #[case::words("one two three four", "3dw", "one two three ", "four")]
+        #[case::text_objects("one two three", "2daw", "one two ", "three")]
+        #[case::a_change("one two three", "2cw", "one two", " three")]
+        #[case::dot_cuts_the_count_again("a b c d e", "2dw.", "c d ", "e")]
+        #[case::undo_takes_back_one_piece("a b c d", "3dwu", "a b c ", "c d")]
+        #[case::nothing_to_cut("abc", "3X", "reg", "abc")]
+        fn the_cut_buffer_holds_all_of_it(
+            #[case] buffer: &str,
+            #[case] keys: &str,
+            #[case] cut: &str,
+            #[case] rest: &str,
+        ) {
+            let mut editor = typed(buffer, keys);
+
+            assert_eq!(editor.cut_buffer.get().0, cut);
+            assert_eq!(editor.get_buffer(), rest);
+        }
+
+        #[rstest]
+        #[case::words("one two three four", "3dwP")]
+        #[case::lines("a\nb\nc", "2ddP")]
+        fn a_paste_puts_it_back(#[case] buffer: &str, #[case] keys: &str) {
+            assert_eq!(typed(buffer, keys).get_buffer(), buffer);
+        }
+    }
+
     /// [`EditCommand::Repeat`] on the plain cut buffer.
     mod repeat {
         use super::*;
@@ -5016,7 +5214,7 @@ mod test {
     #[case(r#"foo "content"bar"#, 2, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Quotes(TextObjectQuote::All), ..Default::default() }, "foo \"\"bar", 5, "content")] // jump to non-empty quotes
     // Cursor between pairs should jump to next pair
     #[case(r#"(first) (second)"#, 8, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Brackets(TextObjectBracket::All), ..Default::default() }, "(first) ()", 9, "second")] // between brackets
-    #[case(r#""first" "second""#, 8, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Quotes(TextObjectQuote::All), ..Default::default() }, "\"first\"\"second\"", 7, " ")] // between quotes
+    #[case(r#""first" "second""#, 8, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Quotes(TextObjectQuote::All), ..Default::default() }, "\"first\" \"\"", 9, "second")] // on a string's opening quote
     // Around scope should include the pair characters
     #[case(r#"foo (bar)"#, 2, TextObject { scope: TextObjectScope::Around, object_type: TextObjectType::Brackets(TextObjectBracket::All), ..Default::default() }, "foo ", 4, "(bar)")] // around includes parentheses
     #[case(r#"foo "bar""#, 2, TextObject { scope: TextObjectScope::Around, object_type: TextObjectType::Quotes(TextObjectQuote::All), ..Default::default() }, "foo ", 4, "\"bar\"")] // around includes quotes
@@ -5109,7 +5307,7 @@ mod test {
     #[case(r#"foo"bar"baz"#, 2, TextObjectScope::Around, TextObjectQuote::All, Some(3..8))] // around next quotes
     #[case(r#"foo""bar"#, 4, TextObjectScope::Around, TextObjectQuote::All, Some(3..5))] // around empty quotes
     #[case(r#"foo""bar"#, 1, TextObjectScope::Around, TextObjectQuote::All, Some(3..5))] // around empty quotes
-    #[case(r#""nested"inner"outer""#, 8, TextObjectScope::Around, TextObjectQuote::All, Some(7..14))] // nested around includes delimiters
+    #[case(r#""nested"inner"outer""#, 8, TextObjectScope::Around, TextObjectQuote::All, Some(13..20))] // between two strings, the next one: the quotes around `inner` belong to two strings
     #[case(r#"start"nested'inner'outer""#, 2, TextObjectScope::Around, TextObjectQuote::All, Some(5..25))] // Next outer nested pair
     #[case(
         "no quotes here",
@@ -5581,6 +5779,68 @@ mod test {
         assert_eq!(result, expected_output);
     }
 
+    #[rstest]
+    #[case("f(a, \"b c\")", 7, TextObjectScope::Inner, "b c")] // quote inside brackets
+    #[case("f(a, \"b c\")", 3, TextObjectScope::Inner, "a, \"b c\"")] // brackets only
+    #[case("\"x (y) z\"", 4, TextObjectScope::Inner, "y")] // brackets inside quotes
+    #[case("\"x (y) z\"", 1, TextObjectScope::Around, "\"x (y) z\"")] // quotes only
+    #[case("{[a]}", 2, TextObjectScope::Around, "[a]")] // mixed brackets
+    fn test_select_any_pair(
+        #[case] input: &str,
+        #[case] head: usize,
+        #[case] scope: TextObjectScope,
+        #[case] expected_selection: &str,
+    ) {
+        let mut editor = editor_with(input);
+        editor.place(Cursor::point(head));
+        editor.run_edit_command(&EditCommand::SelectTextObject(TextObject {
+            scope,
+            object_type: TextObjectType::AnyPair,
+            check_next: false,
+        }));
+        let cursor = editor.line_buffer().cursor();
+        assert_eq!(&input[cursor.anchor()..cursor.head()], expected_selection);
+    }
+
+    #[rstest]
+    #[case("f(a, \"b c\")", 7, TextObjectType::AnyPair, "f(a, b c)")]
+    #[case("f(a, \"b c\")", 3, TextObjectType::AnyPair, "fa, \"b c\"")]
+    #[case("{[a]}", 2, TextObjectType::AnyPair, "{a}")]
+    #[case("{[a]}", 2, TextObjectType::Brackets(TextObjectBracket::All), "{a}")]
+    #[case("'a \"b\"'", 4, TextObjectType::Quotes(TextObjectQuote::All), "'a b'")]
+    #[case("abc", 1, TextObjectType::AnyPair, "abc")]
+    fn test_remove_found_pair(
+        #[case] input: &str,
+        #[case] head: usize,
+        #[case] object_type: TextObjectType,
+        #[case] expected_output: &str,
+    ) {
+        let mut editor = editor_with(input);
+        editor.place(Cursor::point(head));
+        editor.run_edit_command(&EditCommand::RemoveTextObject {
+            text_object: object_type,
+        });
+        assert_eq!(editor.get_buffer(), expected_output);
+    }
+
+    #[rstest]
+    #[case("f(a, \"b c\")", 7, "f(a, [b c])")]
+    #[case("f(a, \"b c\")", 3, "f[a, \"b c\"]")]
+    #[case("abc", 1, "abc")]
+    fn test_replace_any_pair(
+        #[case] input: &str,
+        #[case] head: usize,
+        #[case] expected_output: &str,
+    ) {
+        let mut editor = editor_with(input);
+        editor.place(Cursor::point(head));
+        editor.run_edit_command(&EditCommand::ReplaceTextObject {
+            old: TextObjectType::AnyPair,
+            new: TextObjectType::Brackets(TextObjectBracket::SquareBracket),
+        });
+        assert_eq!(editor.get_buffer(), expected_output);
+    }
+
     #[allow(clippy::identity_op)]
     #[test]
     fn test_custom_pair_unicode_safety() {
@@ -5989,6 +6249,16 @@ mod test {
             editor.move_to_position(1, false);
             editor.run_edit_command(&EditCommand::Move(MotionTarget::LineStartNonBlank));
             assert_eq!(editor.insertion_point(), 1);
+        }
+
+        // --- `mm` (goto matching bracket) ---
+
+        #[test]
+        fn helix_extend_matching_bracket_covers_both_brackets() {
+            let mut editor = helix_select_editor("f(a)b");
+            editor.move_to_position(1, false);
+            editor.run_edit_command(&EditCommand::Extend(MotionTarget::MatchingBracket));
+            assert_eq!(editor.get_selection(), Some((1, 4)));
         }
 
         // --- operations that keep the selection ---
@@ -6961,7 +7231,6 @@ mod test {
     /// across a sweep of positions — catching the position-dependent skips that
     /// the hand-picked single-position tests above missed.
     #[test]
-    #[allow(deprecated)] // still pins `MoveWordRightEnd` until it is removed
     fn word_commands_match_legacy_spec_at_every_position() {
         let buffers = [
             "foo bar baz",
@@ -7006,10 +7275,6 @@ mod test {
                     }),
                     (EditCommand::MoveBigWordRightStart { select: false }, |lb| {
                         wb(lb, WordKind::LongWord, WordEdge::Start, true)
-                    }),
-                    // the same target as MoveWordRight, see #766
-                    (EditCommand::MoveWordRightEnd { select: false }, |lb| {
-                        wb(lb, WordKind::Unicode, WordEdge::End, true)
                     }),
                     (EditCommand::MoveBigWordRightEnd { select: false }, |lb| {
                         wb(lb, WordKind::LongWord, WordEdge::End, true)

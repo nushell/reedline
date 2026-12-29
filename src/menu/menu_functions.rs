@@ -186,7 +186,7 @@ pub fn parse_selection_char(buffer: &str, marker: char) -> ParseResult<'_> {
 /// Skips the common prefix; if the rest of `old_string` is a suffix of what
 /// remains, the difference is the text in between, otherwise everything after
 /// the prefix. Returns the byte offset of the difference and the difference.
-pub fn string_difference<'a>(new_string: &'a str, old_string: &str) -> (usize, &'a str) {
+pub(crate) fn string_difference<'a>(new_string: &'a str, old_string: &str) -> (usize, &'a str) {
     let prefix = new_string
         .char_indices()
         .zip(old_string.chars())
@@ -223,6 +223,18 @@ pub fn completer_input(
         }
         InputMode::Diff => {
             if let Some(old_string) = prev_input {
+                // A common prefix can include newly typed text when it repeats the
+                // start of the suffix. Prefer an insertion ending at the cursor.
+                let inserted = buffer
+                    .split_at_checked(insertion_point)
+                    .and_then(|(head, tail)| {
+                        let before = old_string.strip_suffix(tail)?;
+                        head.strip_prefix(before)
+                    });
+                if let Some(input) = inserted {
+                    return (input.to_owned(), insertion_point);
+                }
+
                 let (start, input) = string_difference(buffer, old_string);
                 if !input.is_empty() {
                     (input.to_owned(), start + input.len())
@@ -255,22 +267,6 @@ pub fn resolve_completer_input(
         saved_input.as_deref(),
         mode,
     )
-}
-
-/// Find the closest index less than or equal to the current index that's a
-/// character boundary
-///
-/// This is already a method on `str`, but it's nightly-only. Once that becomes
-/// stable, this function will be removed.
-pub fn floor_char_boundary(s: &str, index: usize) -> usize {
-    if index >= s.len() {
-        s.len()
-    } else {
-        (1..=index)
-            .rev()
-            .find(|i| s.is_char_boundary(*i))
-            .unwrap_or(0)
-    }
 }
 
 /// Number of lines available for the menu body once the painter has scrolled
@@ -466,8 +462,8 @@ impl CompletionDisplay {
         let shortest_base_string = base_ranges
             .iter()
             .map(|range| {
-                let end_index = floor_char_boundary(buffer, range.end);
-                let start_index = floor_char_boundary(buffer, range.start).min(end_index);
+                let end_index = buffer.floor_char_boundary(range.end);
+                let start_index = buffer.floor_char_boundary(range.start).min(end_index);
                 &buffer[start_index..end_index]
             })
             .min_by_key(|buffer_slice| buffer_slice.width())
@@ -702,8 +698,8 @@ fn mark_run(run: &str, marks: &[Range<usize>], first: usize, moved: &mut Vec<usi
 fn derive_common_prefix(line: &str, suggestions: &[Suggestion]) -> Option<Partial> {
     // Snapped to char boundaries, so slicing `line` with them can't panic
     let bounds = |span: Span| {
-        let end = floor_char_boundary(line, span.end);
-        (floor_char_boundary(line, span.start).min(end), end)
+        let end = line.floor_char_boundary(span.end);
+        (line.floor_char_boundary(span.start).min(end), end)
     };
     let (start, end) = suggestions
         .iter()
@@ -745,8 +741,8 @@ fn derive_common_prefix(line: &str, suggestions: &[Suggestion]) -> Option<Partia
 /// Apply partial to buffer. No-op if buffer already matches
 fn apply_partial(partial: &Partial, editor: &mut Editor) -> bool {
     let buffer = editor.get_buffer();
-    let end = floor_char_boundary(buffer, partial.span.end);
-    let start = floor_char_boundary(buffer, partial.span.start).min(end);
+    let end = buffer.floor_char_boundary(partial.span.end);
+    let start = buffer.floor_char_boundary(partial.span.start).min(end);
     if buffer[start..end] == partial.insert {
         return false;
     }
@@ -763,8 +759,9 @@ fn commit_buffer_replacement(editor: &mut Editor, start: usize, end: usize, repl
     line_buffer.replace_range(start..end, replacement);
     line_buffer.clear_selection();
     line_buffer.set_insertion_point(
-        head.saturating_add(replacement.len())
-            .saturating_sub(end - start),
+        start
+            .saturating_add(replacement.len())
+            .saturating_add(head.saturating_sub(end)),
     );
 
     editor.set_line_buffer(line_buffer, UndoBehavior::CreateUndoPoint);
@@ -793,8 +790,8 @@ pub fn replace_in_buffer(
         Some(OutputMode::SuggestedSpan) | None => (span.start, span.end),
     };
 
-    let end = floor_char_boundary(buffer, raw_end);
-    let start = floor_char_boundary(buffer, raw_start).min(end);
+    let end = buffer.floor_char_boundary(raw_end);
+    let start = buffer.floor_char_boundary(raw_start).min(end);
 
     if append_whitespace {
         value.push(' ');
@@ -1193,7 +1190,8 @@ mod tests {
     use super::*;
     use crate::PromptHelixMode;
     use crate::{
-        Completer, DefaultCompleter, EditCommand, LineBuffer, PromptEditMode, PromptViMode,
+        core_editor::LineBuffer, Completer, DefaultCompleter, EditCommand, PromptEditMode,
+        PromptViMode,
     };
     use nu_ansi_term::Color;
     use rstest::rstest;
@@ -1739,6 +1737,12 @@ mod tests {
     #[case("foobar", 6, None, InputMode::Diff, "", 6)]
     #[case("foobar", 3, Some("foobar"), InputMode::Diff, "", 3)]
     #[case("foobar", 6, Some("foo"), InputMode::Diff, "bar", 6)]
+    #[case("zzoo", 1, Some("zoo"), InputMode::Diff, "z", 1)]
+    #[case("ls zzoo", 4, Some("ls zoo"), InputMode::Diff, "z", 4)]
+    #[case("é 猫猫", 6, Some("é 猫"), InputMode::Diff, "猫", 6)]
+    #[case("abax", 2, Some("ax"), InputMode::Diff, "ab", 2)]
+    #[case("foo", 3, Some("foobar"), InputMode::Diff, "", 3)]
+    #[case("", 0, Some("foo"), InputMode::Diff, "", 0)]
     #[case("foobar", 6, Some("for"), InputMode::Diff, "oba", 5)]
     #[case("foobar baz", 3, None, InputMode::FullBuffer, "foobar baz", 3)]
     fn test_completer_input(
@@ -1759,6 +1763,10 @@ mod tests {
     #[case("foobar baz", 6, "foobleh baz", 7, "bleh", 3, 6)]
     #[case("foobar baz", 6, "foo baz", 3, "", 3, 6)]
     #[case("foobar baz", 10, "foobleh", 7, "bleh", 3, 1000)]
+    #[case::cursor_inside_span("whoam", 3, "whoami", 6, "whoami", 0, 5)]
+    #[case::cursor_at_span_start("whoam", 0, "whoami", 6, "whoami", 0, 5)]
+    #[case::cursor_inside_span_multibyte_replacement("whoam", 4, "🇯🇵", 8, "🇯🇵", 0, 5)]
+    #[case::cursor_after_span("foobar baz", 8, "foobleh baz", 9, "bleh", 3, 6)]
     fn test_replace_in_buffer(
         #[case] orig_buffer: &str,
         #[case] orig_insertion_point: usize,
@@ -1800,9 +1808,36 @@ mod tests {
         Span::new(0, 0),
         OutputMode::FullBuffer
     )]
+    #[case::full_buffer_cursor_mid(
+        "whoam",
+        3,
+        "whoami",
+        6,
+        "whoami",
+        Span::new(0, 0),
+        OutputMode::FullBuffer
+    )]
+    #[case::full_buffer_cursor_start(
+        "whoam",
+        0,
+        "whoami",
+        6,
+        "whoami",
+        Span::new(0, 0),
+        OutputMode::FullBuffer
+    )]
     #[case::extend_to_end(
         "hello world",
         11,
+        "hello rust",
+        10,
+        "rust",
+        Span::new(6, 8),
+        OutputMode::ExtendToEnd
+    )]
+    #[case::extend_to_end_cursor_inside(
+        "hello world",
+        7,
         "hello rust",
         10,
         "rust",

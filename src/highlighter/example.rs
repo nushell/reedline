@@ -2,9 +2,9 @@ use crate::highlighter::{AbbrExpandContext, Highlighter};
 use crate::StyledText;
 use nu_ansi_term::{Color, Style};
 
-pub static DEFAULT_BUFFER_MATCH_COLOR: Color = Color::Green;
-pub static DEFAULT_BUFFER_NEUTRAL_COLOR: Color = Color::White;
-pub static DEFAULT_BUFFER_NOT_MATCH_COLOR: Color = Color::Red;
+pub(super) static DEFAULT_BUFFER_MATCH_COLOR: Color = Color::Green;
+pub(super) static DEFAULT_BUFFER_NEUTRAL_COLOR: Color = Color::White;
+pub(super) static DEFAULT_BUFFER_NOT_MATCH_COLOR: Color = Color::Red;
 
 /// A simple, example highlighter that shows how to highlight keywords
 pub struct ExampleHighlighter {
