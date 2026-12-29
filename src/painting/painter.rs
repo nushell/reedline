@@ -359,7 +359,8 @@ fn no_answer() -> std::io::Error {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct PainterSuspendedState {
     previous_prompt_rows_range: RangeInclusive<u16>,
-    /// Whether the prompt reached the last row of the screen it was captured on.
+    /// Whether the prompt reached the last row of the screen it was captured on,
+    /// or may have, since its row was not known.
     /// Recorded here rather than tested at re-use, since by then the screen may have
     /// been resized by whatever ran in between.
     was_flush_at_bottom: bool,
@@ -1050,10 +1051,10 @@ impl Painter {
         // is about to run, and it turns "might have scrolled" into a fact.
         let cursor = self.measure_cursor_position().ok().flatten();
         // A prompt whose row was never asked for is that many rows above
-        // the cursor just read.
-        let start_row = match (self.prompt_start_row.rows_below_start(), cursor) {
-            (Some(below), Some((_, row))) => row.saturating_sub(below),
-            _ => self.prompt_start_row.last_known_row(),
+        // the cursor just read. Without one its row stays unknown.
+        let (start_row, row_unknown) = match (self.prompt_start_row.rows_below_start(), cursor) {
+            (Some(below), Some((_, row))) => (row.saturating_sub(below), false),
+            (below, _) => (self.prompt_start_row.last_known_row(), below.is_some()),
         };
         let final_row = start_row.saturating_add(self.last_required_lines);
         let last_row = self.screen_height().saturating_sub(1);
@@ -1061,7 +1062,10 @@ impl Painter {
             previous_prompt_rows_range: start_row..=final_row,
             // `final_row` can overshoot the last visible row for a prompt at the very
             // bottom, so this is `>=` rather than an equality.
-            was_flush_at_bottom: final_row >= last_row,
+            //
+            // A prompt on an unknown row may be there too. With no cursor recorded
+            // that rules out drawing it where it was, which nobody knows.
+            was_flush_at_bottom: row_unknown || final_row >= last_row,
             // Output that scrolled the screen ends on column 0 of the last row
             // too, so finding the cursor there again proves nothing.
             cursor: cursor.filter(|&(column, row)| (column, row) != (0, last_row)),

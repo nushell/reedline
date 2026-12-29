@@ -3719,10 +3719,29 @@ fn a_suspended_prompt_does_not_cover_output_that_scrolled(
     s.painter
         .initialize_prompt_position_with_size((20, 6), Some(&state))
         .expect("initialize_prompt_position failed");
-    s.screen.sync(s.painter.stdout.captured());
     s.paint(&prompt, buffer, "");
 
     assert_eq!(s.screen.rows(), rows);
+}
+
+/// Without an answer the row of a prompt drawn from the cursor is not known.
+/// Rows counted from 0 would claim the top of the screen for it, and the
+/// prompt would be drawn over output that ended there.
+#[test]
+fn a_prompt_suspended_on_an_unknown_row_does_not_cover_output_at_the_top() {
+    let prompt = FixedPrompt::new("> ", "");
+    let mut s = from_the_cursor(20, 10, &["o1", "o2", "o3", "o4"], "");
+    s.paint(&prompt, "a\nb", "");
+    s.painter.query_strikes.unanswered();
+
+    let state = s.painter.state_before_suspension();
+    s.host_output(b"\x1b[2J\x1b[Hx1\r\n");
+    s.painter
+        .initialize_prompt_position_with_size((20, 10), Some(&state))
+        .expect("initialize_prompt_position failed");
+    s.paint(&prompt, "a\nb", "");
+
+    assert_eq!(s.screen.rows()[..4], ["x1", "> a", "b", ""]);
 }
 
 /// Above the last row nothing scrolled, so a prompt with its cursor on
@@ -3738,7 +3757,6 @@ fn a_prompt_suspended_on_column_0_above_the_last_row_is_drawn_in_place() {
     s.painter
         .initialize_prompt_position_with_size((20, 6), Some(&state))
         .expect("initialize_prompt_position failed");
-    s.screen.sync(s.painter.stdout.captured());
     s.paint(&prompt, "a\n", "\nb");
 
     assert_eq!(s.screen.rows(), ["o1", "o2", "o3", "> a", "", "b"]);
