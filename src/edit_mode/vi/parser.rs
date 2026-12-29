@@ -138,6 +138,7 @@ impl ParsedViSequence {
                 Some(ViMode::Insert)
             }
             (Some(Command::Delete), ParseResult::Incomplete)
+            | (Some(Command::DeleteCharBackward), ParseResult::Incomplete)
             | (Some(Command::Lowercase), ParseResult::Incomplete)
             | (Some(Command::Uppercase), ParseResult::Incomplete)
             | (Some(Command::Switchcase), ParseResult::Incomplete)

@@ -315,9 +315,15 @@ impl Editor {
             EditCommand::CutChar => self.cut_char(),
             EditCommand::CutCharLeft => self.cut_char_left(),
             EditCommand::BackspaceWord => self.line_buffer.delete_word_left(),
-            EditCommand::DeleteWord => self.line_buffer.delete_word_right(),
+            EditCommand::DeleteWord => {
+                self.clear_selection();
+                self.line_buffer.delete_word_right();
+            }
             EditCommand::Clear => self.line_buffer.clear(),
-            EditCommand::ClearToLineEnd => self.line_buffer.clear_to_line_end(),
+            EditCommand::ClearToLineEnd => {
+                self.clear_selection();
+                self.line_buffer.clear_to_line_end();
+            }
             EditCommand::CutCurrentLine => self.cut_current_line(),
             EditCommand::CutFromStart => self.cut_from_start(),
             EditCommand::CutFromStartLinewise { leave_blank_line } => {
@@ -1079,6 +1085,7 @@ impl Editor {
     }
 
     fn cut_from_line_start(&mut self) {
+        self.clear_selection();
         let previous_offset = self.line_buffer.insertion_point();
         self.line_buffer.move_to_line_start();
         let deletion_range = self.line_buffer.insertion_point()..previous_offset;
@@ -1097,7 +1104,11 @@ impl Editor {
         self.cut_range(deletion_range);
     }
 
+    /// Collapses a selection to the caret first, as the other cuts from the
+    /// caret do: one that reaches past the caret would point past the end of
+    /// the text once that is gone.
     fn cut_from_end(&mut self) {
+        self.clear_selection();
         let cut_slice = &self.line_buffer.get_buffer()[self.line_buffer.insertion_point()..];
         if !cut_slice.is_empty() {
             self.cut_buffer.set(cut_slice, Granularity::CharWise);
@@ -1106,6 +1117,7 @@ impl Editor {
     }
 
     fn cut_from_end_linewise(&mut self, leave_blank_line: bool) {
+        self.clear_selection();
         let buf = self.line_buffer.get_buffer();
         let len = buf.len();
         let nl = buf[..self.line_buffer.insertion_point()].rfind('\n');
@@ -1136,6 +1148,7 @@ impl Editor {
     }
 
     fn cut_to_line_end(&mut self) {
+        self.clear_selection();
         let cut_slice = &self.line_buffer.get_buffer()
             [self.line_buffer.insertion_point()..self.line_buffer.find_current_line_end()];
         if !cut_slice.is_empty() {
@@ -1145,6 +1158,7 @@ impl Editor {
     }
 
     fn kill_line(&mut self) {
+        self.clear_selection();
         if self.line_buffer.insertion_point() == self.line_buffer.find_current_line_end() {
             self.cut_char()
         } else {
@@ -2447,6 +2461,38 @@ mod test {
         let mut editor = editor_with(buffer);
         editor.set_edit_mode(PromptEditMode::Vi(vi_mode));
         editor
+    }
+
+    /// A cut to the end takes the text a selection reaches over, so the
+    /// selection may not outlive it.
+    #[rstest]
+    fn cutting_to_the_end_of_a_selection_leaves_a_cursor_in_the_buffer(
+        #[values(
+            EditCommand::CutToLineEnd,
+            EditCommand::ClearToLineEnd,
+            EditCommand::KillLine,
+            EditCommand::CutToEnd,
+            EditCommand::DeleteWord
+        )]
+        command: EditCommand,
+        #[values(
+            PromptEditMode::Vi(PromptViMode::Visual),
+            PromptEditMode::Helix(crate::PromptHelixMode::Normal),
+            PromptEditMode::Emacs
+        )]
+        mode: PromptEditMode,
+        #[values((4, 7), (7, 4), (5, 7))] (anchor, head): (usize, usize),
+    ) {
+        let mut editor = editor_with("one two");
+        editor.set_edit_mode(mode);
+        editor.line_buffer.set_cursor(Cursor::new(anchor, head));
+        // Where the cursor shows, which under a block is on the last grapheme.
+        let caret = editor.insertion_point();
+
+        editor.run_edit_command(&command);
+
+        assert_eq!(editor.get_buffer(), &"one two"[..caret]);
+        assert!(editor.line_buffer.cursor().end() <= editor.get_buffer().len());
     }
 
     /// Put a local clipboard holding `content` where the OS one sits, so a
