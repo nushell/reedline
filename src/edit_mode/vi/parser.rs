@@ -269,11 +269,11 @@ impl Change {
     /// way. Anything else, such as `2p`, is repeated as it is.
     fn lower(&self) -> ReedlineEvent {
         let count = self.count;
-        let carries_count = |event: &ReedlineOption| match event {
-            ReedlineOption::Edit(command) => self.system_register || cuts(command),
+        let in_a_repeat = |event: &ReedlineOption| match event {
+            ReedlineOption::Edit(command) => self.system_register || carries_count(command),
             _ => false,
         };
-        let events = if count > 1 && self.raw_events.iter().any(carries_count) {
+        let events = if count > 1 && self.raw_events.iter().any(in_a_repeat) {
             let events = self
                 .raw_events
                 .iter()
@@ -348,19 +348,15 @@ where
     ParseResult::Valid(Register::Unnamed)
 }
 
-/// Whether `command` is one of the cuts that vi commands lower to.
-fn cuts(command: &EditCommand) -> bool {
-    matches!(
-        command,
-        EditCommand::Cut { .. }
-            | EditCommand::Change { .. }
-            | EditCommand::CutChar
-            | EditCommand::CutCharLeft
-            | EditCommand::CutToLineEnd
-            | EditCommand::CutFromLineNonBlankStart
-            | EditCommand::CutSelection { .. }
-            | EditCommand::CutTextObject { .. }
-    )
+/// Whether a count on `command` makes it one longer command, and not several.
+fn carries_count(command: &EditCommand) -> bool {
+    command.takes_count()
+        || matches!(
+            command,
+            EditCommand::CutFromLineNonBlankStart
+                | EditCommand::CutSelection { .. }
+                | EditCommand::CutTextObject { .. }
+        )
 }
 
 /// Wrap every edit command in `event` in [`EditCommand::OnSystemClipboard`].
@@ -895,14 +891,14 @@ mod tests {
     #[case(&['c', 'e'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Cut { target: word(WordKind::Word, WordEdge::End, Direction::Forward), granularity: Granularity::CharWise }]), ReedlineEvent::Repaint]))]
     #[case(&['c', 'b'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Cut { target: word(WordKind::Word, WordEdge::Start, Direction::Backward), granularity: Granularity::CharWise }]), ReedlineEvent::Repaint]))]
     #[case(&['c', 'B'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Cut { target: word(WordKind::LongWord, WordEdge::Start, Direction::Backward), granularity: Granularity::CharWise }]), ReedlineEvent::Repaint]))]
-    #[case(&['d', 'h'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Backspace])]))]
-    #[case(&['d', 'l'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Delete])]))]
+    #[case(&['d', 'h'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Erase(MotionTarget::Grapheme(Direction::Backward))])]))]
+    #[case(&['d', 'l'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Erase(MotionTarget::Grapheme(Direction::Forward))])]))]
     #[case(&['2', 'd', 'd'], ReedlineEvent::Multiple(vec![repeat(2, EditCommand::Cut { target: MotionTarget::LineEdge(Direction::Forward), granularity: Granularity::LineWise })]))]
     #[case(&['3', 'x'], ReedlineEvent::Multiple(vec![repeat(3, EditCommand::CutChar)]))]
     #[case(&['2', 'd', '3', 'w'], ReedlineEvent::Multiple(vec![repeat(6, EditCommand::Cut { target: word(WordKind::Word, WordEdge::Start, Direction::Forward), granularity: Granularity::CharWise })]))]
     #[case(&['2', 'c', 'w'], ReedlineEvent::Multiple(vec![repeat(2, EditCommand::Cut { target: word(WordKind::Word, WordEdge::End, Direction::Forward), granularity: Granularity::CharWise }), ReedlineEvent::Repaint]))]
     // `dl` does not cut, so its count stays a run of separate deletes.
-    #[case(&['2', 'd', 'l'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Delete]), ReedlineEvent::Edit(vec![EditCommand::Delete])]))]
+    #[case(&['2', 'd', 'l'], ReedlineEvent::Multiple(vec![repeat(2, EditCommand::Erase(MotionTarget::Grapheme(Direction::Forward)))]))]
     #[case(&['d', 'j'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Cut { target: MotionTarget::Line(Direction::Forward), granularity: Granularity::LineWise }])]))]
     #[case(&['d', 'k'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Cut { target: MotionTarget::Line(Direction::Backward), granularity: Granularity::LineWise }])]))]
     #[case(&['d', 'E'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Cut { target: word(WordKind::LongWord, WordEdge::End, Direction::Forward), granularity: Granularity::CharWise }])]))]
@@ -1097,13 +1093,13 @@ mod tests {
         // The count on the motion is part of the product.
         #[case::count_on_the_motion(
             &['"', '+', 'd', '2', 'l'],
-            vec![on_system(EditCommand::Repeat { count: 2, command: Box::new(EditCommand::Delete) })]
+            vec![on_system(EditCommand::Repeat { count: 2, command: Box::new(EditCommand::Erase(MotionTarget::Grapheme(Direction::Forward))) })]
         )]
         // The repaint of a change is not a command to repeat.
         #[case::change(
             &['"', '+', '2', 'c', 'l'],
             vec![
-                on_system(EditCommand::Repeat { count: 2, command: Box::new(EditCommand::Delete) }),
+                on_system(EditCommand::Repeat { count: 2, command: Box::new(EditCommand::Erase(MotionTarget::Grapheme(Direction::Forward))) }),
                 ReedlineEvent::Repaint,
             ]
         )]

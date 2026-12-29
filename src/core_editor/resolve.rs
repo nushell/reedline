@@ -23,8 +23,79 @@ pub(crate) struct ResolvedMotion {
     pub(crate) op_end: usize,
 }
 
+/// Resolve `target` with a count: where the motion ends after `count` steps.
+///
+/// Counting here lets an operator run once over the whole way. Running the
+/// operator `count` times goes wrong, since the text and the cursor change
+/// under the later runs.
+///
+/// Two targets do not count by stepping. The `n`th `f`/`t` hit has to exist,
+/// or the motion stays put, and only the last one stops short of the
+/// character. The end of the line (`$`) goes `count - 1` lines down first, so
+/// a linewise `3dd` spans three lines.
+fn resolve_motion_times(
+    buf: &str,
+    origin: usize,
+    target: MotionTarget,
+    count: usize,
+    geometry: CaretGeometry,
+) -> ResolvedMotion {
+    let resolve = |from: usize| resolve_motion(buf, from, target, geometry);
+    match target {
+        MotionTarget::Find {
+            ch,
+            direction,
+            stop,
+        } => {
+            let nth = (1..count)
+                .try_fold(origin, |from, _| {
+                    find_char(buf, from, ch, direction, FindStop::On)
+                })
+                .filter(|&from| find_char(buf, from, ch, direction, stop).is_some());
+            nth.map_or(
+                ResolvedMotion {
+                    head: origin,
+                    op_end: origin,
+                },
+                resolve,
+            )
+        }
+        MotionTarget::LineEdge(Direction::Forward) => {
+            let mut from = origin;
+            for _ in 1..count {
+                let Some(next) = line::start_of_next_line(buf, from) else {
+                    break;
+                };
+                from = next;
+            }
+            resolve(from)
+        }
+        _ => {
+            let mut reached = resolve(origin);
+            for _ in 1..count {
+                // Like `l` and `h` in vim, a counted step stays on its line.
+                let at_line_edge = match target {
+                    MotionTarget::Grapheme(Direction::Forward) => {
+                        line::end_of_line(buf, reached.head) == reached.head
+                    }
+                    MotionTarget::Grapheme(Direction::Backward) => {
+                        line::start_of_line(buf, reached.head) == reached.head
+                    }
+                    _ => false,
+                };
+                let next = resolve(reached.head);
+                if at_line_edge || next.head == reached.head {
+                    break;
+                }
+                reached = next;
+            }
+            reached
+        }
+    }
+}
+
 /// The span an operator (`Cut`/`Copy`/`Erase`) acts over: a [`Cursor`] from
-/// `origin` to the motion's `op_end`. `start()..end()` is the byte range to
+/// `origin` to the `op_end` the motion has after `count` steps. `start()..end()` is the byte range to
 /// consume — inclusivity and direction are already baked into `op_end`, so the
 /// operator never has to reconsider them.
 ///
@@ -37,11 +108,15 @@ pub(crate) fn operator_span(
     buf: &str,
     origin: usize,
     target: MotionTarget,
+    count: usize,
     geometry: CaretGeometry,
 ) -> Cursor {
     recohere(
         buf,
-        Cursor::new(origin, resolve_motion(buf, origin, target, geometry).op_end),
+        Cursor::new(
+            origin,
+            resolve_motion_times(buf, origin, target, count, geometry).op_end,
+        ),
     )
 }
 
