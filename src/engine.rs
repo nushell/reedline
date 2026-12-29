@@ -6564,6 +6564,39 @@ mod tests {
         );
     }
 
+    /// `D` on a selection deletes its lines whole, as `X` does and as vim
+    /// does for both. Starts from `one two` over `three` with the cursor on `two`.
+    #[rstest]
+    #[case::one_line(&[ch('v')], "three")]
+    #[case::to_the_buffer_end(&[ch('v'), ch('j'), ch('$')], "")]
+    #[case::on_the_last_line(&[ch('j'), ch('v'), ch('$')], "one two")]
+    #[case::over_the_line_break(&[ch('v'), ch('$')], "three")]
+    #[case::backward(&[ch('j'), ch('v'), ch('k')], "")]
+    fn vi_visual_d_deletes_the_selected_lines(
+        #[values('D', 'X')] operator: char,
+        #[case] keys: &[KeyEvent],
+        #[case] left_over: &str,
+    ) {
+        let mut rl = seam_engine(Box::<crate::Vi>::default())
+            .with_validator(Box::new(crate::DefaultValidator));
+        rl.run_edit_commands(&[
+            EditCommand::InsertString("one two\nthree".into()),
+            EditCommand::MoveToPosition {
+                position: 5,
+                select: false,
+            },
+        ]);
+        drive_until_signal(&mut rl, &[key(KeyCode::Esc)]);
+        drive_until_signal(&mut rl, keys);
+        drive_until_signal(&mut rl, &[shift(KeyCode::Char(operator))]);
+
+        assert_eq!(rl.editor.get_buffer(), left_over);
+        assert_eq!(
+            rl.prompt_edit_mode(),
+            PromptEditMode::Vi(PromptViMode::Normal)
+        );
+    }
+
     /// `Esc` drops a selection without moving the caret. Under a bar caret the
     /// caret is the head on either side of the anchor; reading a forward head
     /// as a block's far edge would step it back a grapheme.
