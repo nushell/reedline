@@ -163,6 +163,13 @@ def "test anchor" [dir: path, examples: path, anchor: string, row: closure] {
     let widths = if $anchor == top { [] } else { [[45 8] [90 8] [60 6] [90 8]] }
     for size in ($heights ++ $widths) {
         mux $dir resize-window -x $"($size.0)" -y $"($size.1)"
+        # tmux tells the program of a new size up to 250 ms late. What a paint
+        # does in between is for the painter's own tests. Some of it no program
+        # can help, as half of a wrapped row left behind, with an anchor or not.
+        let tty = mux $dir display-message -p "#{pane_tty}"
+        wait-until $dir "the program to be told of its size" {|_|
+            (^sh -c $"stty size < ($tty)") == $"($size.1) ($size.0)"
+        }
         wait-for-anchored $dir (do $row $size.1) text $above
     }
 
