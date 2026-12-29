@@ -1,6 +1,6 @@
 use {
     super::{Menu, MenuBuilder, MenuEvent, MenuSettings},
-    crate::utils::selection::parse_selection_char,
+    crate::utils::selection::{parse_selection_char, Place},
     crate::{
         core_editor::Editor,
         menu_functions::{
@@ -412,11 +412,14 @@ impl Menu for ListMenu {
     fn update_values(&mut self, editor: &mut Editor, completer: &mut dyn Completer) {
         let (input, pos) = resolve_completer_input(editor, &mut self.input, &self.settings);
         let parsed = parse_selection_char(&input, SELECTION_CHAR);
-        // A marker picks a row by its place. One that says no place (`!!`, `!$`, `!git`) picks
-        // none.
+        // A marker picks a row by its number, and the `-` of `!-2` says nothing here: the list
+        // has the newest entry first. One without a place (`!!`, `!$`, `!git`) picks none.
         let row = parsed
             .marked
-            .and_then(|(_, pick)| pick.place()?.index_in(self.total_values()));
+            .and_then(|(_, pick)| pick.place())
+            .map(|place| match place {
+                Place::Numbered(row) | Place::FromLast(row) => row,
+            });
         self.update_row_pos(row);
 
         // If there are no row selector and the menu has an Edit event, this clears
@@ -794,6 +797,34 @@ mod tests {
         painter.reserve_status_rows(1, 1);
 
         assert_eq!(menu.printable_entries(&painter), without - 1);
+    }
+
+    // A marker names a row by its number alone, whether or not it has a `-`, and
+    // one the page does not have, or that says no number, leaves the row.
+    #[rstest]
+    #[case::a_number("!2", 2)]
+    #[case::with_a_dash("!-2", 2)]
+    #[case::past_the_page("!9", 1)]
+    #[case::past_any_number("!99999999999999999999999", 1)]
+    #[cfg_attr(feature = "bashisms", case::no_number("!!", 1))]
+    fn a_marker_picks_the_row_it_numbers(#[case] line: &str, #[case] row: u16) {
+        let mut menu = ListMenu {
+            pages: vec![Page {
+                size: 4,
+                full: true,
+            }],
+            row_position: 1,
+            // Opened on an empty line.
+            input: Some(String::new()),
+            ..ListMenu::default()
+        };
+        let mut editor = Editor::default();
+        editor.set_buffer(line.into(), UndoBehavior::CreateUndoPoint);
+        let mut completer = crate::DefaultCompleter::new(vec![]);
+
+        menu.update_values(&mut editor, &mut completer);
+
+        assert_eq!(menu.row_position, row);
     }
 
     #[test]

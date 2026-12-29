@@ -14,17 +14,6 @@ pub enum Place {
     FromLast(usize),
 }
 
-impl Place {
-    /// The index of this place in a list of `len` entries, if the list has it.
-    pub fn index_in(self, len: usize) -> Option<usize> {
-        match self {
-            Place::Numbered(index) => Some(index),
-            Place::FromLast(count) => len.checked_sub(count),
-        }
-        .filter(|&index| index < len)
-    }
-}
-
 /// What a marker picks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pick<'buffer> {
@@ -47,13 +36,6 @@ pub struct Selection<'buffer> {
     pub remainder: &'buffer str,
     /// The marker as it is written, and what it picks.
     pub marked: Option<(&'buffer str, Pick<'buffer>)>,
-}
-
-impl<'buffer> Selection<'buffer> {
-    /// The marker as it is written.
-    pub fn marker(&self) -> Option<&'buffer str> {
-        self.marked.map(|(marker, _)| marker)
-    }
 }
 
 impl Pick<'_> {
@@ -149,6 +131,7 @@ mod tests {
     #[case::at_the_end("let a: another:", ':', "let a: another", Some((":", Pick::First)))]
     #[case::from_the_last("!-2", '!', "", Some(("!-2", Pick::At(Place::FromLast(2)))))]
     #[case::past_any_place("!99999999999999999999999999", '!', "", Some(("!99999999999999999999999999", numbered(usize::MAX))))]
+    #[case::past_any_place_before_more_text("!18446744073709551617 x", '!', "", Some(("!18446744073709551617", numbered(usize::MAX))))]
     #[case::past_any_place_from_the_last("!-99999999999999999999", '!', "", Some(("!-99999999999999999999", Pick::At(Place::FromLast(usize::MAX)))))]
     #[case::nothing("", ':', "", None)]
     #[case::no_marker("search", ':', "search", None)]
@@ -167,20 +150,5 @@ mod tests {
         #[case] marked: Option<(&str, Pick)>,
     ) {
         assert_eq!(parse_selection_char(buffer, marker), Selection { remainder, marked });
-    }
-
-    #[rstest]
-    #[case::the_first(Place::Numbered(0), Some(0))]
-    #[case::the_last_by_its_number(Place::Numbered(2), Some(2))]
-    #[case::past_the_last(Place::Numbered(3), None)]
-    #[case::the_last(Place::FromLast(1), Some(2))]
-    #[case::the_first_from_the_last(Place::FromLast(3), Some(0))]
-    #[case::before_the_first(Place::FromLast(4), None)]
-    #[case::after_the_last(Place::FromLast(0), None)]
-    fn a_place_is_an_index_in_a_list_that_has_it(
-        #[case] place: Place,
-        #[case] index: Option<usize>,
-    ) {
-        assert_eq!(place.index_in(3), index);
     }
 }
