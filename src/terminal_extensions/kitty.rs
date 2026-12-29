@@ -1,5 +1,7 @@
+use crate::utils::environment::{term_is_dumb, var_os};
 use crossterm::{event, execute};
-use std::io::Write;
+use std::ffi::OsStr;
+use std::io::{IsTerminal, Write};
 
 /// Helper managing proper setup and teardown of the kitty keyboard enhancement protocol
 ///
@@ -71,15 +73,24 @@ const RESET_FLAGS: &[u8] = b"\x1b[=0;1u";
 /// Only the current entry is reset and nothing is popped, so entries below it
 /// are kept. If the host pushed its own flags right before starting the
 /// editor, that entry is the current one and is reset too. Terminals without
-/// the protocol ignore the sequence.
+/// the protocol ignore the sequence. It is not written to a pipe or a file, or
+/// when `TERM=dumb`.
 fn reset_leftover_flags() {
+    let mut stdout = std::io::stdout();
+    if !can_reset_flags(stdout.is_terminal(), var_os("TERM").as_deref()) {
+        return;
+    }
     // Without virtual terminal processing the legacy Windows console would
     // print the sequence as text.
     #[cfg(windows)]
     if !crossterm::ansi_support::supports_ansi() {
         return;
     }
-    let _ = write_reset_flags(&mut std::io::stdout());
+    let _ = write_reset_flags(&mut stdout);
+}
+
+fn can_reset_flags(stdout_is_terminal: bool, term: Option<&OsStr>) -> bool {
+    stdout_is_terminal && !term_is_dumb(term)
 }
 
 fn write_reset_flags(out: &mut impl Write) -> std::io::Result<()> {
@@ -97,7 +108,8 @@ impl Drop for KittyProtocolGuard {
 
 #[cfg(test)]
 mod tests {
-    use super::write_reset_flags;
+    use super::{can_reset_flags, write_reset_flags};
+    use std::ffi::OsStr;
 
     #[test]
     fn reset_sets_the_current_flags_to_zero_without_popping() {
@@ -106,5 +118,21 @@ mod tests {
         // `=` sets the current entry, flags 0, mode 1 replaces all of them.
         // A pop (`CSI < u`) would take an entry the host shell may own.
         assert_eq!(out, b"\x1b[=0;1u");
+    }
+
+    #[rstest::rstest]
+    #[case::terminal(true, Some("xterm-256color"), true)]
+    #[case::terminal_without_term(true, None, true)]
+    #[case::dumb_terminal(true, Some("dumb"), false)]
+    #[case::pipe_or_file(false, Some("xterm-256color"), false)]
+    fn reset_only_goes_to_a_capable_terminal(
+        #[case] stdout_is_terminal: bool,
+        #[case] term: Option<&str>,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(
+            can_reset_flags(stdout_is_terminal, term.map(OsStr::new)),
+            expected
+        );
     }
 }
