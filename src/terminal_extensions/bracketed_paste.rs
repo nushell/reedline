@@ -10,16 +10,16 @@ pub(crate) struct BracketedPasteGuard {
 }
 
 impl BracketedPasteGuard {
-    pub fn set(&mut self, enable: bool) {
+    pub(crate) fn set(&mut self, enable: bool) {
         self.enabled = enable;
     }
-    pub fn enter(&mut self) {
+    pub(crate) fn enter(&mut self) {
         if self.enabled && !self.active {
             let _ = execute!(std::io::stdout(), event::EnableBracketedPaste);
             self.active = true;
         }
     }
-    pub fn exit(&mut self) {
+    pub(crate) fn exit(&mut self) {
         if self.active {
             let _ = execute!(std::io::stdout(), event::DisableBracketedPaste);
             self.active = false;

@@ -7,7 +7,7 @@ use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 /// # Panics
 ///
 /// Panics if `pos` is not on a UTF-8 character boundary in `buf`.
-pub fn next_grapheme_boundary(buf: &str, pos: usize) -> usize {
+pub(super) fn next_grapheme_boundary(buf: &str, pos: usize) -> usize {
     debug_assert!(buf.is_char_boundary(pos), "pos must be a char boundary");
     buf[pos..]
         .grapheme_indices(true)
@@ -23,7 +23,7 @@ pub fn next_grapheme_boundary(buf: &str, pos: usize) -> usize {
 /// # Panics
 ///
 /// Panics if `pos` is not on a UTF-8 character boundary in `buf`.
-pub fn prev_grapheme_boundary(buf: &str, pos: usize) -> usize {
+pub(super) fn prev_grapheme_boundary(buf: &str, pos: usize) -> usize {
     debug_assert!(buf.is_char_boundary(pos), "pos must be a char boundary");
     buf[..pos]
         .grapheme_indices(true)

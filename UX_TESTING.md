@@ -1,8 +1,23 @@
 # UX Test Checklist
 
-As we currently don't have automated tests for the user facing terminal logic, we still have to check a few things manually.
+Some terminal behavior still needs to be checked manually.
 This list does not try to cover every case but tries to catch the most likely breaking points or previous gotchas.
 Exhaustiveness should be achieved by covering the components with appropriate unit tests.
+
+## Test repainting in tmux
+
+On Unix with Nushell and tmux supporting `scroll-on-clear`, run from the repository root:
+
+```sh
+cargo build --locked --example basic --example demo
+nu --no-config-file tests/tmux.nu target/debug/examples
+```
+
+The test starts a private, detached tmux server with no user configuration.
+It checks that wrapping the input at the top of the pane leaves scrollback empty,
+that Enter submits the whole line,
+and that a resize leaves no rows of the prompt behind and keeps the output above it.
+CI runs it on Linux, without blocking a merge.
 
 ## Do I have to perform all the manual tests?
 
@@ -18,7 +33,7 @@ Ideally we would validate the user experience for every PR but there are probabl
 
 To catch potential index overflows etc. running the example binary in debug mode via `cargo run` can be helpful. Yet in some cases the experience might be better/smoother when running the actual release build via `cargo run --release`. This is especially true for resizing. If the slower execution in debug mode causes noticeable issues report them with the checklist.
 
-The checklist is written against `cargo run --example demo`. It takes `--vi` or `--helix` for the edit mode and `--frame` to run the same demo on the frame painter, in any order (`cargo run --example demo -- --vi --frame`). While both painters exist, go through the checklist once with `--frame` and once without it. Typing `help` at the demo's prompt lists its key bindings and the commands that change the prompt, the status line and the footer or pre-fill the next buffer while it runs.
+The checklist is written against `cargo run --example demo`. It takes `--vi` or `--helix` for the edit mode (`cargo run --example demo -- --vi`). Typing `help` at the demo's prompt lists its key bindings and the commands that change the prompt, the status line and the footer or pre-fill the next buffer while it runs.
 
 > Copy the checklist below, as part of your PR finalization
 

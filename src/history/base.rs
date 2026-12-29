@@ -5,7 +5,7 @@ use crate::{
 
 /// Browsing modes for a [`History`]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HistoryNavigationQuery {
+pub(crate) enum HistoryNavigationQuery {
     /// `bash` style browsing through the history. Contained `LineBuffer` is used to store the state of manual entry before browsing through the history
     Normal(LineBuffer),
     /// Search for entries starting with a particular string.
@@ -325,6 +325,27 @@ mod test {
     fn count_all(#[case] backend: TestBackend) -> Result<()> {
         let history = create_filled_example_history(backend)?;
         assert_eq!(history.count_all()?, 12);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::file(TestBackend::File)]
+    #[cfg_attr(feature = "_sqlite", case::sqlite(TestBackend::Sqlite))]
+    fn count_respects_limit(#[case] backend: TestBackend) -> Result<()> {
+        let history = create_filled_example_history(backend)?;
+        for limit in [0_i64, 1, 2, 20] {
+            let expected = limit.min(12);
+            let count_query = SearchQuery {
+                limit: Some(limit),
+                ..SearchQuery::everything(SearchDirection::Forward, None)
+            };
+            let search_query = SearchQuery {
+                limit: Some(limit),
+                ..SearchQuery::everything(SearchDirection::Forward, None)
+            };
+            assert_eq!(history.count(count_query)?, expected);
+            assert_eq!(history.search(search_query)?.len() as i64, expected);
+        }
         Ok(())
     }
 

@@ -647,7 +647,7 @@ dependencies = [
 
 [[package]]
 name = "reedline"
-version = "0.53.0"
+version = "0.54.0"
 dependencies = [
  "arboard",
  "crossterm",
@@ -655,6 +655,7 @@ dependencies = [
  "fd-lock",
  "gethostname",
  "jiff",
+ "libc",
  "nu-ansi-term",
  "pretty_assertions",
  "rstest",
@@ -662,6 +663,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "signal-hook",
  "strip-ansi-escapes",
  "strum",
  "tempfile",

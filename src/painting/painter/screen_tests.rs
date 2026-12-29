@@ -1,6 +1,7 @@
 //! Painter tests asserting on what reaches the screen, through
 //! [`TestScreen`], rather than on the bytes the painter emits.
 
+use super::frame::IDLE_BEFORE_SCREEN_CHECK;
 use super::*;
 use crate::painting::test_screen::TestScreen;
 use crate::PromptHistorySearch;
@@ -88,6 +89,8 @@ impl Session {
         // developer's shell and CI, as is whether it reflows.
         painter.term_is_dumb = false;
         painter.term_reflows = true;
+        // The tests of the right prompt put it on the last column.
+        painter.right_prompt_margin = 0;
         painter.prompt_start_row.mark_verified(anchor_row);
         Self {
             painter,
@@ -170,22 +173,14 @@ impl Session {
         PromptLines::new(prompt, PromptEditMode::Default, None, before, after, "")
     }
 
-    /// The buffer offset the painter maps a click on `(column, row)` to, from
-    /// the layout of the last paint, which must have had the same arguments.
-    fn click(
-        &self,
-        prompt: &FixedPrompt,
-        before: &str,
-        after: &str,
-        column: u16,
-        row: u16,
-    ) -> Option<usize> {
-        let lines = Self::lines(prompt, before, after);
-        let layout = self.painter.last_layout.as_ref().expect("painted before");
-        let snapshot = self
-            .painter
-            .render_snapshot(&lines, None, before, after, layout);
-        self.painter.screen_to_buffer_offset(&snapshot, column, row)
+    /// The offset in `buffer` the painter maps a click on `(column, row)` to,
+    /// through the frame of the last paint as the engine maps one. `None`
+    /// where a click moves no cursor.
+    fn click(&self, buffer: &str, column: u16, row: u16) -> Option<usize> {
+        match self.painter.click_in_frame(column, row, buffer) {
+            Some(FrameClick::Buffer(offset)) => Some(offset),
+            _ => None,
+        }
     }
 
     /// Commit `messages` above the prompt block, as the external printer
@@ -395,14 +390,11 @@ fn external_messages_at_the_bottom_scroll_into_history_in_order() {
     assert_eq!(session.history(), ["", "m1", "m2", "m3", "m4", "m5", ">"]);
 }
 
-// As above with the indicator folded into the left prompt. The row math
-// counts rows with `str::lines()`, which yields no row after a trailing
-// newline, so the prompt reads as one row: the right prompt lands a row too
-// high, and the cursor column and buffer start the painter derives (used for
-// menu placement and click mapping) are measured from `abc`, not the empty
-// row the buffer is on.
+// As above with the indicator folded into the left prompt. The newline it
+// ends in opens the row the buffer is on: the right prompt goes there, and
+// the cursor and a click are counted from that row's first column, not from
+// the end of `abc`.
 #[test]
-#[ignore = "row math reads a trailing newline as no row"]
 fn right_prompt_on_last_line_after_a_prompt_ending_in_newline() {
     let mut session = Session::new(20, 6, 1);
     let prompt = FixedPrompt::new("abc\n", "").with_right("R", true);
@@ -412,10 +404,8 @@ fn right_prompt_on_last_line_after_a_prompt_ending_in_newline() {
     assert_eq!(session.screen.row(1), "abc");
     assert_eq!(session.screen.row(2), format!("hi{}R", " ".repeat(17)));
     assert_eq!(session.screen.cursor(), (2, 2));
-    let painter_column = Session::lines(&prompt, "hi", "").cursor_pos(20).0;
-    assert_eq!(painter_column, session.screen.cursor().0);
     // The `i` on screen.
-    assert_eq!(session.click(&prompt, "hi", "", 1, 2), Some(1));
+    assert_eq!(session.click("hi", 1, 2), Some(1));
 }
 
 // A large buffer is cut at the newline it ends with, and the cursor goes to
@@ -431,16 +421,15 @@ fn large_buffer_ending_in_a_line_break_leaves_the_cursor_at_column_zero(#[case] 
 
     session.paint(&prompt, buffer, "");
 
-    assert!(session.painter.large_buffer);
+    assert!(session.painter.taller_than_the_screen_for_test());
     assert_eq!(session.screen.cursor().0, 0);
 }
 
 // A buffer taller than the screen is drawn as a viewport onto its tail. Which
-// rows scroll off is decided by `compute_layout` counting `str::lines()`, so a
-// single line wrapping past the bottom reads as fitting: the paint emits one
-// row too many and the terminal scrolls, on every paint.
+// rows scroll off is counted in rows of the screen, not in lines of the
+// buffer: a single line wrapping past the bottom does not read as fitting,
+// which would emit a row too many and scroll the terminal on every paint.
 #[test]
-#[ignore = "compute_layout counts logical lines, not wrapped rows"]
 fn large_buffer_of_one_wrapped_line_stays_on_screen() {
     let mut session = Session::new(80, 5, 0);
     let prompt = FixedPrompt::new("> ", "");
@@ -520,7 +509,7 @@ fn a_multi_line_hint_gets_the_multiline_indicator() {
         .dimmed()
         .paint("\n  foo: S,\n}")
         .to_string();
-    let hint = crate::painting::continue_hint_lines(hint, &prompt, true, None, false);
+    let hint = crate::painting::continue_hint_lines(hint, &prompt, true, None);
     let mut session = Session::new(20, 6, 0);
 
     session.paint_with(&prompt, "struct E {", &hint, "", None);
@@ -575,13 +564,10 @@ fn status_line_sits_between_the_buffer_and_a_menu() {
         ["> pwd", "status", "m1", "m2", ""]
     );
     assert_eq!(session.screen.cursor(), (5, 1));
+    // Rows of the frame, which starts on screen row 1.
     assert_eq!(
-        session
-            .painter
-            .last_layout
-            .as_ref()
-            .map(|l| l.menu_start_row),
-        Some(Some(3))
+        session.painter.frame_menu_for_test().map(|(rows, _)| rows),
+        Some(2..4)
     );
 }
 
@@ -594,7 +580,7 @@ fn buffer_too_tall_for_the_status_line_draws_without_it() {
     session.paint_with(&FixedPrompt::new("> ", ""), "a\r\nb", "", "status", None);
 
     assert_eq!(session.screen.rows(), ["> a", "b", ""]);
-    assert!(!session.painter.large_buffer);
+    assert!(!session.painter.taller_than_the_screen_for_test());
     assert_eq!(session.screen.scrolled(), 0);
 }
 
@@ -633,9 +619,17 @@ fn a_paint_that_reserves_nothing_draws_no_status_rows() {
     session.paint(&prompt, "pwd", "");
 
     assert_eq!(session.screen.rows()[1..3], ["> pwd", ""]);
-    let layout = session.painter.last_layout.as_ref().expect("painted");
-    assert_eq!(layout.status_start_row, None);
     assert_eq!(session.painter.last_required_lines, 1);
+    assert_eq!(
+        session.painter.frame_map_for_test(),
+        Some(crate::painting::frame::region_map_of(
+            "
+             0 |> pwd|
+               |PPBBB|
+               |     $|
+            "
+        ))
+    );
 }
 
 // The rows are set aside before the menu sizes itself. A menu that cannot
@@ -656,7 +650,7 @@ fn a_menu_too_tall_for_the_status_line_draws_without_it() {
     );
 
     assert_eq!(session.screen.rows(), ["> pwd", "m1", "m2", "m3", ""]);
-    assert!(!session.painter.large_buffer);
+    assert!(!session.painter.taller_than_the_screen_for_test());
 }
 
 // A status ending in a line break would print it after the last row it was
@@ -696,15 +690,11 @@ fn click_on_the_status_line_above_a_menu_lands_nowhere() {
         )
         .expect("repaint_buffer failed");
     session.screen.sync(session.painter.stdout.captured());
-    let layout = session.painter.last_layout.as_ref().expect("painted");
-    let snapshot = session
-        .painter
-        .render_snapshot(&lines, Some(&menu), "a", "\nb", layout);
 
     assert_eq!(session.screen.row(2), "status");
     assert_eq!(
-        session.painter.screen_to_buffer_offset(&snapshot, 0, 2),
-        None
+        session.painter.click_in_frame(0, 2, "a\nb"),
+        Some(FrameClick::Nothing)
     );
 }
 
@@ -712,7 +702,7 @@ fn click_on_the_status_line_above_a_menu_lands_nowhere() {
 type Paint<'a> = &'a dyn Fn(&mut Session);
 
 /// Drawing `second` over `first` must leave what `second` leaves on a blank
-/// screen: a paint that no longer erases first has to remove whatever of the
+/// screen: a paint does not erase first, so it has to remove whatever of the
 /// old one it does not cover, or it stays for good.
 fn assert_nothing_left_over(size: (u16, u16), first: Paint, second: Paint) {
     let mut over = Session::new(size.0, size.1, 1);
@@ -877,36 +867,32 @@ fn status_line_and_footer_draw_in_place(
     assert_drawn_in_place((20, 8), first, second);
 }
 
-// A wrapping status line or footer has no certain width, so the paint erases
-// first, and still leaves nothing behind.
+// A status line or footer that wraps still leaves nothing behind of the
+// paint before it.
 #[rstest::rstest]
 #[case::a_wrapping_status_line("0123456789abcdefghijklmn", "")]
 #[case::a_wrapping_footer("status", "0123456789abcdefghijklmn")]
-fn a_wrapping_status_line_or_footer_erases_first(#[case] status: &str, #[case] footer: &str) {
+fn a_wrapping_status_line_or_footer_leaves_nothing_behind(
+    #[case] status: &str,
+    #[case] footer: &str,
+) {
     let prompt = FixedPrompt::new("> ", "");
     let first: Paint = &|s| s.paint_with_footer(&prompt, "ls", "", "status", "", None, false);
     let second: Paint = &|s| s.paint_with_footer(&prompt, "lsx", "", status, footer, None, false);
     assert_nothing_left_over((20, 8), first, second);
-
-    let mut session = Session::new(20, 8, 1);
-    first(&mut session);
-    let start = session.painter.stdout.captured().len();
-    second(&mut session);
-    let paint = String::from_utf8_lossy(&session.painter.stdout.captured()[start..]).into_owned();
-    assert!(paint.contains("\x1b[2;1H\x1b[J"), "{paint:?}");
 }
 
-// Not drawn in place, since the painter cannot be sure where the text ends:
-// a line reaching the right margin leaves the wrap pending, where an erase
-// takes the last cell on some terminals, and terminals disagree on how wide
-// an ambiguous-width character is. The right prompt counts too: it is placed
-// by its width and nothing is erased behind it. Such a paint erases first as
-// before, and still has to leave nothing behind.
+// Where the painter cannot be sure where the text ends: a line reaching the
+// right margin leaves the wrap pending, where an erase takes the last cell on
+// some terminals, and terminals disagree on how wide an ambiguous-width
+// character is. The right prompt counts too: it is placed by its width. The
+// frame writes each row whole and clears what is left of the old one after
+// it, so such a paint still leaves nothing behind.
 #[rstest::rstest]
 #[case::a_line_reaching_the_margin("", "abcdefgh")]
 #[case::an_ambiguous_width("", "\u{a7} 1")]
 #[case::an_uncertain_right_prompt("\u{e0a0}", "hi")]
-fn a_paint_that_erases_first_leaves_nothing_behind(
+fn a_paint_of_uncertain_width_leaves_nothing_behind(
     #[case] right: &'static str,
     #[case] second: &str,
 ) {
@@ -914,59 +900,54 @@ fn a_paint_that_erases_first_leaves_nothing_behind(
     let first: Paint = &|s| s.paint(&prompt, "one\ntwo\nthree", "");
     let second: Paint = &|s| s.paint(&prompt, second, "");
     assert_nothing_left_over((10, 6), first, second);
-
-    // Erasing first is the streaming painter's way there. The frame writes
-    // each row whole and clears what is left of the old one after it.
-    let mut session = Session::new(10, 6, 1);
-    session.painter.set_paints_frames(false);
-    first(&mut session);
-    let start = session.painter.stdout.captured().len();
-    second(&mut session);
-    let paint = String::from_utf8_lossy(&session.painter.stdout.captured()[start..]).into_owned();
-    assert!(paint.contains("\x1b[2;1H\x1b[J"), "{paint:?}");
 }
 
-// The frame painter. While it replaces the streaming painter, the streaming
-// one is the oracle: a paint through either must leave the same screen.
+// The block as a frame: what a paint leaves on screen below the host's
+// output.
 
-/// `paint` through the streaming painter and through the frame, each from
-/// the same screen, and what each left: rows with scrollback, and cursor.
-fn both_painters(
+/// What `paint` leaves on a screen that holds `output`: rows with
+/// scrollback, and cursor.
+fn painted(
     output: &[&str],
     (width, height): (u16, u16),
     paint: &dyn Fn(&mut Session),
-) -> [(Vec<String>, (u16, u16)); 2] {
-    [false, true].map(|frames| {
-        let mut session = Session::after_output(width, height, output);
-        session.painter.set_paints_frames(frames);
-        paint(&mut session);
-        (session.history(), session.screen.cursor())
-    })
+) -> (Vec<String>, (u16, u16)) {
+    let mut session = Session::after_output(width, height, output);
+    paint(&mut session);
+    (session.history(), session.screen.cursor())
 }
 
 #[rstest::rstest]
-#[case::a_typed_line("> ", "", "hello", "")]
-#[case::the_cursor_mid_line("> ", "", "hel", "lo")]
-#[case::a_prompt_over_two_rows("~/dir\n", "> ", "ls", "")]
-#[case::a_line_that_wraps("> ", "", "abcdefghijklmn", "")]
-#[case::a_line_that_fills_the_width("> ", "", "abcdefgh", "")]
-#[case::a_buffer_over_two_rows("> ", "", "ab\ncd", "")]
-fn the_frame_leaves_the_screen_the_streaming_painter_does(
-    #[case] left: &'static str,
-    #[case] indicator: &'static str,
-    #[case] before: &str,
-    #[case] after: &str,
+#[case::a_typed_line(("> ", ""), ("hello", ""), &["> hello"], (7, 1))]
+#[case::the_cursor_mid_line(("> ", ""), ("hel", "lo"), &["> hello"], (5, 1))]
+#[case::a_prompt_over_two_rows(("~/dir\n", "> "), ("ls", ""), &["~/dir", "> ls"], (4, 2))]
+#[case::a_line_that_wraps(
+    ("> ", ""),
+    ("abcdefghijklmn", ""),
+    &["> abcdefgh", "ijklmn"],
+    (6, 2)
+)]
+#[case::a_line_that_fills_the_width(("> ", ""), ("abcdefgh", ""), &["> abcdefgh"], (0, 2))]
+#[case::a_buffer_over_two_rows(("> ", ""), ("ab\ncd", ""), &["> ab", "cd"], (2, 2))]
+fn a_paint_draws_the_block_below_the_host_output(
+    #[case] (left, indicator): (&'static str, &'static str),
+    #[case] (before, after): (&str, &str),
+    #[case] block: &[&str],
+    #[case] cursor: (u16, u16),
 ) {
     let prompt = FixedPrompt::new(left, indicator);
-    let [streaming, frame] = both_painters(&["out"], (10, 6), &|s| s.paint(&prompt, before, after));
-    assert_eq!(frame, streaming);
+
+    let screen = painted(&["out"], (10, 6), &|s| s.paint(&prompt, before, after));
+
+    assert_eq!(screen.0, [&["out"], block].concat());
+    assert_eq!(screen.1, cursor);
 }
 
-/// A line that wraps is one line to the terminal after either painter: it
-/// wrapped off each row of the line itself. No row of the screen shows
-/// that, so [`both_painters`] cannot see a painter that starts each row
-/// with a move, as the frame did. Such a line is not joined again when the
-/// window gets wider, and is copied with a break at every margin.
+/// A line that wraps is one line to the terminal: it wrapped off each row
+/// of the line itself. No row of the screen shows that, so [`painted`]
+/// cannot see a painter that starts each row with a move. Such a line is
+/// not joined again when the window gets wider, and is copied with a break
+/// at every margin.
 #[rstest::rstest]
 #[case::a_line_that_wraps("> ", "abcdefghijklmn", "", 1)]
 #[case::a_line_over_three_rows("> ", "abcdefghijklmnopqrstuvwxyz", "", 2)]
@@ -974,16 +955,14 @@ fn the_frame_leaves_the_screen_the_streaming_painter_does(
 #[case::a_prompt_that_wraps("a/long/prompt> ", "ls", "", 1)]
 #[case::a_line_that_fills_the_width("> ", "abcdefgh", "", 0)]
 #[case::a_buffer_over_two_rows("> ", "ab\ncd", "", 0)]
-fn the_terminal_takes_a_wrapped_line_for_one_after_either_painter(
+fn the_terminal_takes_a_wrapped_line_for_one(
     #[case] left: &'static str,
     #[case] before: &str,
     #[case] after: &str,
     #[case] wraps: usize,
-    #[values(false, true)] frames: bool,
 ) {
     let prompt = FixedPrompt::new(left, "");
     let mut session = Session::after_output(10, 6, &["out"]);
-    session.painter.set_paints_frames(frames);
     session.paint(&prompt, before, after);
     // A second paint, as every keystroke is one: the rows are written over
     // themselves and have to stay one line.
@@ -1000,7 +979,6 @@ fn the_terminal_takes_a_wrapped_line_for_one_after_either_painter(
 #[test]
 fn the_frame_draws_the_continuation_after_each_buffer_newline() {
     let mut session = Session::after_output(20, 6, &["out"]);
-    session.painter.set_paints_frames(true);
     let prompt = FixedPrompt::new("> ", "").with_multiline("::: ");
     let buffer = [crate::painting::frame::Span {
         text: "ab\ncd".into(),
@@ -1021,7 +999,6 @@ fn the_frame_draws_the_continuation_after_each_buffer_newline() {
 #[test]
 fn a_frame_growing_past_the_last_row_scrolls_by_what_it_lacks() {
     let mut session = Session::after_output(10, 4, &["a", "b", "c"]);
-    session.painter.set_paints_frames(true);
     let prompt = FixedPrompt::new("> ", "");
 
     session.paint(&prompt, "x", "");
@@ -1035,7 +1012,6 @@ fn a_frame_growing_past_the_last_row_scrolls_by_what_it_lacks() {
 #[test]
 fn a_frame_taller_than_the_screen_shows_its_bottom_from_the_top_row() {
     let mut session = Session::after_output(10, 3, &["out"]);
-    session.painter.set_paints_frames(true);
 
     session.paint(&FixedPrompt::new("> ", ""), "1\n2\n3\n4\n5", "");
 
@@ -1043,13 +1019,11 @@ fn a_frame_taller_than_the_screen_shows_its_bottom_from_the_top_row() {
     assert_eq!(session.screen.cursor(), (1, 2));
 }
 
-/// A frame painter on a screen 3 rows tall, its prompt below one row of
-/// output, on a row it knows or drawn from the cursor.
+/// A session on a screen 3 rows tall, its prompt below one row of output,
+/// on a row it knows or drawn from the cursor.
 fn short_screen_session(anchored: bool) -> Session {
     if anchored {
-        let mut session = Session::after_output(10, 3, &["out"]);
-        session.painter.set_paints_frames(true);
-        session
+        Session::after_output(10, 3, &["out"])
     } else {
         from_the_cursor(10, 3, &["out"], "")
     }
@@ -1139,11 +1113,9 @@ fn a_tall_frame_grown_by_a_row_writes_only_that_row(#[values(false, true)] ancho
 fn a_frame_taller_than_the_screen_keeps_its_top_while_the_cursor_row_fits() {
     let prompt = FixedPrompt::new("", "> ");
 
-    let [streaming, frame] =
-        both_painters(&[], (10, 3), &|s| s.paint(&prompt, "1\n2", "\n3\n4\n5"));
+    let screen = painted(&[], (10, 3), &|s| s.paint(&prompt, "1\n2", "\n3\n4\n5"));
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame, (vec!["> 1".into(), "2".into(), "3".into()], (1, 1)));
+    assert_eq!(screen, (vec!["> 1".into(), "2".into(), "3".into()], (1, 1)));
 }
 
 /// After a resize the terminal has reflowed the block and reports only the
@@ -1180,14 +1152,13 @@ fn after_a_resize_the_frame_draws_over_the_block_the_terminal_reflowed(
 ) {
     let prompt = FixedPrompt::new(left, indicator);
 
-    let [streaming, frame] = both_painters(&["out"], (10, 6), &|s| {
+    let screen = painted(&["out"], (10, 6), &|s| {
         s.host_output(reflowed.as_bytes());
         s.painter.handle_resize(10, 6);
         s.paint(&prompt, before, after);
     });
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame.0, [&["out"], block].concat());
+    assert_eq!(screen.0, [&["out"], block].concat());
 }
 
 /// A shrink can leave the top of the block in scrollback. The frame then
@@ -1197,15 +1168,14 @@ fn after_a_resize_the_frame_draws_over_the_block_the_terminal_reflowed(
 fn after_a_resize_a_frame_taller_than_the_screen_scrolls_nothing() {
     let prompt = FixedPrompt::new("> ", "");
 
-    let [streaming, frame] = both_painters(&[], (10, 3), &|s| {
+    let screen = painted(&[], (10, 3), &|s| {
         s.host_output(b"out\r\n> 1\r\n2\r\n3\r\n4\r\n5");
         s.painter.handle_resize(10, 3);
         s.paint(&prompt, "1\n2\n3\n4\n5", "");
     });
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame.0, ["out", "> 1", "2", "3", "4", "5"]);
-    assert_eq!(frame.1, (1, 2));
+    assert_eq!(screen.0, ["out", "> 1", "2", "3", "4", "5"]);
+    assert_eq!(screen.1, (1, 2));
 }
 
 /// A window that is dragged is ahead of its events: the terminal has 10
@@ -1219,7 +1189,7 @@ fn a_resize_event_behind_the_terminal_does_not_move_the_block() {
     let prompt = FixedPrompt::new("> ", "");
     let text = "abcdefghijklmnopqrst";
 
-    let [streaming, frame] = both_painters(&["out"], (10, 6), &|s| {
+    let screen = painted(&["out"], (10, 6), &|s| {
         // As the terminal reflowed it for 10 columns.
         s.host_output(b"> abcdefghijklmnopqrst");
         s.painter.stdout.terminal_is_now((10, 6));
@@ -1229,9 +1199,8 @@ fn a_resize_event_behind_the_terminal_does_not_move_the_block() {
         s.paint(&prompt, text, "");
     });
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame.0, ["out", "> abcdefgh", "ijklmnopqr", "st"]);
-    assert_eq!(frame.1, (2, 3));
+    assert_eq!(screen.0, ["out", "> abcdefgh", "ijklmnopqr", "st"]);
+    assert_eq!(screen.1, (2, 3));
 }
 
 /// A paint may come before any event of a resize is read. The painter
@@ -1259,13 +1228,9 @@ fn a_paint_catches_up_with_a_terminal_whose_width_changed() {
 /// the fresh line scrolls. Repaints mark the prompt with `P`, which does not
 /// move the cursor. A new prompt, a resize, an external message or a
 /// re-anchor to another row sends `A` again, for the row the prompt is on now.
-///
-/// Through either painter: both choose the marker with
-/// `Painter::primary_prompt_marker`.
-#[rstest::rstest]
-fn the_full_prompt_start_goes_out_once_per_prompt(#[values(false, true)] frames: bool) {
+#[test]
+fn the_full_prompt_start_goes_out_once_per_prompt() {
     let mut session = Session::new(20, 10, 3);
-    session.painter.set_paints_frames(frames);
     session
         .painter
         .set_semantic_markers(Some(crate::Osc133Markers::boxed()));
@@ -1316,7 +1281,6 @@ fn the_full_prompt_start_goes_out_once_per_prompt(#[values(false, true)] frames:
         s.paint(&prompt, "", "");
     });
     assert_eq!(next_prompt, 1);
-    assert_eq!(session.painter.painted_frame.is_some(), frames);
 }
 
 // Tabs. A terminal moves its cursor to the next stop for a tab and draws
@@ -1346,11 +1310,10 @@ fn text_after_a_tab_starts_on_the_tabs_stop(
 ) {
     let prompt = FixedPrompt::new(left, indicator);
 
-    let [streaming, frame] = both_painters(&[], (width, 6), &|s| s.paint(&prompt, before, after));
+    let screen = painted(&[], (width, 6), &|s| s.paint(&prompt, before, after));
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame.0, rows);
-    assert_eq!(frame.1, cursor);
+    assert_eq!(screen.0, rows);
+    assert_eq!(screen.1, cursor);
 }
 
 /// A row that now starts with a tab must lose what the paint before had
@@ -1360,39 +1323,34 @@ fn text_after_a_tab_starts_on_the_tabs_stop(
 fn a_tab_leaves_nothing_of_the_paint_before_under_it() {
     let prompt = FixedPrompt::new("> ", "");
 
-    let [streaming, frame] = both_painters(&[], (30, 6), &|s| {
+    let screen = painted(&[], (30, 6), &|s| {
         s.paint(&prompt, "def a [] {\n. \techo\n. }", "");
         s.paint(&prompt, "def a [] {\n\techo\n}", "");
     });
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame.0, ["> def a [] {", "        echo", "}"]);
-    assert_eq!(frame.1, (1, 2));
+    assert_eq!(screen.0, ["> def a [] {", "        echo", "}"]);
+    assert_eq!(screen.1, (1, 2));
 }
 
-/// Where the next stop lies past the right margin the two painters differ,
-/// and each is pinned as it is. The streaming painter sends the tab, which a
-/// terminal stops on the last column, so the tab takes no column there and
-/// the text after it runs on. The frame wraps the tab's blanks like text.
+/// Where the next stop lies past the right margin, the tab's blanks wrap
+/// like text. A tab sent to the terminal would stop on the last column and
+/// take no column there, and the text after it would run on.
 #[test]
-fn a_tab_whose_stop_is_past_the_margin_wraps_in_the_frame_only() {
+fn a_tab_whose_stop_is_past_the_margin_wraps_like_text() {
     let prompt = FixedPrompt::new("", "");
 
-    let [streaming, frame] = both_painters(&[], (10, 6), &|s| s.paint(&prompt, "abcdefghi\tj", ""));
+    let screen = painted(&[], (10, 6), &|s| s.paint(&prompt, "abcdefghi\tj", ""));
 
-    assert_eq!(streaming, (vec!["abcdefghij".into()], (0, 1)));
-    assert_eq!(frame, (vec!["abcdefghi".into(), "      j".into()], (7, 1)));
+    assert_eq!(screen, (vec!["abcdefghi".into(), "      j".into()], (7, 1)));
 }
 
 // Clicks through the frame. The painter keeps the frame of the last paint
 // with the anchor and the screen size it was drawn for, and answers from it
 // only while it still holds both.
 
-/// A session that paints frames, with `> ab` and `cd` painted below one row
-/// of host output.
+/// A session with `> ab` and `cd` painted below one row of host output.
 fn frame_session() -> Session {
     let mut session = Session::after_output(20, 6, &["out"]);
-    session.painter.set_paints_frames(true);
     session.paint(&FixedPrompt::new("> ", ""), "ab\ncd", "");
     session
 }
@@ -1423,7 +1381,6 @@ fn a_screen_cell_maps_to_the_frame_cell_drawn_on_it() {
 fn a_screen_cell_maps_through_the_first_frame_row_shown() {
     use crate::painting::frame::{Hit, Source};
     let mut session = Session::new(10, 3, 0);
-    session.painter.set_paints_frames(true);
 
     session.paint(&FixedPrompt::new("> ", ""), "1\n2\n3\n4\n5", "");
 
@@ -1450,10 +1407,6 @@ fn a_screen_cell_maps_through_the_first_frame_row_shown() {
     s.painter
         .initialize_prompt_position_with_size((20, 6), None)
         .expect("no anchor");
-})]
-#[case::a_paint_by_the_streaming_painter(|s: &mut Session| {
-    s.painter.set_paints_frames(false);
-    s.paint(&FixedPrompt::new("> ", ""), "ab\ncd", "");
 })]
 fn the_frame_of_a_paint_is_not_asked_once_something_else_drew(#[case] then: fn(&mut Session)) {
     let mut session = frame_session();
@@ -1483,11 +1436,10 @@ fn an_anchor_that_is_only_stale_keeps_the_frame() {
     );
 }
 
-/// The region map of the frame on screen says what each of its cells is. It
-/// goes with the frame: a paint by the streaming painter leaves none.
+/// The region map of the frame on screen says what each of its cells is.
 #[test]
 fn the_painter_hands_out_the_map_of_the_frame_on_screen() {
-    let mut session = frame_session();
+    let session = frame_session();
 
     assert_eq!(
         session.painter.frame_map_for_test(),
@@ -1502,57 +1454,48 @@ fn the_painter_hands_out_the_map_of_the_frame_on_screen() {
             "
         ))
     );
-
-    session.painter.set_paints_frames(false);
-    session.paint(&FixedPrompt::new("> ", ""), "ab", "");
-    assert_eq!(session.painter.frame_map_for_test(), None);
 }
 
 // The status line and the prompt footer as rows of the frame.
 
-/// As [`both_painters`], for a paint the frame has to draw itself. A paint
-/// that fell back to the streaming painter would compare it with itself and
-/// pass for nothing, so the last paint of the frame session must have left
-/// a frame.
-fn both_painters_through_the_frame(
-    output: &[&str],
-    (width, height): (u16, u16),
-    paint: &dyn Fn(&mut Session),
-) -> [(Vec<String>, (u16, u16)); 2] {
-    [false, true].map(|frames| {
-        let mut session = Session::after_output(width, height, output);
-        session.painter.set_paints_frames(frames);
-        paint(&mut session);
-        assert_eq!(
-            session.painter.painted_frame.is_some(),
-            frames,
-            "the frame painter did not draw the paint it was asked for"
-        );
-        (session.history(), session.screen.cursor())
-    })
-}
-
-/// A wrapping line in each, and one that fills the width exactly, which
-/// wraps onto no row of its own.
+/// The status line below the buffer and its hint, the footer below the
+/// status line. A wrapping line in each, and one that fills the width
+/// exactly, which wraps onto no row of its own.
 #[rstest::rstest]
-#[case::a_status_line("status", "")]
-#[case::a_footer("", "footer")]
-#[case::both("status", "footer")]
-#[case::lines_in_each("error: x\nhelp: y", "f1\nf2")]
-#[case::a_status_line_that_wraps("0123456789abcdefghijklmn", "f")]
-#[case::a_footer_that_wraps("status", "0123456789abcdefghijklmn")]
-#[case::both_wrapping("0123456789abcdefghijklmn", "0123456789abcdefghijklmnopqrstuvwxyz")]
-#[case::a_status_line_that_fills_the_width("0123456789abcdefghij", "f")]
-#[case::a_wide_grapheme_at_the_margin("0123456789abcdefghiあ", "")]
-#[case::a_styled_status_line("\x1b[31merror\x1b[0m: x", "\x1b[2mf\x1b[0m")]
-fn the_frame_draws_the_status_line_and_the_footer_where_the_streaming_painter_does(
+#[case::a_status_line("status", "", &["status"])]
+#[case::a_footer("", "footer", &["footer"])]
+#[case::both("status", "footer", &["status", "footer"])]
+#[case::lines_in_each("error: x\nhelp: y", "f1\nf2", &["error: x", "help: y", "f1", "f2"])]
+#[case::a_status_line_that_wraps(
+    "0123456789abcdefghijklmn",
+    "f",
+    &["0123456789abcdefghij", "klmn", "f"]
+)]
+#[case::a_footer_that_wraps(
+    "status",
+    "0123456789abcdefghijklmn",
+    &["status", "0123456789abcdefghij", "klmn"]
+)]
+#[case::both_wrapping(
+    "0123456789abcdefghijklmn",
+    "0123456789abcdefghijklmnopqrstuvwxyz",
+    &["0123456789abcdefghij", "klmn", "0123456789abcdefghij", "klmnopqrstuvwxyz"]
+)]
+#[case::a_status_line_that_fills_the_width(
+    "0123456789abcdefghij",
+    "f",
+    &["0123456789abcdefghij", "f"]
+)]
+#[case::a_wide_grapheme_at_the_margin("0123456789abcdefghiあ", "", &["0123456789abcdefghi", "あ"])]
+fn the_status_line_and_the_footer_are_rows_below_the_buffer(
     #[case] status: &str,
     #[case] footer: &str,
+    #[case] below: &[&str],
     #[values(false, true)] use_ansi_coloring: bool,
 ) {
     let prompt = FixedPrompt::new("> ", "");
 
-    let [streaming, frame] = both_painters_through_the_frame(&["out"], (20, 9), &|s| {
+    let screen = painted(&["out"], (20, 9), &|s| {
         s.paint_with_footer(
             &prompt,
             "ls",
@@ -1564,21 +1507,48 @@ fn the_frame_draws_the_status_line_and_the_footer_where_the_streaming_painter_do
         );
     });
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame.1, (4, 1));
+    assert_eq!(screen.0, [&["out", "> ls -l"], below].concat());
+    assert_eq!(screen.1, (4, 1));
+}
+
+/// A status line and a footer that bring styles take the rows of their
+/// text with coloring on. With it off the escapes show escaped, as control
+/// characters do in the buffer, and count as text.
+#[rstest::rstest]
+#[case::coloring_on(true, &["error: x", "f"])]
+#[case::coloring_off(false, &["^[[31merror^[[0m: x", "^[[2mf^[[0m"])]
+fn a_styled_status_line_and_footer_are_rows_below_the_buffer(
+    #[case] use_ansi_coloring: bool,
+    #[case] below: &[&str],
+) {
+    let prompt = FixedPrompt::new("> ", "");
+
+    let screen = painted(&["out"], (20, 9), &|s| {
+        s.paint_with_footer(
+            &prompt,
+            "ls",
+            " -l",
+            "\x1b[31merror\x1b[0m: x",
+            "\x1b[2mf\x1b[0m",
+            None,
+            use_ansi_coloring,
+        );
+    });
+
+    assert_eq!(screen.0, [&["out", "> ls -l"], below].concat());
+    assert_eq!(screen.1, (4, 1));
 }
 
 #[test]
 fn the_frame_puts_the_status_line_below_the_buffer_and_the_footer_below_it() {
     let prompt = FixedPrompt::new("> ", "");
 
-    let [streaming, frame] = both_painters_through_the_frame(&["out"], (10, 8), &|s| {
+    let screen = painted(&["out"], (10, 8), &|s| {
         s.paint_with_footer(&prompt, "abcdefghij", "", "status", "f1\nf2", None, false);
     });
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame.0, ["out", "> abcdefgh", "ij", "status", "f1", "f2"]);
-    assert_eq!(frame.1, (2, 2));
+    assert_eq!(screen.0, ["out", "> abcdefgh", "ij", "status", "f1", "f2"]);
+    assert_eq!(screen.1, (2, 2));
 }
 
 /// What a buffer of `lines` lines keeps of a one-row status line and a
@@ -1601,12 +1571,11 @@ fn rows_are_given_up_from_the_footer_to_the_status_line_to_the_buffer(
         .collect::<Vec<_>>()
         .join("\n");
 
-    let [streaming, frame] = both_painters_through_the_frame(&[], (20, 6), &|s| {
+    let screen = painted(&[], (20, 6), &|s| {
         s.paint_with_footer(&prompt, &buffer, "", "status", "f1\nf2", None, false);
     });
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame.0, rows);
+    assert_eq!(screen.0, rows);
 }
 
 /// A buffer taller than the screen shows neither, and its last rows as it
@@ -1615,13 +1584,12 @@ fn rows_are_given_up_from_the_footer_to_the_status_line_to_the_buffer(
 fn a_buffer_taller_than_the_screen_shows_no_status_line_or_footer() {
     let prompt = FixedPrompt::new("> ", "");
 
-    let [streaming, frame] = both_painters_through_the_frame(&[], (20, 4), &|s| {
+    let screen = painted(&[], (20, 4), &|s| {
         s.paint_with_footer(&prompt, "1\n2\n3\n4\n5\n6", "", "status", "f", None, false);
     });
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame.0, ["3", "4", "5", "6"]);
-    assert_eq!(frame.1, (1, 3));
+    assert_eq!(screen.0, ["3", "4", "5", "6"]);
+    assert_eq!(screen.1, (1, 3));
 }
 
 /// The rows are part of what the paint makes room for, so a prompt on the
@@ -1630,25 +1598,24 @@ fn a_buffer_taller_than_the_screen_shows_no_status_line_or_footer() {
 fn typing_under_a_status_line_and_a_footer_moves_neither() {
     let prompt = FixedPrompt::new("> ", "");
     let typed = |buffer: &'static str| {
-        both_painters_through_the_frame(&["o1", "o2", "o3"], (20, 4), &|s| {
+        painted(&["o1", "o2", "o3"], (20, 4), &|s| {
             for end in 1..=buffer.len() {
                 s.paint_with_footer(&prompt, &buffer[..end], "", "status", "footer", None, false);
             }
         })
     };
 
-    let [streaming, frame] = typed("abc");
+    let screen = typed("abc");
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame.0, ["o1", "o2", "o3", "> abc", "status", "footer"]);
-    assert_eq!(typed("a")[1].0[4..], frame.0[4..]);
+    assert_eq!(screen.0, ["o1", "o2", "o3", "> abc", "status", "footer"]);
+    assert_eq!(typed("a").0[4..], screen.0[4..]);
 }
 
 #[test]
 fn a_status_line_that_goes_away_leaves_no_rows_behind() {
     let prompt = FixedPrompt::new("> ", "");
 
-    let [streaming, frame] = both_painters_through_the_frame(&["out"], (20, 6), &|s| {
+    let screen = painted(&["out"], (20, 6), &|s| {
         s.paint_with_footer(
             &prompt,
             "ls",
@@ -1661,8 +1628,7 @@ fn a_status_line_that_goes_away_leaves_no_rows_behind() {
         s.paint_with_footer(&prompt, "ls", "", "", "", None, false);
     });
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame.0, ["out", "> ls"]);
+    assert_eq!(screen.0, ["out", "> ls"]);
 }
 
 /// A reservation is for the paint after it. History search paints without
@@ -1676,7 +1642,7 @@ fn a_paint_that_reserves_no_rows_draws_no_status_line_or_footer(
 ) {
     let prompt = FixedPrompt::new("> ", "");
 
-    let [streaming, frame] = both_painters_through_the_frame(&["out"], (20, 6), &|s| {
+    let screen = painted(&["out"], (20, 6), &|s| {
         s.paint_with_footer(&prompt, "pwd", "", "status", "footer", None, false);
         let lines = PromptLines::new(&prompt, PromptEditMode::Default, None, "pwd", "", "")
             .with_status(status, false)
@@ -1687,8 +1653,7 @@ fn a_paint_that_reserves_no_rows_draws_no_status_line_or_footer(
         s.screen.sync(s.painter.stdout.captured());
     });
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame.0, ["out", "> pwd"]);
+    assert_eq!(screen.0, ["out", "> pwd"]);
 }
 
 /// The exit path erases what is below the cursor, the status line and the
@@ -1697,7 +1662,7 @@ fn a_paint_that_reserves_no_rows_draws_no_status_line_or_footer(
 fn the_exit_paint_takes_the_status_line_and_the_footer_away() {
     let prompt = FixedPrompt::new("> ", "");
 
-    let [streaming, frame] = both_painters_through_the_frame(&["out"], (20, 8), &|s| {
+    let screen = painted(&["out"], (20, 8), &|s| {
         let lines = PromptLines::new(&prompt, PromptEditMode::Default, None, "a", "b\nc", "")
             .with_status("status", false)
             .with_footer("footer", false);
@@ -1709,21 +1674,19 @@ fn the_exit_paint_takes_the_status_line_and_the_footer_away() {
         s.screen.sync(s.painter.stdout.captured());
     });
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame.0, ["out", "> ab", "c"]);
-    assert_eq!(frame.1, (0, 3));
+    assert_eq!(screen.0, ["out", "> ab", "c"]);
+    assert_eq!(screen.1, (0, 3));
 }
 
-/// A buffer whose last line is empty, with the cursor above it. The
-/// streaming painter counts the rows of the block with `lines`, which drops
-/// that line, and draws the status line on its row. The frame keeps the row
-/// the buffer has and starts the status line below it, as both do once the
-/// cursor is on that line.
+/// A buffer whose last line is empty, with the cursor above it. The empty
+/// line is a row of the buffer, and the status line starts below it, as it
+/// does once the cursor is on that line. Counted with `str::lines`, which
+/// drops that line, the status line would be drawn on its row.
 #[test]
-fn only_the_frame_keeps_an_empty_last_line_above_the_status_line() {
+fn an_empty_last_line_stays_above_the_status_line() {
     let prompt = FixedPrompt::new("> ", "");
 
-    let [streaming, frame] = both_painters_through_the_frame(&[], (20, 8), &|s| {
+    let screen = painted(&[], (20, 8), &|s| {
         let lines = PromptLines::new(&prompt, PromptEditMode::Default, None, "a", "\nb\n", "")
             .with_status("status", false);
         super::tests::reserve_status(&mut s.painter, &lines);
@@ -1733,15 +1696,13 @@ fn only_the_frame_keeps_an_empty_last_line_above_the_status_line() {
         s.screen.sync(s.painter.stdout.captured());
     });
 
-    assert_eq!(streaming.0, ["> a", "b", "status"]);
-    assert_eq!(frame.0, ["> a", "b", "", "status"]);
-    assert_eq!(frame.1, streaming.1);
+    assert_eq!(screen.0, ["> a", "b", "", "status"]);
+    assert_eq!(screen.1, (3, 0));
 }
 
 #[test]
 fn a_click_on_the_status_line_or_the_footer_lands_nowhere() {
     let mut session = Session::new(20, 8, 0);
-    session.painter.set_paints_frames(true);
     session.paint_with_footer(
         &FixedPrompt::new("> ", ""),
         "ab",
@@ -1768,10 +1729,9 @@ fn a_click_on_the_status_line_or_the_footer_lands_nowhere() {
 // The right prompt as cells of the frame, on 20 columns below one row of
 // host output.
 
-/// The screen each painter leaves after `paint`, which the frame has to
-/// draw itself.
-fn right_prompt_through_both(paint: &dyn Fn(&mut Session)) -> [(Vec<String>, (u16, u16)); 2] {
-    both_painters_through_the_frame(&["out"], (20, 6), paint)
+/// The screen `paint` leaves there.
+fn painted_below_output(paint: &dyn Fn(&mut Session)) -> (Vec<String>, (u16, u16)) {
+    painted(&["out"], (20, 6), paint)
 }
 
 /// `text` then `right`, which ends on the last of 20 columns.
@@ -1803,9 +1763,8 @@ fn the_right_prompt_is_on_the_row_the_prompt_asks_for(
 ) {
     let prompt = FixedPrompt::new(left, indicator).with_right("RIGHT", on_last_line);
 
-    let [streaming, frame] = right_prompt_through_both(&|s| s.paint(&prompt, "hi", ""));
+    let screen = painted_below_output(&|s| s.paint(&prompt, "hi", ""));
 
-    assert_eq!(frame, streaming);
     let rows: Vec<String> = block
         .iter()
         .map(|(text, has_right)| match has_right {
@@ -1813,9 +1772,9 @@ fn the_right_prompt_is_on_the_row_the_prompt_asks_for(
             false => (*text).to_owned(),
         })
         .collect();
-    assert_eq!(frame.0[1..=rows.len()], rows);
+    assert_eq!(screen.0[1..=rows.len()], rows);
     let last = u16::try_from(block.len()).expect("a few rows");
-    assert_eq!(frame.1, (4, last));
+    assert_eq!(screen.1, (4, last));
 }
 
 /// The right prompt is hidden when the text on its row reaches into its
@@ -1850,7 +1809,7 @@ fn the_right_prompt_is_hidden_while_its_row_reaches_into_it(
 ) {
     let prompt = FixedPrompt::new("> ", "").with_right("RIGHT", false);
 
-    let [streaming, frame] = right_prompt_through_both(&|s| {
+    let screen = painted_below_output(&|s| {
         let lines = PromptLines::new(&prompt, PromptEditMode::Default, None, before, after, hint);
         s.painter
             .repaint_buffer(&prompt, &lines, PromptEditMode::Default, None, false, &None)
@@ -1858,8 +1817,7 @@ fn the_right_prompt_is_hidden_while_its_row_reaches_into_it(
         s.screen.sync(s.painter.stdout.captured());
     });
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame.0[1..], *block);
+    assert_eq!(screen.0[1..], *block);
 }
 
 /// With the cursor inside the buffer the text after it counts as well.
@@ -1871,11 +1829,10 @@ fn the_text_after_the_cursor_reaches_the_right_prompt_too() {
         ("56789abc", "> 0123456789abcRIGHT"),
         ("56789abcd", "> 0123456789abcd"),
     ] {
-        let [streaming, frame] = right_prompt_through_both(&|s| s.paint(&prompt, "01234", after));
+        let screen = painted_below_output(&|s| s.paint(&prompt, "01234", after));
 
-        assert_eq!(frame, streaming);
-        assert_eq!(frame.0[1], row);
-        assert_eq!(frame.1, (7, 1));
+        assert_eq!(screen.0[1], row);
+        assert_eq!(screen.1, (7, 1));
     }
 }
 
@@ -1892,13 +1849,12 @@ fn the_right_prompt_goes_and_comes_back_with_the_room_for_it(
 ) {
     let prompt = FixedPrompt::new("> ", "").with_right("RIGHT", false);
 
-    let [streaming, frame] = right_prompt_through_both(&|s| {
+    let screen = painted_below_output(&|s| {
         s.paint(&prompt, first, "");
         s.paint(&prompt, second, "");
     });
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame.0, ["out", row]);
+    assert_eq!(screen.0, ["out", row]);
 }
 
 /// The region map of a frame with a right prompt: its cells are its own,
@@ -1907,7 +1863,6 @@ fn the_right_prompt_goes_and_comes_back_with_the_room_for_it(
 fn the_right_prompt_has_cells_of_its_own_in_the_frame() {
     use crate::painting::frame::region_map_of;
     let mut session = Session::new(20, 6, 0);
-    session.painter.set_paints_frames(true);
     let prompt = FixedPrompt::new("abc\n", "> ").with_right("RIGHT", true);
 
     session.paint(&prompt, "hi\nyou", "");
@@ -1942,138 +1897,116 @@ fn the_right_prompt_is_as_wide_as_what_it_draws(
 ) {
     let prompt = FixedPrompt::new("> ", "").with_right(right, false);
 
-    let [streaming, frame] = right_prompt_through_both(&|s| {
+    let screen = painted_below_output(&|s| {
         s.paint_with_footer(&prompt, "hi", "", "", "", None, use_ansi_coloring);
     });
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame.0[1], row);
-    assert_eq!(frame.1, (4, 1));
+    assert_eq!(screen.0[1], row);
+    assert_eq!(screen.1, (4, 1));
 }
 
-/// A tab in the right prompt. The frame draws it as the blanks to the next
-/// stop, counted from the right prompt's first column, and the whole of it
-/// ends on the margin. The streaming painter gives the tab no width, starts
-/// the right prompt that much too far right, and the terminal's own tab
-/// runs it into the margin.
+/// A tab in the right prompt is drawn as the blanks to the next stop,
+/// counted from the right prompt's first column, and the whole of it ends
+/// on the margin. Given no width, the tab would start the right prompt
+/// that much too far right, and the terminal's own tab would run it into
+/// the margin.
 #[test]
-fn only_the_frame_draws_a_tab_in_the_right_prompt_as_blanks() {
+fn a_tab_in_the_right_prompt_is_drawn_as_blanks() {
     let prompt = FixedPrompt::new("> ", "").with_right("a\tb", false);
 
-    let [streaming, frame] = right_prompt_through_both(&|s| s.paint(&prompt, "hi", ""));
+    let screen = painted_below_output(&|s| s.paint(&prompt, "hi", ""));
 
-    assert_eq!(frame.0[1], "> hi       a       b");
-    assert_eq!(frame.1, (4, 1));
-    assert_eq!(streaming.0[1], "> hi              ab");
+    assert_eq!(screen.0[1], "> hi       a       b");
+    assert_eq!(screen.1, (4, 1));
 }
 
 /// A wide grapheme that wraps leaves the last column of its row free. The
-/// line goes on below, so neither painter puts a right prompt there.
+/// line goes on below, so no right prompt is put there.
 #[test]
 fn a_column_a_wrap_left_free_takes_no_right_prompt() {
     let prompt = FixedPrompt::new("> ", "").with_right("R", false);
 
-    let [streaming, frame] =
-        both_painters_through_the_frame(&[], (10, 4), &|s| s.paint(&prompt, "1234567あ", ""));
+    let screen = painted(&[], (10, 4), &|s| s.paint(&prompt, "1234567あ", ""));
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame.0, ["> 1234567", "あ"]);
+    assert_eq!(screen.0, ["> 1234567", "あ"]);
 }
 
-// Where the painters differ on the right prompt. The streaming painter
-// measures whole lines of the text where the frame looks at the row, and
-// each of these is the frame's to get right.
+// Room for the right prompt is measured on the row it goes on, not on whole
+// lines of the text. Each of these is a case where the two differ.
 
 /// A left prompt that wraps, with the right prompt asked for on its last
-/// row. That row has room. The streaming painter measures the whole line
-/// of the prompt, finds it wider than the screen and hides the right
-/// prompt.
+/// row. That row has room, though the whole line of the prompt is wider
+/// than the screen.
 #[test]
-fn only_the_frame_finds_room_on_the_last_row_of_a_prompt_that_wraps() {
+fn a_prompt_that_wraps_has_room_for_the_right_prompt_on_its_last_row() {
     let prompt = FixedPrompt::new("0123456789abcdefghijkl", "> ").with_right("RIGHT", true);
 
-    let [streaming, frame] =
-        both_painters_through_the_frame(&[], (20, 6), &|s| s.paint(&prompt, "hi", ""));
+    let screen = painted(&[], (20, 6), &|s| s.paint(&prompt, "hi", ""));
 
-    assert_eq!(streaming.0, ["0123456789abcdefghij", "kl> hi"]);
-    assert_eq!(frame.0, ["0123456789abcdefghij", "kl> hi         RIGHT"]);
-    assert_eq!(frame.1, streaming.1);
+    assert_eq!(screen.0, ["0123456789abcdefghij", "kl> hi         RIGHT"]);
+    assert_eq!(screen.1, (6, 1));
 }
 
 /// A prompt ending in a newline, without an indicator: its last row is the
-/// one the buffer starts on. The streaming painter counts the newline as
-/// no row and draws the right prompt a row up, which is what
-/// `right_prompt_on_last_line_after_a_prompt_ending_in_newline` is ignored
-/// for.
+/// one the buffer starts on, and the right prompt goes there, not a row up.
 #[test]
-fn only_the_frame_puts_the_right_prompt_on_the_row_a_newline_opened() {
+fn the_right_prompt_is_on_the_row_a_newline_opened() {
     let prompt = FixedPrompt::new("abc\n", "").with_right("RIGHT", true);
 
-    let [streaming, frame] =
-        both_painters_through_the_frame(&[], (20, 6), &|s| s.paint(&prompt, "hi", ""));
+    let screen = painted(&[], (20, 6), &|s| s.paint(&prompt, "hi", ""));
 
-    assert_eq!(streaming.0, ["abc            RIGHT", "hi"]);
-    assert_eq!(frame.0, ["abc", "hi             RIGHT"]);
-    assert_eq!(frame.1, streaming.1);
+    assert_eq!(screen.0, ["abc", "hi             RIGHT"]);
+    assert_eq!(screen.1, (2, 1));
 }
 
-/// A right prompt wider than the screen has nowhere to go. The streaming
-/// painter still prints it on an empty row, from column 0, and it wraps.
+/// A right prompt wider than the screen has nowhere to go, and is not
+/// printed from column 0 of an empty row to wrap there.
 #[test]
-fn only_the_frame_hides_a_right_prompt_wider_than_the_screen() {
+fn a_right_prompt_wider_than_the_screen_is_hidden() {
     let prompt = FixedPrompt::new("", "").with_right("12345", false);
 
-    let [streaming, frame] =
-        both_painters_through_the_frame(&[], (4, 4), &|s| s.paint(&prompt, "", ""));
+    let screen = painted(&[], (4, 4), &|s| s.paint(&prompt, "", ""));
 
-    assert_eq!(streaming.0, ["1234", "5"]);
-    assert_eq!(frame.0, [""; 0]);
-    assert_eq!(frame.1, streaming.1);
+    assert_eq!(screen.0, [""; 0]);
+    assert_eq!(screen.1, (0, 0));
 }
 
 /// A buffer taller than the screen, under a prompt of two rows whose first
-/// scrolled out. The right prompt is on the second, which is still shown.
-/// The streaming painter drops it with the first row of the prompt.
+/// scrolled out. The right prompt is on the second, which is still shown,
+/// and stays with it.
 #[test]
-fn only_the_frame_keeps_the_right_prompt_of_a_row_still_on_screen() {
+fn the_right_prompt_of_a_row_still_on_screen_is_kept() {
     let prompt = FixedPrompt::new("abc\n", "> ").with_right("RIGHT", true);
 
-    let [streaming, frame] =
-        both_painters_through_the_frame(&[], (20, 3), &|s| s.paint(&prompt, "1\n2\n3", ""));
+    let screen = painted(&[], (20, 3), &|s| s.paint(&prompt, "1\n2\n3", ""));
 
-    assert_eq!(streaming.0, ["> 1", "2", "3"]);
-    assert_eq!(frame.0, ["> 1            RIGHT", "2", "3"]);
-    assert_eq!(frame.1, streaming.1);
+    assert_eq!(screen.0, ["> 1            RIGHT", "2", "3"]);
+    assert_eq!(screen.1, (1, 2));
 }
 
 /// A tab of the buffer that carries the row into the right prompt hides
-/// it. The streaming painter gives the tab no width, draws the right
-/// prompt, and the buffer is printed over it.
+/// it. Given no width, the tab would leave the right prompt drawn and the
+/// buffer printed over it.
 #[test]
-fn only_the_frame_counts_a_tab_of_the_buffer_against_the_right_prompt() {
+fn a_tab_of_the_buffer_counts_against_the_right_prompt() {
     let prompt = FixedPrompt::new("> ", "").with_right("RIGHT", false);
 
-    let [streaming, frame] =
-        both_painters_through_the_frame(&[], (20, 4), &|s| s.paint(&prompt, "abcdef\tb", ""));
+    let screen = painted(&[], (20, 4), &|s| s.paint(&prompt, "abcdef\tb", ""));
 
-    assert_eq!(streaming.0, ["> abcdef       RbGHT"]);
-    assert_eq!(frame.0, ["> abcdef        b"]);
-    assert_eq!(frame.1, streaming.1);
+    assert_eq!(screen.0, ["> abcdef        b"]);
+    assert_eq!(screen.1, (17, 0));
 }
 
-/// A right prompt of two lines. The frame draws the first, up against the
-/// margin. The streaming painter measures both as one line and prints the
-/// line break.
+/// A right prompt of two lines is drawn as its first, up against the
+/// margin. The line break is not printed.
 #[test]
-fn only_the_frame_draws_a_right_prompt_of_two_lines_as_its_first() {
+fn a_right_prompt_of_two_lines_is_drawn_as_its_first() {
     let prompt = FixedPrompt::new("> ", "").with_right("one\ntwo", false);
 
-    let [streaming, frame] =
-        both_painters_through_the_frame(&[], (20, 4), &|s| s.paint(&prompt, "hi", ""));
+    let screen = painted(&[], (20, 4), &|s| s.paint(&prompt, "hi", ""));
 
-    assert_eq!(streaming.0, ["> hi         one", "two"]);
-    assert_eq!(frame.0, ["> hi             one"]);
-    assert_eq!(frame.1, streaming.1);
+    assert_eq!(screen.0, ["> hi             one"]);
+    assert_eq!(screen.1, (4, 0));
 }
 
 /// What stays on screen after Enter: the exit path erases from the cursor
@@ -2090,14 +2023,13 @@ fn the_exit_paint_keeps_the_right_prompt(
 ) {
     let prompt = FixedPrompt::new("abc\n", "> ").with_right("RIGHT", on_last_line);
 
-    let [streaming, frame] = right_prompt_through_both(&|s| {
+    let screen = painted_below_output(&|s| {
         s.paint(&prompt, before, after);
         s.painter.move_cursor_to_end().expect("the exit failed");
         s.screen.sync(s.painter.stdout.captured());
     });
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame.0[1..], *block);
+    assert_eq!(screen.0[1..], *block);
 }
 
 /// A right prompt the last paint had no room for is not put back on exit.
@@ -2105,14 +2037,13 @@ fn the_exit_paint_keeps_the_right_prompt(
 fn the_exit_paint_leaves_a_hidden_right_prompt_hidden() {
     let prompt = FixedPrompt::new("> ", "").with_right("RIGHT", false);
 
-    let [streaming, frame] = right_prompt_through_both(&|s| {
+    let screen = painted_below_output(&|s| {
         s.paint(&prompt, "0123456", "789abcd");
         s.painter.move_cursor_to_end().expect("the exit failed");
         s.screen.sync(s.painter.stdout.captured());
     });
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame.0[1..], ["> 0123456789abcd"]);
+    assert_eq!(screen.0[1..], ["> 0123456789abcd"]);
 }
 
 /// A transient prompt without a right prompt takes the one of the paint
@@ -2122,15 +2053,14 @@ fn a_repaint_without_a_right_prompt_takes_it_away() {
     let prompt = FixedPrompt::new("> ", "").with_right("RIGHT", false);
     let transient = FixedPrompt::new("! ", "");
 
-    let [streaming, frame] = right_prompt_through_both(&|s| {
+    let screen = painted_below_output(&|s| {
         s.paint(&prompt, "ab", "");
         s.paint(&transient, "ab", "");
         s.painter.move_cursor_to_end().expect("the exit failed");
         s.screen.sync(s.painter.stdout.captured());
     });
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame.0[1..], ["! ab"]);
+    assert_eq!(screen.0[1..], ["! ab"]);
 }
 
 /// A screen too narrow for the right prompt next to the prompt shows none.
@@ -2141,12 +2071,10 @@ fn a_repaint_without_a_right_prompt_takes_it_away() {
 fn a_screen_too_narrow_shows_no_right_prompt(#[case] width: u16) {
     let prompt = FixedPrompt::new("> ", "").with_right("RIGHT", false);
 
-    let [streaming, frame] =
-        both_painters_through_the_frame(&[], (width, 4), &|s| s.paint(&prompt, "", ""));
+    let screen = painted(&[], (width, 4), &|s| s.paint(&prompt, "", ""));
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame.0, [">"]);
-    assert_eq!(frame.1, (2, 0));
+    assert_eq!(screen.0, [">"]);
+    assert_eq!(screen.1, (2, 0));
 }
 
 /// The right prompt is no place in the buffer, so a click on it does
@@ -2154,7 +2082,6 @@ fn a_screen_too_narrow_shows_no_right_prompt(#[case] width: u16) {
 #[test]
 fn a_click_on_the_right_prompt_lands_nowhere() {
     let mut session = Session::new(20, 6, 0);
-    session.painter.set_paints_frames(true);
     session.paint(
         &FixedPrompt::new("> ", "").with_right("RIGHT", false),
         "hi",
@@ -2182,36 +2109,27 @@ fn a_click_on_the_right_prompt_lands_nowhere() {
 }
 
 // The semantic markers as cells of the frame. `vt100` drops OSC 133, so no
-// screen shows where they went: these read the bytes each painter sends, as
+// screen shows where they went: these read the bytes the painter sends, as
 // the markers in order with the text after each.
 
-/// The markers each painter sends for `paint`, with the text between them:
-/// see [`crate::painting::semantic_marks`]. The frame has to draw the last
-/// paint itself. The frame's `redraw=0` is checked and taken off, see
-/// [`crate::painting::without_redraw`].
-fn marks_through_both(
+/// The markers the painter sends for `paint`, with the text between them:
+/// see [`crate::painting::semantic_marks`]. The `redraw=0` of the prompt
+/// start is checked and taken off, see [`crate::painting::without_redraw`].
+fn marks_sent(
     markers: fn() -> Box<dyn SemanticPromptMarkers>,
     (width, height): (u16, u16),
     paint: &dyn Fn(&mut Session),
-) -> [Vec<(String, String)>; 2] {
-    [false, true].map(|frames| {
-        let mut session = Session::new(width, height, 0);
-        session.painter.set_semantic_markers(Some(markers()));
-        session.painter.set_paints_frames(frames);
-        paint(&mut session);
-        assert_eq!(
-            session.painter.painted_frame.is_some(),
-            frames,
-            "the frame painter did not draw the paint it was asked for"
-        );
-        let marks = crate::painting::semantic_marks(session.painter.stdout.captured());
-        crate::painting::without_redraw(marks, frames)
-    })
+) -> Vec<(String, String)> {
+    let mut session = Session::new(width, height, 0);
+    session.painter.set_semantic_markers(Some(markers()));
+    paint(&mut session);
+    let marks = crate::painting::semantic_marks(session.painter.stdout.captured());
+    crate::painting::without_redraw(marks)
 }
 
-/// [`marks_through_both`] with OSC 133 on 20 columns.
-fn osc133_through_both(paint: &dyn Fn(&mut Session)) -> [Vec<(String, String)>; 2] {
-    marks_through_both(crate::Osc133Markers::boxed, (20, 6), paint)
+/// [`marks_sent`] with OSC 133 on 20 columns.
+fn osc133_sent(paint: &dyn Fn(&mut Session)) -> Vec<(String, String)> {
+    marks_sent(crate::Osc133Markers::boxed, (20, 6), paint)
 }
 
 /// Markers and the text after each, as [`crate::painting::semantic_marks`]
@@ -2264,7 +2182,7 @@ const INPUT_START: &str = "133;B";
     ("> ", ""), None, ("ab\ncd", ""), "",
     &[(PROMPT_START, "> "), (INPUT_START, "abcd")]
 )]
-fn the_frame_sends_the_markers_the_streaming_painter_does(
+fn a_new_prompt_sends_each_marker_before_what_it_marks(
     #[case] (left, indicator): (&'static str, &'static str),
     #[case] right_on_last_line: Option<bool>,
     #[case] (before, after): (&str, &str),
@@ -2276,39 +2194,28 @@ fn the_frame_sends_the_markers_the_streaming_painter_does(
         None => FixedPrompt::new(left, indicator),
     };
 
-    let [streaming, frame] = osc133_through_both(&|s| {
+    let sent = osc133_sent(&|s| {
         let lines = PromptLines::new(&prompt, PromptEditMode::Default, None, before, after, hint);
         s.painter
             .repaint_buffer(&prompt, &lines, PromptEditMode::Default, None, false, &None)
             .expect("repaint_buffer failed");
     });
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame, marks(expected));
+    assert_eq!(sent, marks(expected));
 }
 
-/// A prompt of two rows with the right prompt on the first. Both painters
-/// send the same markers in the same order, and the right prompt's marker
-/// directly before the right prompt. The streaming painter prints the whole
-/// left prompt first and jumps back up for the right prompt. The frame
-/// writes row by row, so the second row of the prompt follows the right
+/// A prompt of two rows with the right prompt on the first. The right
+/// prompt's marker goes directly before the right prompt. The frame is
+/// written row by row, so the second row of the prompt follows the right
 /// prompt, and is written while the right prompt's marker is the last one.
 #[test]
-fn a_right_prompt_above_the_last_prompt_row_is_written_in_row_order_by_the_frame() {
+fn a_right_prompt_above_the_last_prompt_row_is_written_in_row_order() {
     let prompt = FixedPrompt::new("abc\n", "> ").with_right("RIGHT", false);
 
-    let [streaming, frame] = osc133_through_both(&|s| s.paint(&prompt, "hi", ""));
+    let sent = osc133_sent(&|s| s.paint(&prompt, "hi", ""));
 
     assert_eq!(
-        streaming,
-        marks(&[
-            (PROMPT_START, "abc> "),
-            (RIGHT_START, "RIGHT"),
-            (INPUT_START, "hi")
-        ])
-    );
-    assert_eq!(
-        frame,
+        sent,
         marks(&[
             (PROMPT_START, "abc"),
             (RIGHT_START, "RIGHT> "),
@@ -2319,17 +2226,16 @@ fn a_right_prompt_above_the_last_prompt_row_is_written_in_row_order_by_the_frame
 
 /// Keystrokes repaint a prompt that is marked already: the full start goes
 /// out once, and a prompt written again sends the repaint marker in its
-/// place. The streaming painter writes it on every paint. The frame
-/// painter writes what was typed, which is input as the last marker said,
-/// and the prompt only when it changed. The input after it is on screen,
-/// and is written again all the same, from its marker: without it the
-/// terminal would take the next grapheme typed for more of the prompt.
+/// place. A paint writes what was typed, which is input as the last marker
+/// said, and the prompt only when it changed. The input after it is on
+/// screen, and is written again all the same, from its marker: without it
+/// the terminal would take the next grapheme typed for more of the prompt.
 #[test]
-fn a_prompt_written_again_sends_the_repaint_marker_through_both_painters() {
+fn a_prompt_written_again_sends_the_repaint_marker() {
     let prompt = FixedPrompt::new("> ", "").with_right("RIGHT", false);
     let other = FixedPrompt::new("$ ", "").with_right("RIGHT", false);
 
-    let [streaming, frame] = osc133_through_both(&|s| {
+    let sent = osc133_sent(&|s| {
         s.paint(&prompt, "a", "");
         s.paint(&prompt, "ab", "");
         s.paint(&other, "ab", "");
@@ -2337,24 +2243,7 @@ fn a_prompt_written_again_sends_the_repaint_marker_through_both_painters() {
     });
 
     assert_eq!(
-        streaming,
-        marks(&[
-            (PROMPT_START, "> "),
-            (RIGHT_START, "RIGHT"),
-            (INPUT_START, "a"),
-            (PROMPT_AGAIN, "> "),
-            (RIGHT_START, "RIGHT"),
-            (INPUT_START, "ab"),
-            (PROMPT_AGAIN, "$ "),
-            (RIGHT_START, "RIGHT"),
-            (INPUT_START, "ab"),
-            (PROMPT_AGAIN, "$ "),
-            (RIGHT_START, "RIGHT"),
-            (INPUT_START, "abc"),
-        ])
-    );
-    assert_eq!(
-        frame,
+        sent,
         marks(&[
             (PROMPT_START, "> "),
             (RIGHT_START, "RIGHT"),
@@ -2366,13 +2255,13 @@ fn a_prompt_written_again_sends_the_repaint_marker_through_both_painters() {
 }
 
 /// OSC 633 has no repaint marker of its own, so its prompt start goes out
-/// whenever the prompt is written: on every paint of the streaming
-/// painter, and through the frame when all rows are written.
+/// whenever the prompt is written, which is when all rows are: after the
+/// resize here, and not for the keystroke before it.
 #[test]
 fn markers_without_a_repaint_marker_send_their_prompt_start_with_every_prompt_written() {
     let prompt = FixedPrompt::new("> ", "");
 
-    let [streaming, frame] = marks_through_both(crate::Osc633Markers::boxed, (20, 6), &|s| {
+    let sent = marks_sent(crate::Osc633Markers::boxed, (20, 6), &|s| {
         s.paint(&prompt, "a", "");
         s.paint(&prompt, "ab", "");
         s.painter.handle_resize(20, 6);
@@ -2380,18 +2269,7 @@ fn markers_without_a_repaint_marker_send_their_prompt_start_with_every_prompt_wr
     });
 
     assert_eq!(
-        streaming,
-        marks(&[
-            ("633;A;k=i", "> "),
-            ("633;B", "a"),
-            ("633;A;k=i", "> "),
-            ("633;B", "ab"),
-            ("633;A;k=i", "> "),
-            ("633;B", "abc"),
-        ])
-    );
-    assert_eq!(
-        frame,
+        sent,
         marks(&[
             ("633;A;k=i", "> "),
             ("633;B", "ab"),
@@ -2407,13 +2285,12 @@ fn markers_without_a_repaint_marker_send_their_prompt_start_with_every_prompt_wr
 fn the_status_line_and_the_footer_bring_no_marker() {
     let prompt = FixedPrompt::new("> ", "");
 
-    let [streaming, frame] = osc133_through_both(&|s| {
+    let sent = osc133_sent(&|s| {
         s.paint_with_footer(&prompt, "hi", "", "status", "footer", None, false);
     });
 
-    assert_eq!(frame, streaming);
     assert_eq!(
-        frame,
+        sent,
         marks(&[(PROMPT_START, "> "), (INPUT_START, "histatusfooter")])
     );
 }
@@ -2425,14 +2302,13 @@ fn the_status_line_and_the_footer_bring_no_marker() {
 /// gets the full prompt start, for the first time and thus not the repaint
 /// marker.
 ///
-/// The frame painter writes only what changed, where the streaming
-/// painter writes all rows. What it writes is input, as the last marker
-/// it sent said, so it sends none ahead of it.
+/// A paint writes only what changed. What a keystroke changes is input, as
+/// the last marker sent said, so none goes ahead of it.
 #[test]
 fn a_prompt_above_the_screen_keeps_its_prompt_start_for_when_it_is_drawn() {
     let prompt = FixedPrompt::new("> ", "");
 
-    let [streaming, frame] = marks_through_both(crate::Osc133Markers::boxed, (20, 3), &|s| {
+    let sent = marks_sent(crate::Osc133Markers::boxed, (20, 3), &|s| {
         s.paint(&prompt, "1\n2\n3\n4\n5", "");
         s.paint(&prompt, "1\n2\n3\n4\n5x", "");
         s.paint(&prompt, "1", "\n2\n3\n4\n5x");
@@ -2440,18 +2316,7 @@ fn a_prompt_above_the_screen_keeps_its_prompt_start_for_when_it_is_drawn() {
     });
 
     assert_eq!(
-        streaming,
-        marks(&[
-            (INPUT_START, "345"),
-            (INPUT_START, "345x"),
-            (PROMPT_START, "> "),
-            (INPUT_START, "123"),
-            (PROMPT_AGAIN, "> "),
-            (INPUT_START, "1y23"),
-        ])
-    );
-    assert_eq!(
-        frame,
+        sent,
         marks(&[
             (INPUT_START, "345x"),
             (PROMPT_START, "> "),
@@ -2476,7 +2341,6 @@ fn markers_move_nothing_on_screen(
     let buffer = [before, after].concat();
     let painted = |markers: bool| {
         let mut session = Session::new(20, 6, 0);
-        session.painter.set_paints_frames(true);
         if markers {
             session
                 .painter
@@ -2500,7 +2364,6 @@ fn markers_move_nothing_on_screen(
 fn the_markers_are_cells_of_the_frame_before_what_they_mark() {
     use crate::painting::frame::region_map_of;
     let mut session = Session::new(20, 6, 0);
-    session.painter.set_paints_frames(true);
     session
         .painter
         .set_semantic_markers(Some(crate::Osc133Markers::boxed()));
@@ -2530,58 +2393,48 @@ fn the_markers_are_cells_of_the_frame_before_what_they_mark() {
 
 /// The input start reaches the terminal with the cursor on the buffer's
 /// first column, also on the row that has the right prompt: OSC 633 takes
-/// where the command starts from it. So the frame moves back from the
-/// right prompt before it sends the marker, as the streaming painter
-/// restores the cursor.
+/// where the command starts from it. So the paint moves back from the
+/// right prompt before it sends the marker.
 #[test]
 fn the_input_start_is_sent_from_the_buffers_first_column() {
     let prompt = FixedPrompt::new("> ", "").with_right("RIGHT", false);
+    let mut session = Session::new(20, 6, 0);
+    session
+        .painter
+        .set_semantic_markers(Some(crate::Osc133Markers::boxed()));
 
-    for frames in [false, true] {
-        let mut session = Session::new(20, 6, 0);
-        session.painter.set_paints_frames(frames);
-        session
-            .painter
-            .set_semantic_markers(Some(crate::Osc133Markers::boxed()));
-        session.paint(&prompt, "hi", "");
-        assert_eq!(session.painter.painted_frame.is_some(), frames);
+    session.paint(&prompt, "hi", "");
 
-        let sent = session.painter.stdout.captured();
-        let marker = b"\x1b]133;B\x1b\\";
-        let at = sent
-            .windows(marker.len())
-            .position(|bytes| bytes == marker)
-            .expect("an input start");
-        let mut screen = TestScreen::new(20, 6);
-        screen.feed(&sent[..at]);
-        assert_eq!(screen.cursor(), (2, 0), "frames: {frames}");
-        assert_eq!(screen.row(0), "> ".to_owned() + &" ".repeat(13) + "RIGHT");
-    }
+    let sent = session.painter.stdout.captured();
+    let marker = b"\x1b]133;B\x1b\\";
+    let at = sent
+        .windows(marker.len())
+        .position(|bytes| bytes == marker)
+        .expect("an input start");
+    let mut screen = TestScreen::new(20, 6);
+    screen.feed(&sent[..at]);
+    assert_eq!(screen.cursor(), (2, 0));
+    assert_eq!(screen.row(0), "> ".to_owned() + &" ".repeat(13) + "RIGHT");
 }
 
 /// One line that wraps onto more rows than the screen has, so the row of
-/// the prompt is above it. The frame draws the rows that fit and sends no
-/// prompt start, as both painters do for a buffer of many lines. The
-/// streaming painter counts lines and not rows, takes the prompt to be on
-/// screen, prints all of it from the top and lets the terminal scroll, with
-/// the prompt start on a row that is gone by the end of the paint.
+/// the prompt is above it. The rows that fit are drawn and no prompt start
+/// is sent, as for a buffer of many lines: rows are counted, not lines, so
+/// the prompt is not taken to be on screen and marked on a row that is
+/// gone by the end of the paint.
 #[test]
-fn only_the_frame_holds_back_the_prompt_start_of_a_wrapped_line_taller_than_the_screen() {
+fn a_wrapped_line_taller_than_the_screen_holds_back_the_prompt_start() {
     let prompt = FixedPrompt::new("> ", "");
     let line = "0123456789abcdefghijklmnopqrstuvwxyz";
 
-    let [streaming, frame] = marks_through_both(crate::Osc133Markers::boxed, (10, 3), &|s| {
+    let sent = marks_sent(crate::Osc133Markers::boxed, (10, 3), &|s| {
         s.paint(&prompt, line, "");
     });
 
-    assert_eq!(
-        streaming,
-        marks(&[(PROMPT_START, "> "), (INPUT_START, line)])
-    );
-    assert_eq!(frame, marks(&[(INPUT_START, &line[8..])]));
+    assert_eq!(sent, marks(&[(INPUT_START, &line[8..])]));
 }
 
-// Styles: what each painter leaves on screen in color.
+// Styles: what a paint leaves on screen in color.
 
 /// What a paint in color holds besides the prompt.
 #[derive(Clone, Copy, Default)]
@@ -2615,39 +2468,27 @@ impl Session {
     }
 }
 
-/// As [`both_painters_through_the_frame`], for what the screen shows in
-/// color: its rows as [`TestScreen::styled_rows`] writes them, without the
-/// empty ones at the end.
-fn styles_of_both_painters(
+/// As [`painted`], for what the screen shows in color: its rows as
+/// [`TestScreen::styled_rows`] writes them, without the empty ones at the
+/// end.
+fn painted_styles(
     output: &[&str],
     (width, height): (u16, u16),
     paint: &dyn Fn(&mut Session),
-) -> [Vec<String>; 2] {
-    [false, true].map(|frames| {
-        let mut session = Session::after_output(width, height, output);
-        session.painter.set_paints_frames(frames);
-        paint(&mut session);
-        assert_eq!(
-            session.painter.painted_frame.is_some(),
-            frames,
-            "the frame painter did not draw the paint it was asked for"
-        );
-        let mut rows = session.screen.styled_rows();
-        while rows.last().is_some_and(String::is_empty) {
-            rows.pop();
-        }
-        rows
-    })
+) -> Vec<String> {
+    let mut session = Session::after_output(width, height, output);
+    paint(&mut session);
+    let mut rows = session.screen.styled_rows();
+    while rows.last().is_some_and(String::is_empty) {
+        rows.pop();
+    }
+    rows
 }
 
-/// The styled rows each painter leaves after one paint of `prompt` and
-/// `paint` on an empty screen of `size`.
-fn styles_of_a_paint(
-    size: (u16, u16),
-    prompt: &FixedPrompt,
-    paint: Colored<'_>,
-) -> [Vec<String>; 2] {
-    styles_of_both_painters(&[], size, &|s| s.paint_colored(prompt, paint))
+/// The styled rows one paint of `prompt` and `paint` leaves on an empty
+/// screen of `size`.
+fn styles_of_a_paint(size: (u16, u16), prompt: &FixedPrompt, paint: Colored<'_>) -> Vec<String> {
+    painted_styles(&[], size, &|s| s.paint_colored(prompt, paint))
 }
 
 #[test]
@@ -2659,10 +2500,9 @@ fn the_prompt_and_the_indicator_show_in_their_colors_and_the_buffer_in_none() {
         ..Colored::default()
     };
 
-    let [streaming, frame] = styles_of_a_paint((20, 6), &prompt, paint);
+    let screen = styles_of_a_paint((20, 6), &prompt, paint);
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame, ["{bright_green}~ {bright_cyan}> {}ls"]);
+    assert_eq!(screen, ["{bright_green}~ {bright_cyan}> {}ls"]);
 }
 
 /// The left prompt brings a background and does not end it. The indicator
@@ -2676,11 +2516,10 @@ fn a_style_the_left_prompt_leaves_open_reaches_the_indicator_and_ends_before_the
         ..Colored::default()
     };
 
-    let [streaming, frame] = styles_of_a_paint((20, 6), &prompt, paint);
+    let screen = styles_of_a_paint((20, 6), &prompt, paint);
 
-    assert_eq!(frame, streaming);
     assert_eq!(
-        frame,
+        screen,
         ["{bright_green on blue}~ {bright_cyan on blue}> {}ls"]
     );
 }
@@ -2700,15 +2539,13 @@ fn a_color_of_the_first_prompt_row_holds_on_the_second_until_it_is_ended(
         ..Colored::default()
     };
 
-    let [streaming, frame] = styles_of_a_paint((20, 6), &prompt, paint);
+    let screen = styles_of_a_paint((20, 6), &prompt, paint);
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame, ["{red}dir", second_row]);
+    assert_eq!(screen, ["{red}dir", second_row]);
 }
 
-/// A background still open where a row of the prompt ends. The streaming
-/// painter goes to the next row with a line break, which colors nothing.
-/// The frame clears the rest of the row, and has the style off by then.
+/// A background still open where a row of the prompt ends. The paint
+/// clears the rest of the row, and has the style off by then.
 #[test]
 fn a_background_open_at_the_end_of_a_prompt_row_stays_off_the_rest_of_the_row() {
     let prompt = FixedPrompt::new("\x1b[44mdir\nmore ", "> ");
@@ -2717,11 +2554,10 @@ fn a_background_open_at_the_end_of_a_prompt_row_stays_off_the_rest_of_the_row() 
         ..Colored::default()
     };
 
-    let [streaming, frame] = styles_of_a_paint((20, 6), &prompt, paint);
+    let screen = styles_of_a_paint((20, 6), &prompt, paint);
 
-    assert_eq!(frame, streaming);
     assert_eq!(
-        frame,
+        screen,
         [
             "{bright_green on blue}dir",
             "{bright_green on blue}more {bright_cyan on blue}> {}ls"
@@ -2740,11 +2576,10 @@ fn a_drawn_buffer_shows_each_of_its_styles() {
         ..Colored::default()
     };
 
-    let [streaming, frame] = styles_of_a_paint((20, 6), &prompt, paint);
+    let screen = styles_of_a_paint((20, 6), &prompt, paint);
 
-    assert_eq!(frame, streaming);
     assert_eq!(
-        frame,
+        screen,
         ["{bright_cyan}> {red}ab{} {bold blue}cd{underline}ef"]
     );
 }
@@ -2757,10 +2592,9 @@ fn a_style_of_a_drawn_buffer_runs_on_over_a_soft_wrap() {
         ..Colored::default()
     };
 
-    let [streaming, frame] = styles_of_a_paint((10, 6), &prompt, paint);
+    let screen = styles_of_a_paint((10, 6), &prompt, paint);
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame, ["{bright_cyan}> {on red}abcdefgh", "{on red}ijkl"]);
+    assert_eq!(screen, ["{bright_cyan}> {on red}abcdefgh", "{on red}ijkl"]);
 }
 
 #[test]
@@ -2772,16 +2606,15 @@ fn a_hint_shows_in_its_own_style() {
         ..Colored::default()
     };
 
-    let [streaming, frame] = styles_of_a_paint((20, 6), &prompt, paint);
+    let screen = styles_of_a_paint((20, 6), &prompt, paint);
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame, ["{bright_green}~ {bright_cyan}> {}ls{dim} -l"]);
+    assert_eq!(screen, ["{bright_green}~ {bright_cyan}> {}ls{dim} -l"]);
 }
 
 /// Nothing ends a style between the buffer and the hint, so one the buffer
 /// leaves open is the hint's too.
 #[test]
-fn a_style_the_buffer_leaves_open_reaches_the_hint_through_both_painters() {
+fn a_style_the_buffer_leaves_open_reaches_the_hint() {
     let prompt = FixedPrompt::new("", "> ");
     let paint = Colored {
         before: "\x1b[31mls",
@@ -2789,15 +2622,14 @@ fn a_style_the_buffer_leaves_open_reaches_the_hint_through_both_painters() {
         ..Colored::default()
     };
 
-    let [streaming, frame] = styles_of_a_paint((20, 6), &prompt, paint);
+    let screen = styles_of_a_paint((20, 6), &prompt, paint);
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame, ["{bright_cyan}> {red}ls -l"]);
+    assert_eq!(screen, ["{bright_cyan}> {red}ls -l"]);
 }
 
-/// A background the last text of the block leaves open. The streaming
-/// painter clears nothing after it. The frame clears the rest of the row
-/// and the rows below, in no style: the screen is not filled with it.
+/// A background the last text of the block leaves open. The paint clears
+/// the rest of the row and the rows below, in no style: the screen is not
+/// filled with it.
 #[rstest::rstest]
 #[case::by_the_buffer("\x1b[41mab", "", "{bright_cyan}> {on red}ab")]
 #[case::by_the_hint("ab", "\x1b[41m -l", "{bright_cyan}> {}ab{on red} -l")]
@@ -2813,10 +2645,9 @@ fn a_background_left_open_by_the_last_text_stays_off_the_screen_below(
         ..Colored::default()
     };
 
-    let [streaming, frame] = styles_of_a_paint((10, 3), &prompt, paint);
+    let screen = styles_of_a_paint((10, 3), &prompt, paint);
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame, [row]);
+    assert_eq!(screen, [row]);
 }
 
 #[test]
@@ -2829,17 +2660,15 @@ fn the_status_line_and_the_footer_show_in_their_own_styles() {
         ..Colored::default()
     };
 
-    let [streaming, frame] = styles_of_a_paint((20, 6), &prompt, paint);
+    let screen = styles_of_a_paint((20, 6), &prompt, paint);
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame, ["{bright_cyan}> {}ls", "{red}error{}: x", "{dim}f"]);
+    assert_eq!(screen, ["{bright_cyan}> {}ls", "{red}error{}: x", "{dim}f"]);
 }
 
-/// The streaming painter ends no style between the hint and the status
-/// line, so a hint that leaves one open colors the status line. The frame
-/// starts the status line plain.
+/// The status line starts plain: a style the hint leaves open ends with
+/// the hint, and does not color it.
 #[test]
-fn only_the_streaming_painter_takes_a_style_the_hint_leaves_open_into_the_status_line() {
+fn a_style_the_hint_leaves_open_stays_off_the_status_line() {
     let prompt = FixedPrompt::new("", "> ");
     let paint = Colored {
         before: "ls",
@@ -2848,17 +2677,15 @@ fn only_the_streaming_painter_takes_a_style_the_hint_leaves_open_into_the_status
         ..Colored::default()
     };
 
-    let [streaming, frame] = styles_of_a_paint((20, 6), &prompt, paint);
+    let screen = styles_of_a_paint((20, 6), &prompt, paint);
 
-    assert_eq!(streaming, ["{bright_cyan}> {}ls{red} -l", "{red}status"]);
-    assert_eq!(frame, ["{bright_cyan}> {}ls{red} -l", "status"]);
+    assert_eq!(screen, ["{bright_cyan}> {}ls{red} -l", "status"]);
 }
 
-/// The streaming painter sends one reset after the status line and the
-/// footer together, so a style the status line leaves open colors the
-/// footer. The frame ends it after the status line.
+/// A style the status line leaves open ends after the status line, and
+/// does not color the footer.
 #[test]
-fn only_the_streaming_painter_takes_a_style_the_status_line_leaves_open_into_the_footer() {
+fn a_style_the_status_line_leaves_open_stays_off_the_footer() {
     let prompt = FixedPrompt::new("", "> ");
     let paint = Colored {
         before: "ls",
@@ -2867,13 +2694,9 @@ fn only_the_streaming_painter_takes_a_style_the_status_line_leaves_open_into_the
         ..Colored::default()
     };
 
-    let [streaming, frame] = styles_of_a_paint((20, 6), &prompt, paint);
+    let screen = styles_of_a_paint((20, 6), &prompt, paint);
 
-    assert_eq!(
-        streaming,
-        ["{bright_cyan}> {}ls", "{red}error", "{red}plain"]
-    );
-    assert_eq!(frame, ["{bright_cyan}> {}ls", "{red}error", "plain"]);
+    assert_eq!(screen, ["{bright_cyan}> {}ls", "{red}error", "plain"]);
 }
 
 /// A status line of two lines with a background open over its line break:
@@ -2887,11 +2710,10 @@ fn a_background_open_over_the_line_break_of_a_status_line_stays_off_the_rest_of_
         ..Colored::default()
     };
 
-    let [streaming, frame] = styles_of_a_paint((10, 6), &prompt, paint);
+    let screen = styles_of_a_paint((10, 6), &prompt, paint);
 
-    assert_eq!(frame, streaming);
     assert_eq!(
-        frame,
+        screen,
         ["{bright_cyan}> {}ls", "{on red}error", "{on red}help"]
     );
 }
@@ -2909,28 +2731,24 @@ fn the_right_prompt_shows_in_its_color(#[case] right: &'static str, #[case] draw
         ..Colored::default()
     };
 
-    let [streaming, frame] = styles_of_a_paint((20, 6), &prompt, paint);
+    let screen = styles_of_a_paint((20, 6), &prompt, paint);
 
-    assert_eq!(frame, streaming);
     assert_eq!(
-        frame,
+        screen,
         [format!(
             "{{bright_green}}~ {{bright_cyan}}> {{}}ls         {drawn}"
         )]
     );
 }
 
-/// The streaming painter prints the right prompt before it resets the
-/// style of the left one, so whatever the left prompt leaves open besides
-/// its foreground shows on the right prompt. In the frame the right prompt
-/// has cells of its own, in its own color alone.
+/// The right prompt has cells of its own, in its own color alone: whatever
+/// the left prompt leaves open besides its foreground does not show on it.
 #[rstest::rstest]
-#[case::bold("\x1b[1m~ ", "bold ", "bold ", "")]
-#[case::a_background("\x1b[44m~ ", "", "", " on blue")]
-fn only_the_streaming_painter_draws_the_right_prompt_in_what_the_left_prompt_leaves_open(
+#[case::bold("\x1b[1m~ ", "bold ", "")]
+#[case::a_background("\x1b[44m~ ", "", " on blue")]
+fn the_right_prompt_takes_nothing_the_left_prompt_leaves_open(
     #[case] left: &'static str,
     #[case] bold: &str,
-    #[case] right_bold: &str,
     #[case] on: &str,
 ) {
     let prompt = FixedPrompt::new(left, "> ").with_right("RIGHT", false);
@@ -2939,36 +2757,25 @@ fn only_the_streaming_painter_draws_the_right_prompt_in_what_the_left_prompt_lea
         ..Colored::default()
     };
 
-    let [streaming, frame] = styles_of_a_paint((20, 6), &prompt, paint);
+    let screen = styles_of_a_paint((20, 6), &prompt, paint);
 
     let text = format!("{{{bold}bright_green{on}}}~ {{{bold}bright_cyan{on}}}> {{}}ls         ");
-    assert_eq!(
-        streaming,
-        [format!("{text}{{{right_bold}purple{on}}}RIGHT")]
-    );
-    assert_eq!(frame, [format!("{text}{{purple}}RIGHT")]);
+    assert_eq!(screen, [format!("{text}{{purple}}RIGHT")]);
 }
 
 /// The same on the last of two prompt rows.
 #[test]
-fn only_the_streaming_painter_draws_a_right_prompt_on_the_last_row_in_the_left_prompts_style() {
+fn a_right_prompt_on_the_last_row_takes_nothing_of_the_left_prompts_style() {
     let prompt = FixedPrompt::new("\x1b[1mdir\n", "> ").with_right("RIGHT", true);
     let paint = Colored {
         before: "ls",
         ..Colored::default()
     };
 
-    let [streaming, frame] = styles_of_a_paint((20, 6), &prompt, paint);
+    let screen = styles_of_a_paint((20, 6), &prompt, paint);
 
     assert_eq!(
-        streaming,
-        [
-            "{bold bright_green}dir",
-            "{bold bright_cyan}> {}ls           {bold purple}RIGHT"
-        ]
-    );
-    assert_eq!(
-        frame,
+        screen,
         [
             "{bold bright_green}dir",
             "{bold bright_cyan}> {}ls           {purple}RIGHT"
@@ -2976,8 +2783,8 @@ fn only_the_streaming_painter_draws_a_right_prompt_on_the_last_row_in_the_left_p
     );
 }
 
-/// The right prompt on the first of two prompt rows, which the frame
-/// writes between the two rows of the left prompt. It is beside styled
+/// The right prompt on the first of two prompt rows, which is written
+/// between the two rows of the left prompt. It is beside styled
 /// text and neither takes the other's style: the right prompt is not bold,
 /// and the second row of the prompt still is.
 #[test]
@@ -2988,29 +2795,20 @@ fn a_right_prompt_above_the_last_prompt_row_leaves_the_left_prompt_its_style() {
         ..Colored::default()
     };
 
-    let [streaming, frame] = styles_of_a_paint((20, 6), &prompt, paint);
+    let screen = styles_of_a_paint((20, 6), &prompt, paint);
 
-    let second_row = "{bold bright_cyan}> {}ls";
     assert_eq!(
-        streaming,
-        [
-            "{bold bright_green}dir{}            {bold purple}RIGHT",
-            second_row
-        ]
-    );
-    assert_eq!(
-        frame,
+        screen,
         [
             "{bold bright_green}dir{}            {purple}RIGHT",
-            second_row
+            "{bold bright_cyan}> {}ls"
         ]
     );
 }
 
 /// A prompt of three rows on a screen of three, so its first row, where
-/// the prompt's color is turned on, is above the screen. The streaming
-/// painter sends the color ahead of the rows it does print. The frame has
-/// it in the cells of every row.
+/// the prompt's color is turned on, is above the screen. The frame has the
+/// color in the cells of every row.
 #[test]
 fn a_color_the_prompt_opened_above_the_screen_is_on_the_rows_shown() {
     let prompt = FixedPrompt::new("a\nb\n", "> ");
@@ -3019,10 +2817,9 @@ fn a_color_the_prompt_opened_above_the_screen_is_on_the_rows_shown() {
         ..Colored::default()
     };
 
-    let [streaming, frame] = styles_of_a_paint((10, 3), &prompt, paint);
+    let screen = styles_of_a_paint((10, 3), &prompt, paint);
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame, ["{bright_green}b", "{bright_cyan}> {}1", "2"]);
+    assert_eq!(screen, ["{bright_green}b", "{bright_cyan}> {}1", "2"]);
 }
 
 /// One styled line that wraps onto more rows than the screen has. Its
@@ -3035,31 +2832,29 @@ fn a_wrapped_line_that_starts_above_the_screen_keeps_its_style() {
         ..Colored::default()
     };
 
-    let [streaming, frame] = styles_of_a_paint((10, 3), &prompt, paint);
+    let screen = styles_of_a_paint((10, 3), &prompt, paint);
 
-    assert_eq!(frame, streaming);
     assert_eq!(
-        frame,
+        screen,
         ["{red}89abcdefgh", "{red}ijklmnopqr", "{red}stuvwxyz"]
     );
 }
 
 /// A style turned on in a line above the screen and still on in the lines
-/// shown, in a buffer that arrives drawn. The streaming painter cuts the
-/// lines above the screen out of the text, the escape with them. The
-/// frame has the style in the cells.
+/// shown, in a buffer that arrives drawn. The frame has the style in the
+/// cells, so it does not go with the lines cut from above the screen, as
+/// an escape in the text would.
 #[test]
-fn only_the_frame_keeps_a_style_a_drawn_buffer_opened_in_a_line_above_the_screen() {
+fn a_style_a_drawn_buffer_opened_in_a_line_above_the_screen_is_kept() {
     let prompt = FixedPrompt::new("", "> ");
     let paint = Colored {
         before: "\x1b[31m1\n2\n3\n4\n5\x1b[0m",
         ..Colored::default()
     };
 
-    let [streaming, frame] = styles_of_a_paint((10, 3), &prompt, paint);
+    let screen = styles_of_a_paint((10, 3), &prompt, paint);
 
-    assert_eq!(streaming, ["3", "4", "5"]);
-    assert_eq!(frame, ["{red}3", "{red}4", "{red}5"]);
+    assert_eq!(screen, ["{red}3", "{red}4", "{red}5"]);
 }
 
 /// The exit path prints the text after the cursor again and puts the right
@@ -3074,15 +2869,14 @@ fn the_exit_paint_keeps_the_styles_of_what_it_leaves() {
         ..Colored::default()
     };
 
-    let [streaming, frame] = styles_of_both_painters(&[], (20, 6), &|s| {
+    let screen = painted_styles(&[], (20, 6), &|s| {
         s.paint_colored(&prompt, paint);
         s.painter.move_cursor_to_end().expect("the exit failed");
         s.screen.sync(s.painter.stdout.captured());
     });
 
-    assert_eq!(frame, streaming);
     assert_eq!(
-        frame,
+        screen,
         [
             "{bright_green}~ {bright_cyan}> {red}a{blue}b{}         {purple}RIGHT",
             "c"
@@ -3131,16 +2925,18 @@ impl Session {
         )
         .with_status(paint.status, paint.colored)
         .with_footer(paint.footer, paint.colored);
-        let width = self.painter.screen_width();
-        let block_rows = lines
-            .required_lines(width, false, Some(menu))
-            .saturating_sub(menu.menu_required_lines(width));
-        let room = self.painter.status_room(block_rows);
-        self.painter.reserve_status_and_footer_rows(
-            lines.status_rows(width),
-            lines.footer_rows(width),
-            room,
+        let block = self.painter.measure_block_under_menu(
+            prompt,
+            &lines,
+            None,
+            menu.placement(paint.colored),
+            paint.colored,
         );
+        let room = self.painter.status_room(block.rows);
+        let status_rows = self.painter.frame_rows_of(&lines.status);
+        let footer_rows = self.painter.frame_rows_of(&lines.footer);
+        self.painter
+            .reserve_status_and_footer_rows(status_rows, footer_rows, room);
         self.painter
             .repaint_buffer(
                 prompt,
@@ -3155,15 +2951,15 @@ impl Session {
     }
 }
 
-/// What both painters leave after one paint of `paint` under `menu` and
-/// `> `, below one row of host output, which the frame has to draw itself.
-fn under_menu_through_both(
+/// What one paint of `paint` under `menu` and `> ` leaves, below one row of
+/// host output.
+fn painted_under_menu(
     size: (u16, u16),
     paint: UnderMenu<'_>,
     menu: &ReedlineMenu,
-) -> [(Vec<String>, (u16, u16)); 2] {
+) -> (Vec<String>, (u16, u16)) {
     let prompt = FixedPrompt::new("> ", "");
-    both_painters_through_the_frame(&["out"], size, &|s| {
+    painted(&["out"], size, &|s| {
         s.paint_under_menu(&prompt, paint, menu);
     })
 }
@@ -3183,10 +2979,9 @@ fn a_menu_opens_below_the_cursors_row_and_hides_the_hint() {
         ..UnderMenu::default()
     };
 
-    let [streaming, frame] = under_menu_through_both((20, 8), paint, &fixed_menu("m1\nm2"));
+    let screen = painted_under_menu((20, 8), paint, &fixed_menu("m1\nm2"));
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame, (owned(&["out", "> pwd", "m1", "m2"]), (5, 1)));
+    assert_eq!(screen, (owned(&["out", "> pwd", "m1", "m2"]), (5, 1)));
 }
 
 /// The text after the cursor stays on the cursor's row and goes from every
@@ -3220,10 +3015,9 @@ fn a_menu_takes_the_rows_below_the_cursors_row(
         ..UnderMenu::default()
     };
 
-    let [streaming, frame] = under_menu_through_both((20, 8), paint, &fixed_menu("m1\nm2"));
+    let screen = painted_under_menu((20, 8), paint, &fixed_menu("m1\nm2"));
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame, (owned(rows), cursor));
+    assert_eq!(screen, (owned(rows), cursor));
 }
 
 /// The status line and the footer sit between the cursor's row and the
@@ -3242,10 +3036,9 @@ fn the_footer_then_the_status_line_give_way_to_a_menu(#[case] height: u16, #[cas
         ..UnderMenu::default()
     };
 
-    let [streaming, frame] = under_menu_through_both((20, height), paint, &fixed_menu("m1\nm2"));
+    let screen = painted_under_menu((20, height), paint, &fixed_menu("m1\nm2"));
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame.0, rows);
+    assert_eq!(screen.0, rows);
 }
 
 /// A prompt on the last row scrolls up by the rows the menu takes, and the
@@ -3259,15 +3052,13 @@ fn a_menu_at_the_bottom_of_the_screen_scrolls_into_view_once() {
         ..UnderMenu::default()
     };
 
-    let [streaming, frame] =
-        both_painters_through_the_frame(&["o1", "o2", "o3", "o4", "o5"], (20, 6), &|s| {
-            s.paint_under_menu(&prompt, paint, &menu);
-            s.paint_under_menu(&prompt, paint, &menu);
-        });
+    let screen = painted(&["o1", "o2", "o3", "o4", "o5"], (20, 6), &|s| {
+        s.paint_under_menu(&prompt, paint, &menu);
+        s.paint_under_menu(&prompt, paint, &menu);
+    });
 
-    assert_eq!(frame, streaming);
     assert_eq!(
-        frame,
+        screen,
         (
             owned(&["o1", "o2", "o3", "o4", "o5", "> a", "m1", "m2"]),
             (3, 3)
@@ -3275,14 +3066,12 @@ fn a_menu_at_the_bottom_of_the_screen_scrolls_into_view_once() {
     );
 }
 
-/// With lines of the buffer below the cursor's row the painters scroll by
-/// different amounts. The streaming painter makes room for the whole
-/// buffer and the menu, though the menu is drawn over the lines below the
-/// cursor, and leaves as many rows empty under it. The frame makes room
-/// for the taller of what it draws now and what it draws once the menu
-/// closes, three rows either way here: never for the two added up.
+/// With lines of the buffer below the cursor's row, the menu is drawn over
+/// them. The paint makes room for the taller of what it draws now and what
+/// it draws once the menu closes, three rows either way here: never for
+/// the two added up, which would leave as many rows empty under the menu.
 #[test]
-fn only_the_frame_scrolls_for_no_more_than_the_taller_of_buffer_and_menu() {
+fn a_menu_scrolls_for_no_more_than_the_taller_of_buffer_and_menu() {
     let prompt = FixedPrompt::new("> ", "");
     let menu = fixed_menu("m1\nm2");
     let paint = UnderMenu {
@@ -3291,14 +3080,12 @@ fn only_the_frame_scrolls_for_no_more_than_the_taller_of_buffer_and_menu() {
         ..UnderMenu::default()
     };
 
-    let [streaming, frame] =
-        both_painters_through_the_frame(&["o1", "o2", "o3", "o4", "o5"], (20, 6), &|s| {
-            s.paint_under_menu(&prompt, paint, &menu);
-        });
+    let screen = painted(&["o1", "o2", "o3", "o4", "o5"], (20, 6), &|s| {
+        s.paint_under_menu(&prompt, paint, &menu);
+    });
 
     let rows = owned(&["o1", "o2", "o3", "o4", "o5", "> a", "m1", "m2"]);
-    assert_eq!(streaming, (rows.clone(), (3, 1)));
-    assert_eq!(frame, (rows, (3, 3)));
+    assert_eq!(screen, (rows, (3, 3)));
 }
 
 /// A menu that closes leaves none of its rows, nor the status line that
@@ -3313,13 +3100,12 @@ fn a_menu_that_closes_leaves_nothing_on_screen() {
         ..UnderMenu::default()
     };
 
-    let [streaming, frame] = both_painters_through_the_frame(&["out"], (20, 8), &|s| {
+    let screen = painted(&["out"], (20, 8), &|s| {
         s.paint_under_menu(&prompt, paint, &menu);
         s.paint(&prompt, "a", "");
     });
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame, (owned(&["out", "> a"]), (3, 1)));
+    assert_eq!(screen, (owned(&["out", "> a"]), (3, 1)));
 }
 
 /// A menu that draws fewer rows than on the paint before leaves none of
@@ -3332,17 +3118,16 @@ fn a_menu_that_shrinks_leaves_nothing_of_the_larger_one() {
         ..UnderMenu::default()
     };
 
-    let [streaming, frame] = both_painters_through_the_frame(&["out"], (20, 8), &|s| {
+    let screen = painted(&["out"], (20, 8), &|s| {
         s.paint_under_menu(&prompt, paint, &fixed_menu("long1\nlong2\nlong3\nlong4"));
         s.paint_under_menu(&prompt, paint, &fixed_menu("m1\nm2"));
     });
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame, (owned(&["out", "> a", "m1", "m2"]), (3, 1)));
+    assert_eq!(screen, (owned(&["out", "> a", "m1", "m2"]), (3, 1)));
 }
 
 /// With coloring off the escape sequences a menu left in its text are
-/// taken out by either painter, and with it on they color its cells.
+/// taken out, and with it on they color its cells.
 #[test]
 fn a_menu_is_colored_only_while_coloring_is_on() {
     let prompt = FixedPrompt::new("> ", "");
@@ -3353,27 +3138,24 @@ fn a_menu_is_colored_only_while_coloring_is_on() {
         ..UnderMenu::default()
     };
 
-    let [streaming, frame] = styles_of_both_painters(&[], (20, 6), &|s| {
+    let colored = painted_styles(&[], (20, 6), &|s| {
         s.paint_under_menu(&prompt, paint(true), &menu);
     });
-    assert_eq!(frame, streaming);
     assert_eq!(
-        frame,
+        colored,
         ["{bright_green}> {}a", "{inverse}m1{} m2", "{yellow}m3"]
     );
 
-    let [streaming, frame] = styles_of_both_painters(&[], (20, 6), &|s| {
+    let plain = painted_styles(&[], (20, 6), &|s| {
         s.paint_under_menu(&prompt, paint(false), &menu);
     });
-    assert_eq!(frame, streaming);
-    assert_eq!(frame, ["> a", "m1 m2", "m3"]);
+    assert_eq!(plain, ["> a", "m1 m2", "m3"]);
 }
 
-/// A style the buffer leaves on does not reach the menu through the frame,
-/// which lays the menu out apart. The streaming painter prints the menu in
-/// whatever is on.
+/// A style the buffer leaves on does not reach the menu, which is laid out
+/// apart from the buffer.
 #[test]
-fn only_the_streaming_painter_takes_a_style_the_buffer_leaves_open_into_a_menu() {
+fn a_style_the_buffer_leaves_open_stays_off_a_menu() {
     let prompt = FixedPrompt::new("> ", "");
     let paint = UnderMenu {
         before: "\x1b[31ma",
@@ -3381,19 +3163,17 @@ fn only_the_streaming_painter_takes_a_style_the_buffer_leaves_open_into_a_menu()
         ..UnderMenu::default()
     };
 
-    let [streaming, frame] = styles_of_both_painters(&[], (20, 6), &|s| {
+    let screen = painted_styles(&[], (20, 6), &|s| {
         s.paint_under_menu(&prompt, paint, &fixed_menu("m1"));
     });
 
-    assert_eq!(streaming, ["{bright_green}> {red}a", "{red}m1"]);
-    assert_eq!(frame, ["{bright_green}> {red}a", "m1"]);
+    assert_eq!(screen, ["{bright_green}> {red}a", "m1"]);
 }
 
-/// The right prompt stays while a menu is open. The streaming painter
-/// measures the row with the hint, which it does not draw under a menu,
-/// and hides a right prompt that has room.
+/// The right prompt stays while a menu is open. The hint is not drawn
+/// under a menu, so one that would reach the right prompt hides nothing.
 #[test]
-fn only_the_frame_keeps_a_right_prompt_that_a_hint_not_drawn_would_reach() {
+fn a_hint_not_drawn_under_a_menu_hides_no_right_prompt() {
     let prompt = FixedPrompt::new("> ", "").with_right("RIGHT", false);
     let menu = fixed_menu("m1");
     let paint = |hint| UnderMenu {
@@ -3401,34 +3181,26 @@ fn only_the_frame_keeps_a_right_prompt_that_a_hint_not_drawn_would_reach() {
         hint,
         ..UnderMenu::default()
     };
-    let through_both = |hint| {
-        both_painters_through_the_frame(&[], (20, 6), &|s| {
+
+    for hint in ["", "0123456789abcdef"] {
+        let screen = painted(&[], (20, 6), &|s| {
             s.paint_under_menu(&prompt, paint(hint), &menu);
-        })
-    };
+        });
 
-    let [streaming, frame] = through_both("");
-    assert_eq!(frame, streaming);
-    assert_eq!(frame.0, ["> abc          RIGHT", "m1"]);
-
-    let [streaming, frame] = through_both("0123456789abcdef");
-    assert_eq!(streaming.0, ["> abc", "m1"]);
-    assert_eq!(frame.0, ["> abc          RIGHT", "m1"]);
+        assert_eq!(screen.0, ["> abc          RIGHT", "m1"], "hint {hint:?}");
+    }
 }
 
-/// A buffer of more rows than the screen has, with the cursor on its last
-/// line. The frame shows the cursor's row and, below it, the rows the menu
-/// needs. The streaming painter cuts the buffer above the cursor's line,
-/// leaves the cursor on a row of the menu, and draws from the top row over
-/// what the host printed.
+/// A buffer of more rows than the screen has, with a menu below the
+/// cursor's line. The paint shows the cursor's row and, below it, the rows
+/// the menu needs: the cursor is not left on a row of the menu.
 #[rstest::rstest]
-#[case::the_cursor_on_the_last_line("1\n2\n3\n4\n5\n6", "", &["4", "5", "6", "m1"], &["4", "5", "m1", "m2"])]
-#[case::the_cursor_on_a_line_in_the_middle("1\n2\n3\n4", "\n5\n6", &["2", "3", "4", "m1"], &["2", "3", "m1", "m2"])]
-fn only_the_frame_keeps_the_cursors_row_of_a_tall_buffer_above_a_menu(
+#[case::the_cursor_on_the_last_line("1\n2\n3\n4\n5\n6", "", &["4", "5", "6", "m1"])]
+#[case::the_cursor_on_a_line_in_the_middle("1\n2\n3\n4", "\n5\n6", &["2", "3", "4", "m1"])]
+fn the_cursors_row_of_a_tall_buffer_stays_above_a_menu(
     #[case] before: &str,
     #[case] after: &str,
-    #[case] frame_rows: &[&str],
-    #[case] streaming_rows: &[&str],
+    #[case] rows: &[&str],
 ) {
     let prompt = FixedPrompt::new("> ", "");
     let menu = fixed_menu("m1\nm2");
@@ -3437,16 +3209,12 @@ fn only_the_frame_keeps_the_cursors_row_of_a_tall_buffer_above_a_menu(
         after,
         ..UnderMenu::default()
     };
+    let mut session = Session::after_output(20, 4, &["out"]);
 
-    let [streaming, frame] = [false, true].map(|frames| {
-        let mut session = Session::after_output(20, 4, &["out"]);
-        session.painter.set_paints_frames(frames);
-        session.paint_under_menu(&prompt, paint, &menu);
-        (session.screen.rows(), session.screen.cursor())
-    });
+    session.paint_under_menu(&prompt, paint, &menu);
 
-    assert_eq!(frame, (owned(frame_rows), (1, 2)));
-    assert_eq!(streaming, (owned(streaming_rows), (1, 3)));
+    assert_eq!(session.screen.rows(), rows);
+    assert_eq!(session.screen.cursor(), (1, 2));
 }
 
 /// The rows a menu needs stay with the cursor's row, and rows above the
@@ -3455,7 +3223,6 @@ fn only_the_frame_keeps_the_cursors_row_of_a_tall_buffer_above_a_menu(
 #[test]
 fn the_rows_a_menu_needs_stay_below_the_cursors_row_of_a_tall_buffer() {
     let mut session = Session::after_output(20, 4, &["out"]);
-    session.painter.set_paints_frames(true);
     let menu = ReedlineMenu::EngineCompleter(Box::new(
         super::tests::TestMenu::new("m1\nm2\nm3").with_min_rows(2),
     ));
@@ -3472,11 +3239,9 @@ fn the_rows_a_menu_needs_stay_below_the_cursors_row_of_a_tall_buffer() {
 
 /// A buffer taller than the screen with the cursor on its first line. The
 /// cursor's row and the menu would fit where the prompt is, but the lines
-/// the menu covers fill the screen once it closes, so the frame makes
+/// the menu covers fill the screen once it closes, so the paint makes
 /// room for them and the prompt goes to the top row, what the host
-/// printed into the scrollback. The streaming painter ends on the same
-/// screen: it counts the covered lines too, and takes the paint for one
-/// that fills the screen.
+/// printed into the scrollback.
 #[test]
 fn a_menu_over_a_buffer_taller_than_the_screen_moves_the_prompt_to_the_top() {
     let paint = UnderMenu {
@@ -3485,10 +3250,9 @@ fn a_menu_over_a_buffer_taller_than_the_screen_moves_the_prompt_to_the_top() {
         ..UnderMenu::default()
     };
 
-    let [streaming, frame] = under_menu_through_both((20, 4), paint, &fixed_menu("m1\nm2"));
+    let screen = painted_under_menu((20, 4), paint, &fixed_menu("m1\nm2"));
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame, (owned(&["out", "> 1", "m1", "m2"]), (3, 0)));
+    assert_eq!(screen, (owned(&["out", "> 1", "m1", "m2"]), (3, 0)));
 }
 
 /// The lines a menu covers are drawn again when it closes. Room was made
@@ -3503,7 +3267,6 @@ fn closing_a_menu_over_lines_of_the_buffer_scrolls_nothing() {
         ..UnderMenu::default()
     };
     let mut session = Session::after_output(20, 6, &["o1", "o2", "o3", "o4", "o5"]);
-    session.painter.set_paints_frames(true);
 
     session.paint_under_menu(&prompt, paint, &fixed_menu("m1\nm2"));
     assert_eq!(session.screen.rows(), ["o4", "o5", "> a", "m1", "m2", ""]);
@@ -3514,21 +3277,19 @@ fn closing_a_menu_over_lines_of_the_buffer_scrolls_nothing() {
     assert_eq!(session.screen.scrolled(), scrolled);
 }
 
-/// A menu that draws more rows than it is asked for. The frame cuts it to
-/// its area, which ends with the screen. The streaming painter prints all
-/// of it and the terminal scrolls, the prompt with it.
+/// A menu that draws more rows than it is asked for is cut to its area,
+/// which ends with the screen. Printed whole, it would scroll the
+/// terminal, the prompt with it.
 #[test]
-fn only_the_frame_cuts_a_menu_that_draws_past_the_rows_it_was_asked_for() {
+fn a_menu_that_draws_past_the_rows_it_was_asked_for_is_cut() {
     let paint = UnderMenu {
         before: "a",
         ..UnderMenu::default()
     };
 
-    let [streaming, frame] =
-        under_menu_through_both((20, 4), paint, &fixed_menu("1\n2\n3\n4\n5\n6"));
+    let screen = painted_under_menu((20, 4), paint, &fixed_menu("1\n2\n3\n4\n5\n6"));
 
-    assert_eq!(frame, (owned(&["out", "> a", "1", "2", "3"]), (3, 0)));
-    assert_eq!(streaming.0, ["out", "> a", "1", "2", "3", "4", "5", "6"]);
+    assert_eq!(screen, (owned(&["out", "> a", "1", "2", "3"]), (3, 0)));
 }
 
 /// The frame of a paint with a menu holds the menu's rows as its own, and
@@ -3536,7 +3297,6 @@ fn only_the_frame_cuts_a_menu_that_draws_past_the_rows_it_was_asked_for() {
 #[test]
 fn the_rows_of_a_menu_are_cells_of_the_frame() {
     let mut session = Session::new(20, 8, 0);
-    session.painter.set_paints_frames(true);
     let paint = UnderMenu {
         before: "a",
         status: "status",
@@ -3563,37 +3323,31 @@ fn the_rows_of_a_menu_are_cells_of_the_frame() {
     );
 }
 
-// What a menu is told before a paint: with the frame painter on it is
-// measured on the frame that paint draws.
+// What a menu is told before a paint: it is measured on the frame that
+// paint draws.
 
 /// The rows a menu is told it has left are the rows the layout then asks
 /// it for, and the cursor it is told is where the paint puts the cursor.
-/// `estimate` says whether the streaming painter's own answers, which a
-/// menu gets with the switch off, are the same: its rows count the prompt
-/// alone, and its cursor column gives a tab no width.
 #[rstest::rstest]
-#[case::one_row("> ", "ab", "", true)]
-#[case::a_prompt_of_two_rows("~/dir\n> ", "ab", "", true)]
-// The estimate counts the column from the prompt's text, a row up.
-#[case::a_prompt_ending_in_a_newline("~/dir\n", "ab", "", false)]
-#[case::the_last_of_three_lines("> ", "a\nb\nc", "", false)]
-#[case::the_first_of_three_lines("> ", "a", "\nb\nc", true)]
-#[case::an_empty_last_line("> ", "a\n", "", false)]
-#[case::a_line_that_wraps("> ", "0123456789abcdefghijklmn", "", false)]
-#[case::a_line_that_fills_the_width("> ", "0123456789abcdefgh", "", false)]
-#[case::a_wide_grapheme_at_the_margin("> ", "0123456789abcdefgあb", "", false)]
-#[case::a_tab("> ", "a\tb", "", false)]
+#[case::one_row("> ", "ab", "")]
+#[case::a_prompt_of_two_rows("~/dir\n> ", "ab", "")]
+#[case::a_prompt_ending_in_a_newline("~/dir\n", "ab", "")]
+#[case::the_last_of_three_lines("> ", "a\nb\nc", "")]
+#[case::the_first_of_three_lines("> ", "a", "\nb\nc")]
+#[case::an_empty_last_line("> ", "a\n", "")]
+#[case::a_line_that_wraps("> ", "0123456789abcdefghijklmn", "")]
+#[case::a_line_that_fills_the_width("> ", "0123456789abcdefgh", "")]
+#[case::a_wide_grapheme_at_the_margin("> ", "0123456789abcdefgあb", "")]
+#[case::a_tab("> ", "a\tb", "")]
 fn a_menu_is_told_the_rows_and_the_cursor_of_the_frame_it_is_drawn_in(
     #[case] left: &'static str,
     #[case] before: &str,
     #[case] after: &str,
-    #[case] estimate: bool,
 ) {
     let prompt = FixedPrompt::new(left, "");
     let mut session = Session::new(20, 8, 0);
-    session.painter.set_paints_frames(true);
     let lines = Session::lines(&prompt, before, after);
-    let streaming_rows = session.painter.remaining_lines_after_scroll();
+    let unmeasured = session.painter.remaining_lines_after_scroll();
 
     let block = session.painter.measure_block_under_menu(
         &prompt,
@@ -3620,19 +3374,17 @@ fn a_menu_is_told_the_rows_and_the_cursor_of_the_frame_it_is_drawn_in(
     let prompt_rows = session.painter.prompt_height;
     assert_eq!(block.cursor, (column, row + 1 - prompt_rows));
 
-    let estimated = (
-        lines.cursor_pos(20),
-        // What the streaming painter answers once it has drawn the prompt.
-        8 - prompt_rows,
+    // Nothing was measured before, and the answer is for one paint: after
+    // it a menu is told the rows below the prompt again.
+    assert_eq!(unmeasured, 8);
+    assert_eq!(
+        session.painter.remaining_lines_after_scroll(),
+        8 - prompt_rows
     );
-    assert_eq!(estimated == (block.cursor, told), estimate);
-    // Nothing was measured before, and the answer is for one paint.
-    assert_eq!(streaming_rows, 8);
-    assert_eq!(session.painter.remaining_lines_after_scroll(), estimated.1);
 }
 
-/// With the switch off nothing is measured: a menu gets the streaming
-/// painter's answers, as it does on `main`.
+/// A paint without a menu measures nothing, and what a menu is told after
+/// it is the rows below the prompt.
 #[test]
 fn without_a_measure_a_menu_is_told_the_rows_below_the_prompt() {
     let mut session = Session::new(20, 8, 0);
@@ -3676,14 +3428,13 @@ fn the_exit_paint_takes_a_menu_away_and_puts_back_the_lines_it_covered() {
         ..UnderMenu::default()
     };
 
-    let [streaming, frame] = both_painters_through_the_frame(&["out"], (20, 8), &|s| {
+    let screen = painted(&["out"], (20, 8), &|s| {
         s.paint_under_menu(&prompt, paint, &menu);
         s.painter.move_cursor_to_end().expect("the exit failed");
         s.screen.sync(s.painter.stdout.captured());
     });
 
-    assert_eq!(frame, streaming);
-    assert_eq!(frame.0, ["out", "> ab", "c", "d"]);
+    assert_eq!(screen.0, ["out", "> ab", "c", "d"]);
 }
 
 // A frame paint writes over the frame before it what differs, as long as
@@ -3702,7 +3453,6 @@ fn sent_by(session: &mut Session, paint: impl FnOnce(&mut Session)) -> String {
 fn a_keystroke_sends_the_grapheme_typed_and_nothing_around_it() {
     let prompt = FixedPrompt::new("> ", "");
     let mut s = Session::after_output(20, 6, &["out"]);
-    s.painter.set_paints_frames(true);
     s.paint(&prompt, "ab\ncd", "");
 
     let sent = sent_by(&mut s, |s| s.paint(&prompt, "ab\ncde", ""));
@@ -3742,7 +3492,6 @@ fn a_paint_after_anything_else_drew_writes_every_row(#[case] between: fn(&mut Se
     // On the last row, where a message scrolls the screen and leaves the
     // prompt on the row it was on.
     let mut s = Session::after_output(20, 4, &["o1", "o2", "o3"]);
-    s.painter.set_paints_frames(true);
     s.paint(&prompt, "ab", "");
     assert_eq!(
         sent_by(&mut s, |s| s.paint(&prompt, "ab", ""))
@@ -3765,7 +3514,6 @@ fn a_paint_after_anything_else_drew_writes_every_row(#[case] between: fn(&mut Se
 fn rows_the_screen_scrolled_up_are_not_written_again() {
     let prompt = FixedPrompt::new("> ", "");
     let mut s = Session::after_output(20, 3, &["o1", "o2"]);
-    s.painter.set_paints_frames(true);
     s.paint(&prompt, "ab", "");
 
     let sent = sent_by(&mut s, |s| s.paint(&prompt, "ab\ncd", ""));
@@ -3784,7 +3532,6 @@ fn rows_the_screen_scrolled_up_are_not_written_again() {
 fn a_prompt_the_terminal_moved_still_gets_the_rows_it_grows_by() {
     let prompt = FixedPrompt::new("> ", "");
     let mut s = Session::after_output(20, 4, &["o1"]);
-    s.painter.set_paints_frames(true);
     s.paint(&prompt, "ab", "");
     // A line inserted on the first row, and the cursor taken along.
     s.host_output(b"\x1b7\x1b[H\x1b[L\x1b8\x1b[B");
@@ -3796,16 +3543,15 @@ fn a_prompt_the_terminal_moved_still_gets_the_rows_it_grows_by() {
     assert_eq!(s.screen.cursor(), (2, 3));
 }
 
-// A frame prompt is drawn from the cursor: its screen row is not asked for
-// when it starts, and only by what needs it after.
+// A prompt is drawn from the cursor: its screen row is not asked for when it
+// starts, and only by what needs it after.
 
-/// A session whose prompt was started the way `read_line` starts one, with
-/// the frame painter: `output` above it, each a line, and then `unended`,
-/// which does not end its line.
+/// A session whose prompt was started the way `read_line` starts one:
+/// `output` above it, each a line, and then `unended`, which does not end
+/// its line.
 fn from_the_cursor(width: u16, height: u16, output: &[&str], unended: &str) -> Session {
     let mut s = Session::after_output(width, height, output);
     s.host_output(unended.as_bytes());
-    s.painter.set_paints_frames(true);
     s.painter
         .initialize_prompt_position_with_size((width, height), None)
         .expect("the prompt did not start");
@@ -3820,7 +3566,7 @@ fn from_the_cursor(width: u16, height: u16, output: &[&str], unended: &str) -> S
 #[case::below_output_that_did_not_end_its_line(6, &["out"], "abc", &["out", "abc", "> x", "y"])]
 #[case::on_the_last_row(3, &["o1", "o2"], "", &["o2", "> x", "y"])]
 #[case::below_output_left_on_the_last_row(3, &["o1", "o2"], "abc", &["abc", "> x", "y"])]
-fn a_frame_prompt_starts_at_the_cursor_and_asks_for_no_row(
+fn a_prompt_starts_at_the_cursor_and_asks_for_no_row(
     #[case] height: u16,
     #[case] output: &[&str],
     #[case] unended: &str,
@@ -3893,6 +3639,54 @@ fn a_prompt_drawn_from_the_cursor_asks_once_its_cursor_is_in_doubt() {
     assert_eq!(s.screen.cursor(), (2, 2));
 }
 
+/// A clear the terminal does on its own, as Konsole's `Ctrl+Shift+K` or a
+/// tmux `send-keys -R`, reaches reedline as nothing. The first paint after
+/// a pause asks where the cursor is, finds it is not where the frame left
+/// it, and draws the prompt in full from there (#1328).
+#[rstest::rstest]
+#[case::drawn_from_the_cursor(true)]
+#[case::with_a_known_row(false)]
+fn the_first_paint_after_a_pause_redraws_a_prompt_the_terminal_cleared(#[case] from_cursor: bool) {
+    let prompt = FixedPrompt::new("> ", "");
+    let mut s = if from_cursor {
+        from_the_cursor(20, 6, &["out"], "")
+    } else {
+        Session::after_output(20, 6, &["out"])
+    };
+    s.paint(&prompt, "ab\ncd", "");
+    let queries = s.painter.cursor_queries_for_test();
+
+    s.host_output(b"\x1b[2J\x1b[H");
+    s.painter
+        .age_painted_frame_for_test(IDLE_BEFORE_SCREEN_CHECK);
+    s.paint(&prompt, "ab\ncde", "");
+
+    assert_eq!(s.painter.cursor_queries_for_test(), queries + 1);
+    assert_eq!(s.screen.rows()[..3], ["> ab", "cde", ""]);
+    assert_eq!(s.screen.cursor(), (3, 1));
+}
+
+/// A pause with nothing changed on screen costs the one query, and the
+/// paint after it still sends only what differs.
+#[test]
+fn a_pause_with_the_frame_still_on_screen_keeps_writing_only_what_differs() {
+    let prompt = FixedPrompt::new("> ", "");
+    let mut s = from_the_cursor(20, 6, &["out"], "");
+    s.paint(&prompt, "ab\ncd", "");
+
+    s.painter
+        .age_painted_frame_for_test(IDLE_BEFORE_SCREEN_CHECK);
+    let sent = sent_by(&mut s, |s| s.paint(&prompt, "ab\ncde", ""));
+
+    assert_eq!(s.painter.cursor_queries_for_test(), 1);
+    assert!(!sent.contains("> ab"), "{sent:?}");
+    assert_eq!(s.screen.rows()[..3], ["out", "> ab", "cde"]);
+
+    // Fresh again after the check: the next keystroke asks nothing.
+    s.paint(&prompt, "ab\ncdef", "");
+    assert_eq!(s.painter.cursor_queries_for_test(), 1);
+}
+
 /// The rows a suspended prompt is on are counted from the cursor the
 /// suspension reads.
 #[test]
@@ -3921,11 +3715,7 @@ fn a_prompt_drawn_from_the_cursor_exits_as_one_with_a_known_row(#[case] on_last_
         (s.screen.rows(), s.screen.cursor())
     };
 
-    let known = {
-        let mut s = Session::after_output(20, 8, &["out"]);
-        s.painter.set_paints_frames(true);
-        exit(s)
-    };
+    let known = exit(Session::after_output(20, 8, &["out"]));
     let from_the_cursor = exit(from_the_cursor(20, 8, &["out"], ""));
 
     assert_eq!(from_the_cursor, known);
@@ -4052,7 +3842,6 @@ fn a_scroll_that_the_screen_did_not_make_leaves_no_row_half_drawn() {
     let prompt = FixedPrompt::new("> ", "");
     // Six rows, of which the painter knows three.
     let mut s = Session::after_output(20, 6, &["o1", "o2"]);
-    s.painter.set_paints_frames(true);
     s.painter.terminal_size = (20, 3);
     s.paint(&prompt, "ab", "");
 
@@ -4071,7 +3860,6 @@ fn a_scroll_that_the_screen_did_not_make_leaves_no_row_half_drawn() {
 fn the_paint_after_one_laid_out_for_a_width_gone_writes_every_row() {
     let prompt = FixedPrompt::new("> ", "");
     let mut s = Session::after_output(20, 4, &["o1"]);
-    s.painter.set_paints_frames(true);
     s.paint(&prompt, "ab", "");
 
     s.painter.stdout.terminal_is_now((10, 4));
@@ -4093,7 +3881,6 @@ fn the_paint_after_one_laid_out_for_a_width_gone_writes_every_row() {
 fn a_change_after_a_grapheme_of_disputed_width_is_written_from_it(#[case] right: &'static str) {
     let prompt = FixedPrompt::new("> ", "").with_right(right, false);
     let mut s = Session::after_output(40, 4, &["o1"]);
-    s.painter.set_paints_frames(true);
     s.paint(
         &prompt,
         "echo \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} abc",
@@ -4118,7 +3905,6 @@ fn a_change_after_a_grapheme_of_disputed_width_is_written_from_it(#[case] right:
 fn a_change_after_a_wide_grapheme_writes_only_what_differs() {
     let prompt = FixedPrompt::new("> ", "");
     let mut s = Session::after_output(40, 4, &["o1"]);
-    s.painter.set_paints_frames(true);
     s.paint(&prompt, "echo \u{4f60}\u{1f600} abc", "");
 
     let sent = sent_by(&mut s, |s| {
@@ -4181,6 +3967,65 @@ fn a_shrink_without_reflow_keeps_the_output_above() {
         ["o1", "o2", "o3", "> ab          RIGHT", "cd"]
     );
     assert_eq!(s.painter.cursor_queries_for_test(), 0);
+}
+
+/// By default the right prompt leaves the last column free, on the paint
+/// and on the exit that draws it again, thus a terminal that is a column
+/// narrower has nothing to wrap.
+#[test]
+fn the_right_prompt_leaves_the_last_column_free_by_default() {
+    let prompt = FixedPrompt::new("> ", "").with_right("RIGHT", false);
+    let mut s = Session::after_output(20, 6, &["out"]);
+    s.painter.right_prompt_margin = Painter::new(W::sink()).right_prompt_margin;
+
+    s.paint(&prompt, "ab", "");
+    assert_eq!(s.screen.rows()[..2], ["out", "> ab          RIGHT"]);
+
+    s.painter.move_cursor_to_end().expect("the exit failed");
+    s.screen.sync(s.painter.stdout.captured());
+    assert_eq!(s.screen.rows()[..2], ["out", "> ab          RIGHT"]);
+}
+
+/// The right prompt makes its row as wide as the screen, so a column less
+/// takes that row onto two. The prompt is drawn from the first of them
+/// however its row is known: one that was verified, or that an idle
+/// callback left to be checked, counts the same rows as one drawn from the
+/// cursor. `queries` is how often the resize asks for the cursor.
+#[rstest::rstest]
+#[case::drawn_from_the_cursor(|_: &mut Session| {}, 0)]
+#[case::a_verified_row(|s: &mut Session| s.painter.settle_floating_anchor(), 0)]
+#[case::a_row_to_be_checked(
+    |s: &mut Session| {
+        s.painter.settle_floating_anchor();
+        s.painter.invalidate_prompt_start_row();
+    },
+    1
+)]
+#[case::a_cursor_to_be_checked(|s: &mut Session| s.painter.invalidate_prompt_start_row(), 1)]
+fn a_shrink_that_wraps_the_right_prompt_leaves_no_row_behind(
+    #[case] row_is: fn(&mut Session),
+    #[case] queries: usize,
+) {
+    let prompt = FixedPrompt::new("~/dir\n", "> ").with_right("12:30", false);
+    let mut s = from_the_cursor(20, 8, &["out"], "");
+    s.paint(&prompt, "ab", "");
+    row_is(&mut s);
+    let asked = s.painter.cursor_queries_for_test();
+
+    s.screen.resize(19, 8);
+    s.painter.stdout.terminal_screen().resize(19, 8);
+    // As a terminal reflows it. The test screen cannot.
+    s.host_output(b"\x1b[2;1H\x1b[J~/dir          12:3\r\n0\r\n> ab");
+    s.painter.stdout.terminal_is_now((19, 8));
+    s.painter.handle_resize(19, 8);
+    s.paint(&prompt, "ab", "");
+
+    assert_eq!(
+        s.screen.rows()[..4],
+        ["out", "~/dir         12:30", "> ab", ""]
+    );
+    assert_eq!(s.screen.cursor(), (4, 2));
+    assert_eq!(s.painter.cursor_queries_for_test() - asked, queries);
 }
 
 /// On a grow, a terminal that does not reflow keeps a buffer line it

@@ -1,4 +1,4 @@
-//! Tests for the frame painter, one module per source file beside this one.
+//! Tests for the frame, one module per source file beside this one.
 
 use crate::painting::frame::grid::{Frame, Row, Source};
 
