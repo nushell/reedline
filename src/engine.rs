@@ -6580,11 +6580,11 @@ mod tests {
         rl.run_edit_commands(&[
             EditCommand::InsertString("one two\nthree".into()),
             EditCommand::MoveToPosition {
-                position: 4,
+                position: 5,
                 select: false,
             },
         ]);
-        drive_until_signal(&mut rl, &[key(KeyCode::Esc), ch('w')]);
+        drive_until_signal(&mut rl, &[key(KeyCode::Esc)]);
         drive_until_signal(&mut rl, keys);
         drive_until_signal(&mut rl, &[shift(KeyCode::Char(operator))]);
 

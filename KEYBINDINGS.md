@@ -274,7 +274,7 @@ something else in visual. This table lists the keys that differ.
 | Key | Action |
 | --- | --- |
 | `d`, `x` | Cut the selection and return to normal mode |
-| `X` | Cut the selected lines, staying in visual mode |
+| `D`, `X` | Cut the selected lines and return to normal mode |
 | `c`, `s` | Change the selection and switch to insert mode |
 | `y` | Copy the selection and return to normal mode |
 | `p`, `P` | Replace the selection with the cut buffer, after or before, staying in visual mode. An empty cut buffer leaves the selection as it is |

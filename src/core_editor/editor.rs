@@ -2495,6 +2495,26 @@ mod test {
         assert!(editor.line_buffer.cursor().end() <= editor.get_buffer().len());
     }
 
+    /// The two cuts the test above leaves out, since they take more or other
+    /// text than what follows the caret.
+    #[rstest]
+    #[case::linewise("ab\ncd", (3, 5), EditCommand::CutToEndLinewise { leave_blank_line: false }, "ab")]
+    #[case::from_the_line_start("é b\nün", (0, 8), EditCommand::CutFromLineStart, "é b\nn")]
+    fn cutting_lines_under_a_selection_leaves_a_cursor_in_the_buffer(
+        #[case] buffer: &str,
+        #[case] (anchor, head): (usize, usize),
+        #[case] command: EditCommand,
+        #[case] left_over: &str,
+    ) {
+        let mut editor = vi_editor(buffer, PromptViMode::Visual);
+        editor.line_buffer.set_cursor(Cursor::new(anchor, head));
+
+        editor.run_edit_command(&command);
+
+        assert_eq!(editor.get_buffer(), left_over);
+        assert!(editor.line_buffer.cursor().end() <= left_over.len());
+    }
+
     /// Put a local clipboard holding `content` where the OS one sits, so a
     /// test neither needs a display server nor clobbers the clipboard of
     /// whoever runs it.
