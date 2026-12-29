@@ -6,6 +6,7 @@ use crate::enums::{
     Direction, FindStop, MotionTarget, TextObject, TextObjectBracket, TextObjectQuote,
     TextObjectScope, TextObjectType, UndoBehavior, WordEdge, WordKind,
 };
+use crate::test_random::Rng;
 use crate::{
     EditCommand, EditCommandDiscriminants as Kind, Granularity, PromptEditMode, PromptHelixMode,
     PromptViMode,
@@ -13,30 +14,6 @@ use crate::{
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use strum::VariantArray;
-
-/// Xorshift, so a failure comes back with the same seed on every machine.
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    fn below(&mut self, bound: usize) -> usize {
-        (self.next() % bound as u64) as usize
-    }
-
-    fn flip(&mut self) -> bool {
-        self.below(2) == 0
-    }
-
-    fn pick<T: Clone>(&mut self, of: &[T]) -> T {
-        of[self.below(of.len())].clone()
-    }
-}
 
 /// Pieces that make an offset go wrong: graphemes of several chars, chars that
 /// change length with their case, both line endings and a `\r` on its own.
@@ -149,7 +126,7 @@ fn text_object(rng: &mut Rng) -> TextObject {
     TextObject {
         scope: rng.pick(&[TextObjectScope::Inner, TextObjectScope::Around]),
         object_type: object_type(rng),
-        check_next: rng.flip(),
+        check_next: rng.one_in(2),
     }
 }
 
@@ -163,28 +140,56 @@ fn count(rng: &mut Rng) -> usize {
 }
 
 /// Matches on every command there is, so a new one has to be added here.
-fn command(rng: &mut Rng, depth: usize) -> EditCommand {
+pub(crate) fn command(rng: &mut Rng, depth: usize) -> EditCommand {
     match rng.pick(Kind::VARIANTS) {
-        Kind::MoveToStart => EditCommand::MoveToStart { select: rng.flip() },
-        Kind::MoveToLineStart => EditCommand::MoveToLineStart { select: rng.flip() },
-        Kind::MoveToLineNonBlankStart => {
-            EditCommand::MoveToLineNonBlankStart { select: rng.flip() }
-        }
-        Kind::MoveToEnd => EditCommand::MoveToEnd { select: rng.flip() },
-        Kind::MoveToLineEnd => EditCommand::MoveToLineEnd { select: rng.flip() },
-        Kind::MoveLineUp => EditCommand::MoveLineUp { select: rng.flip() },
-        Kind::MoveLineDown => EditCommand::MoveLineDown { select: rng.flip() },
-        Kind::MoveLeft => EditCommand::MoveLeft { select: rng.flip() },
-        Kind::MoveRight => EditCommand::MoveRight { select: rng.flip() },
-        Kind::MoveWordLeft => EditCommand::MoveWordLeft { select: rng.flip() },
-        Kind::MoveBigWordLeft => EditCommand::MoveBigWordLeft { select: rng.flip() },
-        Kind::MoveWordRight => EditCommand::MoveWordRight { select: rng.flip() },
-        Kind::MoveWordRightStart => EditCommand::MoveWordRightStart { select: rng.flip() },
-        Kind::MoveBigWordRightStart => EditCommand::MoveBigWordRightStart { select: rng.flip() },
-        Kind::MoveBigWordRightEnd => EditCommand::MoveBigWordRightEnd { select: rng.flip() },
+        Kind::MoveToStart => EditCommand::MoveToStart {
+            select: rng.one_in(2),
+        },
+        Kind::MoveToLineStart => EditCommand::MoveToLineStart {
+            select: rng.one_in(2),
+        },
+        Kind::MoveToLineNonBlankStart => EditCommand::MoveToLineNonBlankStart {
+            select: rng.one_in(2),
+        },
+        Kind::MoveToEnd => EditCommand::MoveToEnd {
+            select: rng.one_in(2),
+        },
+        Kind::MoveToLineEnd => EditCommand::MoveToLineEnd {
+            select: rng.one_in(2),
+        },
+        Kind::MoveLineUp => EditCommand::MoveLineUp {
+            select: rng.one_in(2),
+        },
+        Kind::MoveLineDown => EditCommand::MoveLineDown {
+            select: rng.one_in(2),
+        },
+        Kind::MoveLeft => EditCommand::MoveLeft {
+            select: rng.one_in(2),
+        },
+        Kind::MoveRight => EditCommand::MoveRight {
+            select: rng.one_in(2),
+        },
+        Kind::MoveWordLeft => EditCommand::MoveWordLeft {
+            select: rng.one_in(2),
+        },
+        Kind::MoveBigWordLeft => EditCommand::MoveBigWordLeft {
+            select: rng.one_in(2),
+        },
+        Kind::MoveWordRight => EditCommand::MoveWordRight {
+            select: rng.one_in(2),
+        },
+        Kind::MoveWordRightStart => EditCommand::MoveWordRightStart {
+            select: rng.one_in(2),
+        },
+        Kind::MoveBigWordRightStart => EditCommand::MoveBigWordRightStart {
+            select: rng.one_in(2),
+        },
+        Kind::MoveBigWordRightEnd => EditCommand::MoveBigWordRightEnd {
+            select: rng.one_in(2),
+        },
         Kind::MoveToPosition => EditCommand::MoveToPosition {
             position: offset(rng),
-            select: rng.flip(),
+            select: rng.one_in(2),
         },
         Kind::Move => EditCommand::Move(target(rng)),
         Kind::Extend => EditCommand::Extend(target(rng)),
@@ -230,13 +235,13 @@ fn command(rng: &mut Rng, depth: usize) -> EditCommand {
         Kind::CutCurrentLine => EditCommand::CutCurrentLine,
         Kind::CutFromStart => EditCommand::CutFromStart,
         Kind::CutFromStartLinewise => EditCommand::CutFromStartLinewise {
-            leave_blank_line: rng.flip(),
+            leave_blank_line: rng.one_in(2),
         },
         Kind::CutFromLineStart => EditCommand::CutFromLineStart,
         Kind::CutFromLineNonBlankStart => EditCommand::CutFromLineNonBlankStart,
         Kind::CutToEnd => EditCommand::CutToEnd,
         Kind::CutToEndLinewise => EditCommand::CutToEndLinewise {
-            leave_blank_line: rng.flip(),
+            leave_blank_line: rng.one_in(2),
         },
         Kind::CutToLineEnd => EditCommand::CutToLineEnd,
         Kind::KillLine => EditCommand::KillLine,
@@ -251,7 +256,7 @@ fn command(rng: &mut Rng, depth: usize) -> EditCommand {
         Kind::PasteAtSelectionEdge => EditCommand::PasteAtSelectionEdge {
             direction: direction(rng),
             count: count(rng),
-            select_pasted: rng.flip(),
+            select_pasted: rng.one_in(2),
         },
         Kind::ReplaceSelection => EditCommand::ReplaceSelection { count: count(rng) },
         Kind::UppercaseWord => EditCommand::UppercaseWord,
@@ -267,21 +272,21 @@ fn command(rng: &mut Rng, depth: usize) -> EditCommand {
         Kind::CutRightBefore => EditCommand::CutRightBefore(a_char(rng)),
         Kind::MoveRightUntil => EditCommand::MoveRightUntil {
             c: a_char(rng),
-            select: rng.flip(),
+            select: rng.one_in(2),
         },
         Kind::MoveRightBefore => EditCommand::MoveRightBefore {
             c: a_char(rng),
-            select: rng.flip(),
+            select: rng.one_in(2),
         },
         Kind::CutLeftUntil => EditCommand::CutLeftUntil(a_char(rng)),
         Kind::CutLeftBefore => EditCommand::CutLeftBefore(a_char(rng)),
         Kind::MoveLeftUntil => EditCommand::MoveLeftUntil {
             c: a_char(rng),
-            select: rng.flip(),
+            select: rng.one_in(2),
         },
         Kind::MoveLeftBefore => EditCommand::MoveLeftBefore {
             c: a_char(rng),
-            select: rng.flip(),
+            select: rng.one_in(2),
         },
         Kind::SelectAll => EditCommand::SelectAll,
         Kind::SelectLine => EditCommand::SelectLine,
@@ -365,22 +370,25 @@ fn mode(rng: &mut Rng) -> PromptEditMode {
     ])
 }
 
-/// Runs a few commands on a random editor, writing down what it does.
-fn run(seed: u64, log: &mut String) {
-    // Seeds next to each other start out alike, so spread them first.
-    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    let mut editor = Editor::default();
-    // The clipboard of whoever runs the test stays as it is.
+/// Leave the clipboard of whoever runs the test as it is.
+pub(crate) fn use_local_clipboard(_editor: &mut Editor) {
     #[cfg(feature = "system_clipboard")]
     {
-        editor.system_clipboard = super::get_local_clipboard();
+        _editor.system_clipboard = super::get_local_clipboard();
     }
+}
+
+/// Runs a few commands on a random editor, writing down what it does.
+fn run(seed: u64, log: &mut String) {
+    let mut rng = Rng::new(seed);
+    let mut editor = Editor::default();
+    use_local_clipboard(&mut editor);
     editor.set_buffer(text(&mut rng), UndoBehavior::CreateUndoPoint);
     editor.set_edit_mode(mode(&mut rng));
     // Any cursor at all: `Editor::set_insertion_point` is public.
     let cursor = Cursor::new(offset(&mut rng), offset(&mut rng));
     editor.line_buffer.set_cursor(cursor);
-    if rng.flip() {
+    if rng.one_in(2) {
         editor.commit_cursor();
     }
     for _ in 0..=rng.below(6) {

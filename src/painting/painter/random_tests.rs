@@ -4,29 +4,12 @@
 use super::*;
 use crate::menu::{Menu, MenuEvent, MenuSettings};
 use crate::terminal_extensions::semantic_prompt::Osc133Markers;
+use crate::test_random::Rng;
 use crate::{Completer, Editor, MenuPlacement, PromptHistorySearch, StyledText, Suggestion};
 use nu_ansi_term::{Color, Style};
 use std::borrow::Cow;
 
-/// xorshift, so a failing seed can be run again.
-struct Random(u64);
-
-impl Random {
-    fn new(seed: u64) -> Self {
-        Self(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
-    }
-
-    fn below(&mut self, end: usize) -> usize {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 >> 11) as usize % end
-    }
-
-    fn one_in(&mut self, n: usize) -> bool {
-        self.below(n) == 0
-    }
-
+impl Rng {
     /// Mostly tiny, now and then as large as it gets.
     fn number(&mut self) -> u16 {
         match self.below(12) {
@@ -94,9 +77,7 @@ impl Random {
             1..=3 => 0,
             _ => 1 + self.below(8),
         };
-        (0..pieces)
-            .map(|_| PIECES[self.below(PIECES.len())])
-            .collect()
+        (0..pieces).map(|_| self.pick(PIECES)).collect()
     }
 
     fn style(&mut self) -> Style {
@@ -193,7 +174,7 @@ struct Scene {
 
 impl Scene {
     /// Change a part of it, or now and then nothing.
-    fn change(&mut self, random: &mut Random) {
+    fn change(&mut self, random: &mut Rng) {
         match random.below(8) {
             0 => self.prompt.parts = std::array::from_fn(|_| random.text()),
             1 => self.prompt.right_on_last_line ^= true,
@@ -210,7 +191,7 @@ impl Scene {
     }
 }
 
-fn paint(painter: &mut Painter, scene: &mut Scene, random: &mut Random) {
+fn paint(painter: &mut Painter, scene: &mut Scene, random: &mut Rng) {
     scene.change(random);
     let Scene { prompt, runs, tail } = &*scene;
     let coloring = random.one_in(2);
@@ -296,7 +277,7 @@ fn paint(painter: &mut Painter, scene: &mut Scene, random: &mut Random) {
 }
 
 fn session(seed: u64) {
-    let random = &mut Random::new(seed);
+    let random = &mut Rng::new(seed);
     let mut painter = Painter::new(W::sink());
     painter.term_is_dumb = random.one_in(8);
     painter.term_reflows = random.one_in(2);

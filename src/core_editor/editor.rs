@@ -2469,7 +2469,7 @@ fn insert_clipboard_content_after(line_buffer: &mut LineBuffer, clipboard: &mut 
 }
 
 #[cfg(test)]
-mod fuzz_tests;
+pub(crate) mod fuzz_tests;
 
 #[cfg(test)]
 mod test {

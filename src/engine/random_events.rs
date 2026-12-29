@@ -3,35 +3,12 @@
 
 use super::*;
 use crate::{
-    ColumnarMenu, CompletionResult, DescriptionMenu, Direction, FindStop, Granularity, IdeMenu,
-    ListMenu, MenuBuilder, MotionTarget, PromptHelixMode, PromptViMode, Span, StyledText,
-    Suggestion, TextObject, TextObjectScope, TextObjectType, WordEdge, WordKind,
+    core_editor::fuzz_tests::{command, use_local_clipboard},
+    test_random::Rng,
+    ColumnarMenu, CompletionResult, DescriptionMenu, IdeMenu, ListMenu, MenuBuilder,
+    PromptHelixMode, PromptViMode, Span, StyledText, Suggestion,
 };
 use std::borrow::Cow;
-
-/// Xorshift, so that a seed names a run.
-struct Rng(u64);
-
-impl Rng {
-    fn new(seed: u64) -> Self {
-        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
-    }
-
-    fn below(&mut self, bound: usize) -> usize {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        ((self.0 >> 16) as usize) % bound
-    }
-
-    fn one_in(&mut self, n: usize) -> bool {
-        self.below(n) == 0
-    }
-
-    fn pick<T: Clone>(&mut self, from: &[T]) -> T {
-        from[self.below(from.len())].clone()
-    }
-}
 
 const TEXTS: &[&str] = &[
     "",
@@ -322,6 +299,7 @@ fn engine(rng: &mut Rng, mode: usize) -> Reedline {
         let file = format!("reedline-random-{}-{}", std::process::id(), number(rng));
         rl = rl.with_buffer_editor(editor, std::env::temp_dir().join(file));
     }
+    use_local_clipboard(&mut rl.editor);
     // The emulated screen has no zero size; a sink stands in for one.
     rl.painter = Painter::new(if width == 0 || height == 0 {
         W::sink()
@@ -390,166 +368,6 @@ fn event(rng: &mut Rng) -> Event {
     }
 }
 
-fn direction(rng: &mut Rng) -> Direction {
-    rng.pick(&[Direction::Forward, Direction::Backward])
-}
-
-fn target(rng: &mut Rng) -> MotionTarget {
-    let direction = direction(rng);
-    match rng.below(9) {
-        0 => MotionTarget::Grapheme(direction),
-        1 | 2 => MotionTarget::Word {
-            kind: rng.pick(&[WordKind::Word, WordKind::LongWord, WordKind::Unicode]),
-            edge: rng.pick(&[WordEdge::Start, WordEdge::End]),
-            direction,
-        },
-        3 => MotionTarget::LineEdge(direction),
-        4 => MotionTarget::LineStartNonBlank,
-        5 => MotionTarget::Line(direction),
-        6 => MotionTarget::Find {
-            ch: rng.pick(CHARS),
-            direction,
-            stop: rng.pick(&[FindStop::On, FindStop::Before]),
-        },
-        7 => MotionTarget::Position(number(rng)),
-        _ => MotionTarget::MatchingBracket,
-    }
-}
-
-fn object_type(rng: &mut Rng) -> TextObjectType {
-    match rng.below(4) {
-        0 => TextObjectType::AnyPair,
-        1 => TextObjectType::Pair {
-            left: rng.pick(CHARS),
-            right: rng.pick(CHARS),
-        },
-        _ => TextObjectType::from_char(rng.pick(&['w', 'W', '(', '[', '{', '<', '"', '\'', '`']))
-            .unwrap(),
-    }
-}
-
-fn command(rng: &mut Rng) -> EditCommand {
-    use EditCommand as EC;
-    let select = rng.one_in(2);
-    let granularity = rng.pick(&[Granularity::CharWise, Granularity::LineWise]);
-    let text_object = TextObject {
-        scope: rng.pick(&[TextObjectScope::Inner, TextObjectScope::Around]),
-        object_type: object_type(rng),
-        check_next: rng.one_in(2),
-    };
-    match rng.below(40) {
-        0..=2 => EC::InsertString(rng.pick(TEXTS).to_string()),
-        3 => EC::MoveToPosition {
-            position: number(rng),
-            select,
-        },
-        4 | 5 => EC::Move(target(rng)),
-        6 | 7 => EC::Extend(target(rng)),
-        8 => EC::Cut {
-            target: target(rng),
-            granularity,
-        },
-        9 => EC::Copy {
-            target: target(rng),
-            granularity,
-        },
-        10 => EC::Change {
-            target: target(rng),
-            granularity,
-        },
-        11 => EC::Erase(target(rng)),
-        12 => EC::Select(target(rng)),
-        13 => EC::SelectTextObject(text_object),
-        14 => EC::CutTextObject { text_object },
-        15 => EC::CopyTextObject { text_object },
-        16 => EC::AddTextObject {
-            text_object: object_type(rng),
-        },
-        17 => EC::RemoveTextObject {
-            text_object: object_type(rng),
-        },
-        18 => EC::ReplaceTextObject {
-            old: object_type(rng),
-            new: object_type(rng),
-        },
-        19 => EC::ReplaceChar(rng.pick(CHARS)),
-        20 => EC::ReplaceChars(rng.below(40), rng.pick(TEXTS).to_string()),
-        21 => EC::InsertPair {
-            open: rng.pick(CHARS),
-            close: rng.pick(CHARS),
-        },
-        22 => EC::BackspacePair {
-            open: rng.pick(CHARS),
-            close: rng.pick(CHARS),
-        },
-        23 => EC::PasteAtSelectionEdge {
-            direction: direction(rng),
-            count: rng.below(3),
-            select_pasted: select,
-        },
-        24 => EC::ReplaceSelection {
-            count: rng.below(3),
-        },
-        25 => EC::CutSelection { granularity },
-        26 => EC::CutFromStartLinewise {
-            leave_blank_line: select,
-        },
-        27 => EC::CutToEndLinewise {
-            leave_blank_line: select,
-        },
-        28 => rng.pick(&[EC::SwapWords, EC::SwapGraphemes, EC::SwapCursorAndAnchor]),
-        29 => rng.pick(&[
-            EC::UppercaseWord,
-            EC::LowercaseWord,
-            EC::CapitalizeWord,
-            EC::CapitalizeChar,
-            EC::SwitchcaseChar,
-        ]),
-        30 => rng.pick(&[
-            EC::LowercaseSelection,
-            EC::UppercaseSelection,
-            EC::SwitchcaseSelection,
-            EC::EraseSelection,
-            EC::CopySelection,
-            EC::SelectAll,
-            EC::SelectLine,
-        ]),
-        31 => EC::Repeat {
-            count: rng.below(4),
-            command: Box::new(EC::CutChar),
-        },
-        32 => rng.pick(&[EC::Undo, EC::Redo]),
-        33 => rng.pick(&[EC::Paste, EC::PasteCutBufferBefore, EC::PasteCutBufferAfter]),
-        34 => rng.pick(&[
-            EC::InsertNewline,
-            EC::InsertNewlineAbove,
-            EC::InsertNewlineBelow,
-        ]),
-        35 => rng.pick(&[
-            EC::CutCurrentLine,
-            EC::KillLine,
-            EC::CutWordLeft,
-            EC::CutBigWordRightToNext,
-            EC::CutFromLineNonBlankStart,
-            EC::CopyCurrentLine,
-            EC::CopyToEndLinewise,
-            EC::CopyLeft,
-            EC::CopyRight,
-        ]),
-        36 => EC::CutLeftUntil(rng.pick(CHARS)),
-        37 => EC::CutRightBefore(rng.pick(CHARS)),
-        38 => EC::CollapseSelection(direction(rng)),
-        _ => rng.pick(&[
-            EC::MoveLineUp { select },
-            EC::MoveLineDown { select },
-            EC::MoveToEnd { select },
-            EC::MoveToStart { select },
-            EC::Complete,
-            EC::Clear,
-        ]),
-    }
-}
-
 fn host_event(rng: &mut Rng) -> ReedlineEvent {
     use ReedlineEvent as RE;
     match rng.below(12) {
@@ -603,7 +421,7 @@ fn host_event(rng: &mut Rng) -> ReedlineEvent {
         ])),
         9 => RE::Multiple(vec![host_event(rng), host_event(rng)]),
         10 => RE::UntilFound(vec![host_event(rng), host_event(rng)]),
-        _ => RE::Edit((0..=rng.below(3)).map(|_| command(rng)).collect()),
+        _ => RE::Edit((0..=rng.below(3)).map(|_| command(rng, 1)).collect()),
     }
 }
 
@@ -633,7 +451,7 @@ fn step(rl: &mut Reedline, rng: &mut Rng, keys_only: bool, log: &mut Steps) {
             let _ = rl.handle_event(&prompt, event);
         }
         9 => {
-            let commands = [command(rng), command(rng)];
+            let commands = [command(rng, 1), command(rng, 1)];
             log.0.push(format!("run_edit_commands {commands:?}"));
             rl.run_edit_commands(&commands);
         }

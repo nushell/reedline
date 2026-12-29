@@ -350,6 +350,9 @@ pub use terminal_extensions::semantic_prompt::{
 
 mod utils;
 
+#[cfg(test)]
+mod test_random;
+
 mod external_printer;
 pub use utils::{
     get_reedline_default_keybindings, get_reedline_keybinding_modifiers, get_reedline_keycodes,
