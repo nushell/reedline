@@ -6570,6 +6570,8 @@ mod tests {
     #[case::one_line(&[ch('v')], "three")]
     #[case::to_the_buffer_end(&[ch('v'), ch('j'), ch('$')], "")]
     #[case::on_the_last_line(&[ch('j'), ch('v'), ch('$')], "one two")]
+    #[case::over_the_line_break(&[ch('v'), ch('$')], "three")]
+    #[case::backward(&[ch('j'), ch('v'), ch('k')], "")]
     fn vi_visual_d_deletes_the_selected_lines(
         #[values('D', 'X')] operator: char,
         #[case] keys: &[KeyEvent],

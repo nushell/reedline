@@ -1574,6 +1574,13 @@ impl Editor {
 
     fn cut_selection_to_cut_buffer(&mut self, granularity: Granularity) {
         if let Some((start, end)) = self.get_selection() {
+            // The end is exclusive, so past a selected line break it is on the
+            // next line already. The last selected character says which line
+            // is the last one to take.
+            let end = match granularity {
+                Granularity::CharWise => end,
+                Granularity::LineWise => prev_grapheme_boundary(self.get_buffer(), end),
+            };
             let sel = Cursor::new(start, end);
             self.operate(sel, OperatorVerb::Cut, granularity);
             self.clear_selection();
@@ -2493,6 +2500,30 @@ mod test {
 
         assert_eq!(editor.get_buffer(), &"one two"[..caret]);
         assert!(editor.line_buffer.cursor().end() <= editor.get_buffer().len());
+    }
+
+    /// The end of a selection is exclusive: one that takes a line break along
+    /// ends where the next line starts, without selecting any of that line.
+    #[rstest]
+    #[case::line_break("ab\ncd\nef", (0, 3), "cd\nef", "ab\n")]
+    #[case::crlf("ab\r\ncd", (0, 4), "cd", "ab\r\n")]
+    #[case::empty_line("a\n\nb\nc", (0, 3), "b\nc", "a\n\n")]
+    #[case::into_the_next_line("ab\ncd\nef", (0, 4), "ef", "ab\ncd\n")]
+    fn a_linewise_cut_leaves_the_line_after_the_selection(
+        #[case] buffer: &str,
+        #[case] (anchor, head): (usize, usize),
+        #[case] left_over: &str,
+        #[case] register: &str,
+    ) {
+        let mut editor = vi_editor(buffer, PromptViMode::Visual);
+        editor.line_buffer.set_cursor(Cursor::new(anchor, head));
+
+        editor.run_edit_command(&EditCommand::CutSelection {
+            granularity: Granularity::LineWise,
+        });
+
+        assert_eq!(editor.get_buffer(), left_over);
+        assert_eq!(editor.cut_buffer.get().0, register);
     }
 
     /// The two cuts the test above leaves out, since they take more or other
