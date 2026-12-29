@@ -190,7 +190,7 @@ impl ParsedViSequence {
     /// Run the last change again for `.`.
     ///
     /// As in vim, a count takes the place of the one the change had, and the
-    /// next `.` keeps it. The two are never multiplied: `99999x` then `99999.`
+    /// next `.` keeps it, as it does a register. The two are never multiplied: `99999x` then `99999.`
     /// would be billions of cuts.
     fn repeat_change(&self, vi_state: &mut Vi) -> ReedlineEvent {
         let Some(previous) = vi_state.previous.as_mut() else {
@@ -199,9 +199,8 @@ impl ParsedViSequence {
         if self.multiplier.is_some() {
             previous.count = self.total_multiplier();
         }
-        let mut change = previous.clone();
-        change.system_register |= self.names_system_register();
-        change.lower()
+        previous.system_register |= self.names_system_register();
+        previous.lower()
     }
 
     pub(super) fn to_reedline_event(&self, vi_state: &mut Vi) -> ReedlineEvent {
@@ -1182,6 +1181,19 @@ mod tests {
             assert_eq!(vi_parse(&['.']).to_reedline_event(&mut vi), first);
             // Naming the register again must not wrap the replay twice.
             assert_eq!(vi_parse(&['"', '+', '.']).to_reedline_event(&mut vi), first);
+        }
+
+        #[test]
+        fn dot_keeps_a_register_it_was_given() {
+            let mut vi = Vi::default();
+            vi_parse(&['x']).to_reedline_event(&mut vi);
+            let into_register =
+                vi_parse(&['"', '+', '2', 'x']).to_reedline_event(&mut Vi::default());
+            assert_eq!(
+                vi_parse(&['"', '+', '2', '.']).to_reedline_event(&mut vi),
+                into_register
+            );
+            assert_eq!(vi_parse(&['.']).to_reedline_event(&mut vi), into_register);
         }
 
         #[test]
