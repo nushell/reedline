@@ -45,7 +45,8 @@ pub struct Vi {
     normal_keybindings: Keybindings,
     visual_keybindings: Keybindings,
     mode: ViMode,
-    previous: Option<ReedlineEvent>,
+    // The last command, for `.`
+    previous: Option<parser::Change>,
     // last f, F, t, T motion for ; and ,
     last_char_search: Option<MotionTarget>,
     // Whether a menu was open as this batch of input arrived, see
@@ -1349,38 +1350,9 @@ mod test {
         assert!(vi.cache.is_empty());
     }
 
+    /// `.` replays the last change and never records itself, however often.
     #[test]
-    fn repeated_dot_doesnt_accumulates_nesting_in_previous() {
-        // `.` replays the last change; it must not record itself
-        fn depth(ev: &ReedlineEvent) -> usize {
-            match ev {
-                ReedlineEvent::Multiple(v) if v.len() == 1 => 1 + depth(&v[0]),
-                _ => 0,
-            }
-        }
-        let mut vi = Vi {
-            mode: ViMode::Normal,
-            ..Default::default()
-        };
-        let _ = vi.parse_event(key(KeyCode::Char('d'), KeyModifiers::NONE));
-        let _ = vi.parse_event(key(KeyCode::Char('w'), KeyModifiers::NONE));
-        assert_eq!(depth(vi.previous.as_ref().unwrap()), 1);
-
-        let _ = vi.parse_event(key(KeyCode::Char('.'), KeyModifiers::NONE));
-        assert_eq!(depth(vi.previous.as_ref().unwrap()), 1);
-
-        let _ = vi.parse_event(key(KeyCode::Char('.'), KeyModifiers::NONE));
-        assert_eq!(depth(vi.previous.as_ref().unwrap()), 1);
-
-        let _ = vi.parse_event(key(KeyCode::Char('.'), KeyModifiers::NONE));
-        assert_eq!(depth(vi.previous.as_ref().unwrap()), 1);
-    }
-
-    #[test]
-    fn dot_replays_previous_wrapped_in_outer_multiple() {
-        // `.` produces Multiple([previous]) and writes it back to
-        // `previous`. See `repeated_dot_accumulates_nesting_in_previous`
-        // for the consequences — this assertion just pins the shape.
+    fn a_repeated_dot_runs_the_same_change_every_time() {
         let mut vi = Vi {
             mode: ViMode::Normal,
             ..Default::default()
@@ -1389,8 +1361,10 @@ mod test {
         let dw = vi.parse_event(key(KeyCode::Char('w'), KeyModifiers::NONE));
         assert!(vi.previous.is_some());
 
-        let dot = vi.parse_event(key(KeyCode::Char('.'), KeyModifiers::NONE));
-        assert_eq!(dot, ReedlineEvent::Multiple(vec![dw]));
+        for _ in 0..3 {
+            let dot = vi.parse_event(key(KeyCode::Char('.'), KeyModifiers::NONE));
+            assert_eq!(dot, dw);
+        }
     }
 
     // --- SwitchMode ---

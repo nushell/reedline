@@ -3,7 +3,7 @@ use super::motion::{parse_motion, Motion};
 use crate::{edit_mode::vi::ViMode, EditCommand, ReedlineEvent, Vi};
 use std::iter::Peekable;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ReedlineOption {
     Event(ReedlineEvent),
     Edit(EditCommand),
@@ -105,24 +105,6 @@ impl ParsedViSequence {
             .min(u16::MAX as usize)
     }
 
-    fn apply_multiplier(&self, raw_events: Option<Vec<ReedlineOption>>) -> ReedlineEvent {
-        if let Some(raw_events) = raw_events {
-            let events = std::iter::repeat_n(raw_events, self.total_multiplier())
-                .flatten()
-                .filter_map(ReedlineOption::into_reedline_event)
-                .collect::<Vec<ReedlineEvent>>();
-
-            if events.is_empty() || events.contains(&ReedlineEvent::None) {
-                // TODO: Clarify if the `contains(ReedlineEvent::None)` path is relevant
-                ReedlineEvent::None
-            } else {
-                ReedlineEvent::Multiple(events)
-            }
-        } else {
-            ReedlineEvent::None
-        }
-    }
-
     /// Whether the sequence named a register reedline does not have, and is
     /// dropped once complete.
     fn is_dropped(&self) -> bool {
@@ -181,64 +163,44 @@ impl ParsedViSequence {
         }
     }
 
-    /// Record `events` as the repeatable previous action, unless there is
-    /// nothing to record or the command is itself a repeat: `.` replays the
-    /// last change and must never record itself, otherwise `previous` would
-    /// nest without bound. `RepeatLastAction` only reaches the no-motion arm,
-    /// but guarding here keeps the recording policy correct for either caller.
-    fn record_previous(vi_state: &mut Vi, command: &Command, events: &ReedlineEvent) {
-        match events {
-            ReedlineEvent::None => {}
-            _ if matches!(command, Command::RepeatLastAction) => {}
-            event => vi_state.previous = Some(event.clone()),
-        }
-    }
-
-    /// Send `events` through the register the sequence named.
-    ///
-    /// Applied before `record_previous`, so `.` repeats into the same
-    /// register, as it does in vim.
-    fn apply_register(&self, events: ReedlineEvent) -> ReedlineEvent {
+    /// Whether the sequence runs its command against the system clipboard.
+    fn names_system_register(&self) -> bool {
         match self.register {
             #[cfg(feature = "system_clipboard")]
-            ParseResult::Valid(Register::System) => on_system_clipboard(events),
-            _ => events,
+            ParseResult::Valid(Register::System) => true,
+            _ => false,
         }
     }
 
-    /// Lower the raw events of a command with its count and its register.
-    ///
-    /// A counted cut is one cut in vim, thus an edit command that cuts comes
-    /// out once, carrying the count in an [`EditCommand::Repeat`]: three
-    /// separate cuts for `3x` would each replace the cut buffer with their own
-    /// character. On the system clipboard every edit command is lowered that
-    /// way. Anything else, such as `2p` or `.`, is repeated as it is.
-    fn apply_count_and_register(&self, raw_events: Option<Vec<ReedlineOption>>) -> ReedlineEvent {
-        if let Some(raw_events) = &raw_events {
-            let count = self.total_multiplier();
-            let unnamed = self.register == ParseResult::Valid(Register::Unnamed);
-            let carries_count = |event: &ReedlineOption| match event {
-                ReedlineOption::Edit(command) => !unnamed || cuts(command),
-                _ => false,
-            };
-            if count > 1 && raw_events.iter().any(carries_count) {
-                let events = raw_events
-                    .iter()
-                    .cloned()
-                    .filter_map(|event| match event {
-                        ReedlineOption::Edit(command) => {
-                            Some(ReedlineEvent::Edit(vec![EditCommand::Repeat {
-                                count,
-                                command: Box::new(command),
-                            }]))
-                        }
-                        other => other.into_reedline_event(),
-                    })
-                    .collect();
-                return self.apply_register(ReedlineEvent::Multiple(events));
-            }
+    /// Lower a command to the events it runs, and record it for `.` unless
+    /// there is nothing to repeat.
+    fn run_change(&self, vi_state: &mut Vi, raw_events: Vec<ReedlineOption>) -> ReedlineEvent {
+        let change = Change {
+            raw_events,
+            count: self.total_multiplier(),
+            system_register: self.names_system_register(),
+        };
+        let events = change.lower();
+        if events != ReedlineEvent::None {
+            vi_state.previous = Some(change);
         }
-        self.apply_register(self.apply_multiplier(raw_events))
+        events
+    }
+
+    /// Run the last change again for `.`.
+    ///
+    /// As in vim, a count takes the place of the one the change had, and the
+    /// next `.` keeps it, as it does a register. The two are never multiplied: `99999x` then `99999.`
+    /// would be billions of cuts.
+    fn repeat_change(&self, vi_state: &mut Vi) -> ReedlineEvent {
+        let Some(previous) = vi_state.previous.as_mut() else {
+            return ReedlineEvent::None;
+        };
+        if self.multiplier.is_some() {
+            previous.count = self.total_multiplier();
+        }
+        previous.system_register |= self.names_system_register();
+        previous.lower()
     }
 
     pub(super) fn to_reedline_event(&self, vi_state: &mut Vi) -> ReedlineEvent {
@@ -246,25 +208,94 @@ impl ParsedViSequence {
             return ReedlineEvent::None;
         }
         match (&self.multiplier, &self.command, &self.count, &self.motion) {
+            (_, Some(Command::RepeatLastAction), None, ParseResult::Incomplete) => {
+                self.repeat_change(vi_state)
+            }
             (_, Some(command), None, ParseResult::Incomplete) => {
-                let events = self.apply_count_and_register(Some(command.to_reedline(vi_state)));
-                Self::record_previous(vi_state, command, &events);
-                events
+                let raw_events = command.to_reedline(vi_state);
+                self.run_change(vi_state, raw_events)
             }
             // This case handles all combinations of commands and motions that could exist
             (_, Some(command), _, ParseResult::Valid(motion)) => {
-                let events = self
-                    .apply_count_and_register(command.to_reedline_with_motion(motion, vi_state));
-                Self::record_previous(vi_state, command, &events);
-                events
+                match command.to_reedline_with_motion(motion, vi_state) {
+                    Some(raw_events) => self.run_change(vi_state, raw_events),
+                    None => ReedlineEvent::None,
+                }
             }
             // A bare motion has nothing to do with a register, and vim ignores
             // the prefix there too.
             (_, None, _, ParseResult::Valid(motion)) => {
-                self.apply_multiplier(Some(motion.to_reedline(vi_state)))
+                repeat_events(motion.to_reedline(vi_state), self.total_multiplier())
             }
             _ => ReedlineEvent::None,
         }
+    }
+}
+
+/// `raw_events` run `count` times over.
+fn repeat_events(raw_events: Vec<ReedlineOption>, count: usize) -> ReedlineEvent {
+    let events = std::iter::repeat_n(raw_events, count)
+        .flatten()
+        .filter_map(ReedlineOption::into_reedline_event)
+        .collect::<Vec<ReedlineEvent>>();
+
+    if events.is_empty() || events.contains(&ReedlineEvent::None) {
+        // TODO: Clarify if the `contains(ReedlineEvent::None)` path is relevant
+        ReedlineEvent::None
+    } else {
+        ReedlineEvent::Multiple(events)
+    }
+}
+
+/// A command as it was typed, before its count is applied.
+///
+/// This is what `.` keeps, and not the events the command ran: those have the
+/// count worked in, so a new count could only multiply them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Change {
+    raw_events: Vec<ReedlineOption>,
+    count: usize,
+    system_register: bool,
+}
+
+impl Change {
+    /// Lower the raw events with their count and their register.
+    ///
+    /// A counted cut is one cut in vim, thus an edit command that cuts comes
+    /// out once, carrying the count in an [`EditCommand::Repeat`]: three
+    /// separate cuts for `3x` would each replace the cut buffer with their own
+    /// character. On the system clipboard every edit command is lowered that
+    /// way. Anything else, such as `2p`, is repeated as it is.
+    fn lower(&self) -> ReedlineEvent {
+        let count = self.count;
+        let carries_count = |event: &ReedlineOption| match event {
+            ReedlineOption::Edit(command) => self.system_register || cuts(command),
+            _ => false,
+        };
+        let events = if count > 1 && self.raw_events.iter().any(carries_count) {
+            let events = self
+                .raw_events
+                .iter()
+                .cloned()
+                .filter_map(|event| match event {
+                    ReedlineOption::Edit(command) => {
+                        Some(ReedlineEvent::Edit(vec![EditCommand::Repeat {
+                            count,
+                            command: Box::new(command),
+                        }]))
+                    }
+                    other => other.into_reedline_event(),
+                })
+                .collect();
+            ReedlineEvent::Multiple(events)
+        } else {
+            repeat_events(self.raw_events.clone(), count)
+        };
+        #[cfg(feature = "system_clipboard")]
+        if self.system_register {
+            return on_system_clipboard(events);
+        }
+        events
     }
 }
 
@@ -1147,15 +1178,22 @@ mod tests {
         fn dot_repeats_into_the_same_register() {
             let mut vi = Vi::default();
             let first = vi_parse(&['"', '+', 'x']).to_reedline_event(&mut vi);
-            assert_eq!(
-                vi_parse(&['.']).to_reedline_event(&mut vi),
-                ReedlineEvent::Multiple(vec![first.clone()])
-            );
+            assert_eq!(vi_parse(&['.']).to_reedline_event(&mut vi), first);
             // Naming the register again must not wrap the replay twice.
+            assert_eq!(vi_parse(&['"', '+', '.']).to_reedline_event(&mut vi), first);
+        }
+
+        #[test]
+        fn dot_keeps_a_register_it_was_given() {
+            let mut vi = Vi::default();
+            vi_parse(&['x']).to_reedline_event(&mut vi);
+            let into_register =
+                vi_parse(&['"', '+', '2', 'x']).to_reedline_event(&mut Vi::default());
             assert_eq!(
-                vi_parse(&['"', '+', '.']).to_reedline_event(&mut vi),
-                ReedlineEvent::Multiple(vec![first])
+                vi_parse(&['"', '+', '2', '.']).to_reedline_event(&mut vi),
+                into_register
             );
+            assert_eq!(vi_parse(&['.']).to_reedline_event(&mut vi), into_register);
         }
 
         #[test]

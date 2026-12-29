@@ -272,10 +272,8 @@ impl Command {
             })],
             Self::Yank => vec![ReedlineOption::Edit(EditCommand::CopySelection)],
             Self::Incomplete => vec![ReedlineOption::Incomplete],
-            Self::RepeatLastAction => match &vi_state.previous {
-                Some(event) => vec![ReedlineOption::Event(event.clone())],
-                None => vec![],
-            },
+            // Runs the recorded change with its count, see `repeat_change`.
+            Self::RepeatLastAction => vec![],
             Self::ChangeTextObject { text_object } => {
                 vec![ReedlineOption::Edit(EditCommand::CutTextObject {
                     text_object: *text_object,
