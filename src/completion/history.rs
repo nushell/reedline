@@ -1,7 +1,7 @@
 use std::{collections::HashSet, ops::Deref};
 
 use crate::{
-    history::SearchQuery, menu_functions::parse_selection_char, Completer, CompletionResult,
+    history::SearchQuery, utils::selection::parse_selection_char, Completer, CompletionResult,
     History, HistoryItem, Result, Span, Suggestion,
 };
 

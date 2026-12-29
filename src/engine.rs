@@ -15,7 +15,7 @@ use crate::{
 #[cfg(feature = "bashisms")]
 use crate::{
     history::SearchFilter,
-    menu_functions::{parse_selection_char, ParseAction},
+    utils::selection::{parse_selection_char, Pick, Place},
 };
 use {
     crate::{
@@ -235,6 +235,9 @@ pub struct Reedline {
     // Showcase hints based on various strategies (history, language-completion, spellcheck, etc)
     hinter: Option<Box<dyn Hinter>>,
     hide_hints: bool,
+    // The text and cursor the hinter was last asked about, whose hint it
+    // holds. Its buffer is reused from one lookup to the next.
+    hinted: Option<(String, usize)>,
 
     // Commentary on the line, drawn below it (errors, signatures, types).
     // Hidden with the hints on submit, but kept in history traversal.
@@ -641,6 +644,7 @@ impl Reedline {
             visual_selection_cursor_style: None,
             hinter,
             hide_hints: false,
+            hinted: None,
             status_line: None,
             validator,
             use_ansi_coloring: true,
@@ -1835,7 +1839,9 @@ impl Reedline {
     ) -> Result<ControlFlow<Signal>> {
         // Convert `Event` into `ReedlineEvent`. Also, fuse consecutive
         // `ReedlineEvent::EditCommand` into one. Also, if there're multiple
-        // `ReedlineEvent::Resize`, only keep the last one.
+        // `ReedlineEvent::Resize`, only keep one, at the place of the first and with the size of
+        // the last: events after it see the screen as resized, and none is judged by a layout
+        // that is gone.
         let mut reedline_events: Vec<ReedlineEvent> = vec![];
         // A detected paste burst is handled as ONE unit, bypassing the per-event
         // parse below. Routing each pasted char through `parse_event` is fragile:
@@ -1856,7 +1862,8 @@ impl Reedline {
             .is_some_and(|h| h.is_burst_active());
         // A resize is kept whichever arm parses the batch: the burst drain
         // pushes every event it reads, so a resize arriving mid-paste lands in
-        // the burst batch too and must not be swallowed there.
+        // the burst batch too and must not be swallowed there. A burst only
+        // inserts text, so its resize follows the insert.
         let mut resize = None;
         if burst_batch {
             let mut coalesced = String::new();
@@ -1907,6 +1914,8 @@ impl Reedline {
             let mut edits = vec![];
             let menu_open = self.active_menu().is_some();
             self.edit_mode.set_menu_open(menu_open);
+            // Where the batch's resize is among `reedline_events`, once there is one.
+            let mut resize_at: Option<usize> = None;
             for event in events {
                 // Reclassify a newline key (bare `Enter`, or `Ctrl-J` for a raw
                 // LF) that the oracle judges paste-embedded into a newline even
@@ -1925,7 +1934,18 @@ impl Reedline {
                 if let Ok(event) = ReedlineRawEvent::try_from(event) {
                     match self.edit_mode.parse_event(event) {
                         ReedlineEvent::Edit(edit) => edits.extend(edit),
-                        ReedlineEvent::Resize(x, y) => resize = Some((x, y)),
+                        ReedlineEvent::Resize(x, y) => match resize_at {
+                            // Later sizes replace the first, which keeps its place.
+                            Some(at) => reedline_events[at] = ReedlineEvent::Resize(x, y),
+                            None => {
+                                if !edits.is_empty() {
+                                    reedline_events
+                                        .push(ReedlineEvent::Edit(std::mem::take(&mut edits)));
+                                }
+                                resize_at = Some(reedline_events.len());
+                                reedline_events.push(ReedlineEvent::Resize(x, y));
+                            }
+                        },
                         event => {
                             if !edits.is_empty() {
                                 reedline_events
@@ -3107,6 +3127,29 @@ impl Reedline {
     /// cursor: the closers it closes, as the highlighter says, are replaced by
     /// the ones it contains, and the others stay after the cursor.
     fn accept_history_hint(&mut self, whole: bool) -> EventStatus {
+        if !self.hints_active() || self.active_menu().is_some() {
+            return EventStatus::Inapplicable;
+        }
+        // Checked before the buffer end: a block caret resting on the last
+        // closer counts as at the end, but the text belongs before it.
+        let closers = self.trailing_closers_for_hint().map(str::to_owned);
+        // Within the line no hint can be accepted. The keys that move there
+        // try this first, so leave before a lookup, often a history search.
+        if closers.is_none() && !self.editor.is_cursor_at_buffer_end() {
+            return EventStatus::Inapplicable;
+        }
+        // Reuse the last lookup even if shared history has changed. An
+        // earlier key in this batch may have changed the text or cursor
+        // before the next repaint. The lookup alone does not mean the hint
+        // was visible: trailing closers still have to be checked below.
+        let asking = (self.hinted_text(), self.editor.insertion_point());
+        let same_input = self
+            .hinted
+            .as_ref()
+            .is_some_and(|(text, cursor)| (text.as_str(), *cursor) == asking);
+        if !same_input {
+            self.look_up_hint(self.effective_ansi_coloring());
+        }
         let Some(hinter) = self.hinter.as_ref() else {
             return EventStatus::Inapplicable;
         };
@@ -3116,13 +3159,11 @@ impl Reedline {
         } else {
             hinter.next_hint_token()
         };
-        if !self.hints_active() || accepted.is_empty() || self.active_menu().is_some() {
+        if accepted.is_empty() {
             return EventStatus::Inapplicable;
         }
 
-        // Checked before the buffer end: a block caret resting on the last
-        // closer counts as at the end, but the text belongs before it.
-        if let Some(closers) = self.trailing_closers_for_hint().map(str::to_owned) {
+        if let Some(closers) = closers {
             let offsets = closer_offsets_for_hint(
                 self.highlighter.as_ref(),
                 self.editor.get_buffer(),
@@ -3145,13 +3186,48 @@ impl Reedline {
             return EventStatus::Handled;
         }
 
-        if self.editor.is_cursor_at_buffer_end() {
-            self.editor.prepare_append_at_buffer_end();
-            self.run_edit_commands(&[EditCommand::InsertString(accepted)]);
-            EventStatus::Handled
-        } else {
-            EventStatus::Inapplicable
+        self.editor.prepare_append_at_buffer_end();
+        self.run_edit_commands(&[EditCommand::InsertString(accepted)]);
+        EventStatus::Handled
+    }
+
+    /// The text the hinter is asked about. With only auto-pair closers after
+    /// the cursor, as in `(gs|)`, a hinter that continues the text before the
+    /// cursor is asked about that text alone, else about the whole line.
+    fn hinted_text(&self) -> &str {
+        let buffer = self.editor.get_buffer();
+        match self.trailing_closers_for_hint() {
+            Some(_) => &buffer[..self.editor.insertion_point()],
+            None => buffer,
         }
+    }
+
+    /// Asks the hinter for the hint at the cursor about
+    /// [`Self::hinted_text`], styled as it is drawn, or `None` without a
+    /// hinter.
+    ///
+    /// The hinter keeps this hint for accepting it, so a hint is looked up
+    /// for each paint and again before it is accepted, if the text or the
+    /// cursor has changed since.
+    fn look_up_hint(&mut self, use_ansi_coloring: bool) -> Option<String> {
+        let cursor = self.editor.insertion_point();
+        let line = &self.editor.get_buffer()[..self.hinted_text().len()];
+        let hinter = self.hinter.as_mut()?;
+        match &mut self.hinted {
+            Some((text, at)) => {
+                text.clear();
+                text.push_str(line);
+                *at = cursor;
+            }
+            None => self.hinted = Some((line.to_owned(), cursor)),
+        }
+        let cwd = self.cwd.clone().unwrap_or_else(|| {
+            std::env::current_dir()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string()
+        });
+        Some(hinter.handle(line, cursor, self.history.as_ref(), use_ansi_coloring, &cwd))
     }
 
     /// The text after the cursor when it is nothing but closers of the
@@ -3183,6 +3259,11 @@ impl Reedline {
         // so that is brought up to the terminal's first.
         self.painter.catch_up_with_terminal();
         self.sync_menu_selection();
+        // A paint without hints supersedes the previous lookup. In particular,
+        // Esc and Right can leave search and accept before the next paint.
+        if !self.hints_active() {
+            self.hinted = None;
+        }
         // Repainting
         if self.input_mode == InputMode::HistorySearch {
             self.history_search_paint(prompt)
@@ -3266,164 +3347,85 @@ impl Reedline {
     }
 
     #[cfg(feature = "bashisms")]
-    /// Parses the ! command to replace entries from the history
+    /// The edit that puts in place of a `!` designator at the end of the line what it picks
+    /// from the history: `!!`, `!$`, `!3`, `!-2`, `!git`.
     fn parse_bang_command(&mut self) -> Option<ReedlineEvent> {
         let buffer = self.editor.get_buffer();
         let parsed = parse_selection_char(buffer, '!');
-        let parsed_prefix = parsed.prefix.unwrap_or_default().to_string();
-        let parsed_marker = parsed.marker.unwrap_or_default().to_string();
-
-        if let Some(last) = parsed.remainder.chars().last() {
-            if last != ' ' {
-                return None;
-            }
-        }
-
-        if !self.highlighter.should_expand_abbr(
-            buffer,
-            parsed.remainder.len(),
-            AbbrExpandContext::BangExpansion,
-        ) {
+        let (marker, pick) = parsed.marked?;
+        // A designator is a word of its own.
+        if parsed
+            .remainder
+            .chars()
+            .last()
+            .is_some_and(|last| last != ' ')
+            || !self.highlighter.should_expand_abbr(
+                buffer,
+                parsed.remainder.len(),
+                AbbrExpandContext::BangExpansion,
+            )
+        {
             return None;
         }
 
-        let history_result = parsed
-            .index
-            .zip(parsed.marker)
-            .and_then(|(index, indicator)| match parsed.action {
-                ParseAction::LastCommand => self
-                    .history
-                    .search(SearchQuery {
-                        direction: SearchDirection::Backward,
-                        start_time: None,
-                        end_time: None,
-                        start_id: None,
-                        end_id: None,
-                        limit: Some(1), // fetch the latest one entries
-                        filter: SearchFilter::anything(self.get_history_session_id()),
-                    })
-                    .unwrap_or_else(|_| Vec::new())
-                    .get(index.saturating_sub(1))
-                    .map(|history| {
-                        (
-                            parsed.remainder.len(),
-                            indicator.len(),
-                            history.command_line.clone(),
-                        )
-                    }),
-                ParseAction::BackwardSearch => self
-                    .history
-                    .search(SearchQuery {
-                        direction: SearchDirection::Backward,
-                        start_time: None,
-                        end_time: None,
-                        start_id: None,
-                        end_id: None,
-                        limit: Some(index as i64), // fetch the latest n entries
-                        filter: SearchFilter::anything(self.get_history_session_id()),
-                    })
-                    .unwrap_or_else(|_| Vec::new())
-                    .get(index.saturating_sub(1))
-                    .map(|history| {
-                        (
-                            parsed.remainder.len(),
-                            indicator.len(),
-                            history.command_line.clone(),
-                        )
-                    }),
-                ParseAction::BackwardPrefixSearch => {
-                    let history_search_by_session = self
-                        .history
-                        .search(SearchQuery::last_with_prefix_and_cwd(
-                            parsed.prefix.unwrap_or_default().to_string(),
-                            self.cwd.clone().unwrap_or_else(|| {
-                                std::env::current_dir()
-                                    .unwrap_or_default()
-                                    .to_string_lossy()
-                                    .to_string()
-                            }),
-                            self.get_history_session_id(),
-                        ))
-                        .unwrap_or_else(|_| Vec::new())
-                        .get(index.saturating_sub(1))
-                        .map(|history| {
-                            (
-                                parsed.remainder.len(),
-                                parsed_prefix.len() + parsed_marker.len(),
-                                history.command_line.clone(),
-                            )
-                        });
-                    // If we don't find any history searching by session id, then let's
-                    // search everything, otherwise use the result from the session search
-                    if history_search_by_session.is_none() {
-                        self.history
-                            .search(SearchQuery::last_with_prefix(
-                                parsed_prefix.clone(),
-                                self.get_history_session_id(),
-                            ))
-                            .unwrap_or_else(|_| Vec::new())
-                            .get(index.saturating_sub(1))
-                            .map(|history| {
-                                (
-                                    parsed.remainder.len(),
-                                    parsed_prefix.len() + parsed_marker.len(),
-                                    history.command_line.clone(),
-                                )
-                            })
-                    } else {
-                        history_search_by_session
-                    }
-                }
-                ParseAction::ForwardSearch => {
-                    // An explicit ID is read off a listing, which shows every
-                    // session, so it is loaded from whichever session it is
-                    // in. The bare `!` has none and recalls the oldest entry
-                    // the session sees, as the relative forms keep to it.
-                    let entry = if indicator == "!" {
-                        self.history
-                            .search(SearchQuery {
-                                direction: SearchDirection::Forward,
-                                start_time: None,
-                                end_time: None,
-                                start_id: None,
-                                end_id: None,
-                                limit: Some(1),
-                                filter: SearchFilter::anything(self.get_history_session_id()),
-                            })
-                            .ok()?
-                            .into_iter()
-                            .next()?
-                    } else {
-                        let id = HistoryItemId::new(i64::try_from(index).ok()?);
-                        self.history.load(id).ok()?
-                    };
-                    Some((parsed.remainder.len(), indicator.len(), entry.command_line))
-                }
-                ParseAction::LastToken => self
-                    .history
-                    .search(SearchQuery::last_with_search(SearchFilter::anything(
-                        self.get_history_session_id(),
-                    )))
-                    .unwrap_or_else(|_| Vec::new())
-                    .first()
-                    //BUGBUG: This returns the wrong results with paths with spaces in them
-                    .and_then(|history| history.command_line.split_whitespace().next_back())
-                    .map(|token| (parsed.remainder.len(), indicator.len(), token.to_string())),
-            });
-
-        if let Some((start, size, history)) = history_result {
-            let edits = vec![
-                EditCommand::MoveToPosition {
-                    position: start,
-                    select: false,
-                },
-                EditCommand::ReplaceChars(size, history),
-            ];
-
-            Some(ReedlineEvent::Edit(edits))
-        } else {
-            None
-        }
+        let session = self.get_history_session_id();
+        let search = |query| self.history.search(query).unwrap_or_default();
+        // A place past any a history has picks nothing.
+        let counted = |direction, count: usize| {
+            Some(SearchQuery {
+                limit: Some(i64::try_from(count).ok()?),
+                ..SearchQuery::everything(direction, session)
+            })
+        };
+        let line = |item: HistoryItem| item.command_line;
+        let picked = match pick {
+            Pick::Last => search(counted(SearchDirection::Backward, 1)?)
+                .into_iter()
+                .next()
+                .map(line),
+            Pick::At(Place::FromLast(count)) => search(counted(SearchDirection::Backward, count)?)
+                .into_iter()
+                .nth(count.checked_sub(1)?)
+                .map(line),
+            // An item ID is read off a listing, which shows every session, so it is loaded
+            // from whichever session holds it.
+            Pick::At(Place::Numbered(id)) => {
+                let id = HistoryItemId::new(i64::try_from(id).ok()?);
+                self.history.load(id).ok().map(line)
+            }
+            // The bare marker has no ID, and recalls the oldest entry the session sees, as the
+            // relative forms keep to it.
+            Pick::First => search(counted(SearchDirection::Forward, 1)?)
+                .into_iter()
+                .next()
+                .map(line),
+            //BUGBUG: This returns the wrong results with paths with spaces in them
+            Pick::LastWord => search(SearchQuery::last_with_search(SearchFilter::anything(
+                session,
+            )))
+            .first()
+            .and_then(|item| item.command_line.split_whitespace().next_back())
+            .map(str::to_owned),
+            // What was run here comes first, and then what was run anywhere.
+            Pick::Prefixed(prefix) => {
+                let cwd = self.cwd.clone().unwrap_or_else(|| {
+                    let cwd = std::env::current_dir().unwrap_or_default();
+                    cwd.to_string_lossy().to_string()
+                });
+                let here = SearchQuery::last_with_prefix_and_cwd(prefix.to_owned(), cwd, session);
+                let anywhere = SearchQuery::last_with_prefix(prefix.to_owned(), session);
+                (search(here).into_iter().next())
+                    .or_else(|| search(anywhere).into_iter().next())
+                    .map(line)
+            }
+        }?;
+        Some(ReedlineEvent::Edit(vec![
+            EditCommand::MoveToPosition {
+                position: parsed.remainder.len(),
+                select: false,
+            },
+            EditCommand::ReplaceChars(marker.len(), picked),
+        ]))
     }
 
     fn open_editor(&mut self) -> Result<()> {
@@ -3537,6 +3539,13 @@ impl Reedline {
     /// Includes the highlighting and hinting calls.
     fn buffer_paint(&mut self, prompt: &dyn Prompt) -> Result<()> {
         let use_ansi_coloring = self.effective_ansi_coloring();
+        // Looked up first, as the hinter is asked through `self` and the
+        // buffer is borrowed for the rest of the paint.
+        let looked_up_hint = if self.hints_active() {
+            self.look_up_hint(use_ansi_coloring)
+        } else {
+            None
+        };
         let cursor_position_in_buffer = self.editor.insertion_point();
         let buffer_to_paint = self.editor.get_buffer();
 
@@ -3579,10 +3588,6 @@ impl Reedline {
         // its hint is drawn in place of the closers. A hint the highlighter
         // does not see closing them would drop them on accept, so none shows.
         let trailing_closers = self.trailing_closers_for_hint().map(str::to_owned);
-        let hinted_line = match trailing_closers {
-            Some(_) => &buffer_to_paint[..cursor_position_in_buffer],
-            None => buffer_to_paint,
-        };
 
         // Decided from the hint this paint looked up, never a stale one: the
         // paint that submit makes with hints hidden must draw the closers.
@@ -3590,20 +3595,8 @@ impl Reedline {
         // Escaped here rather than in each hinter, so a host's own hinter is
         // covered too. SGR is kept only while coloring is on: hinters style
         // their own output, and with coloring off any SGR came from history.
-        let hint: String = if self.hints_active() {
-            self.hinter.as_mut().map_or_else(String::new, |hinter| {
-                let hint = hinter.handle(
-                    hinted_line,
-                    cursor_position_in_buffer,
-                    self.history.as_ref(),
-                    use_ansi_coloring,
-                    &self.cwd.clone().unwrap_or_else(|| {
-                        std::env::current_dir()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .to_string()
-                    }),
-                );
+        let hint: String = if let Some(hint) = looked_up_hint {
+            self.hinter.as_ref().map_or_else(String::new, |hinter| {
                 let hint = if use_ansi_coloring {
                     escape_control_keep_sgr(&hint).into_owned()
                 } else {
@@ -4112,7 +4105,7 @@ mod tests {
     }
 
     fn drive(rl: &mut Reedline, keys: &[KeyEvent]) {
-        let prompt = DefaultPrompt::default();
+        let prompt = short_prompt();
         let events = keys.iter().copied().map(Event::Key).collect();
         let _ = rl.process_input_batch(&prompt, events).expect("batch ok");
     }
@@ -7908,6 +7901,34 @@ mod tests {
         }
     }
 
+    /// The entry a designator picks by its number, which counts from `1`, or counted back from
+    /// the last, and none for one the history does not have, however large.
+    #[rstest]
+    #[case::the_first("!1", Some("first"))]
+    #[case::the_last_from_the_first("!3", Some("third"))]
+    #[case::before_the_first_number("!0", None)]
+    #[case::past_the_last("!4", None)]
+    #[case::past_any_place("!99999999999999999999999", None)]
+    #[case::the_last_from_the_last("!-1", Some("third"))]
+    #[case::the_first_from_the_last("!-3", Some("first"))]
+    #[case::before_the_first("!-4", None)]
+    #[case::the_last("!!", Some("third"))]
+    #[cfg(feature = "bashisms")]
+    fn a_designator_picks_by_its_place(#[case] buffer: &str, #[case] picked: Option<&str>) {
+        let mut reedline = reedline_with_history_default(&["first", "second", "third"]);
+        set_buffer_at_end(&mut reedline, buffer);
+        let replaced = match reedline.parse_bang_command() {
+            Some(ReedlineEvent::Edit(commands)) => {
+                commands.into_iter().find_map(|command| match command {
+                    EditCommand::ReplaceChars(_, text) => Some(text),
+                    _ => None,
+                })
+            }
+            _ => None,
+        };
+        assert_eq!(replaced.as_deref(), picked);
+    }
+
     #[rstest]
     #[case("")]
     #[case("line of text")]
@@ -10938,6 +10959,186 @@ mod tests {
         assert_eq!(buffer_and_cursor(&rl), ("(gs)", 3));
     }
 
+    /// Closes each closer with the next character of the hint that is that
+    /// closer, as a highlighter that finds no strings or comments in it would.
+    struct FirstMatchingClosers;
+    impl Highlighter for FirstMatchingClosers {
+        fn highlight(&self, line: &str, _cursor: usize) -> crate::StyledText {
+            let mut text = crate::StyledText::new();
+            text.push((nu_ansi_term::Style::new(), line.to_string()));
+            text
+        }
+
+        fn hint_closer_offsets(
+            &self,
+            _: &str,
+            _: usize,
+            candidate: &str,
+            closers: &str,
+        ) -> Option<Vec<usize>> {
+            let mut from = 0;
+            closers
+                .chars()
+                .map(|closer| {
+                    let at = from + candidate[from..].find(closer)?;
+                    from = at + closer.len_utf8();
+                    Some(at)
+                })
+                .collect()
+        }
+    }
+
+    // Keys read together are handled before the one paint of their batch,
+    // which is where the hint used to be looked up. A later key must accept
+    // the hint for the line as the earlier keys left it, not the one an
+    // earlier key already accepted: two keys behave the same whether they
+    // come in one batch or in two.
+    #[rstest]
+    #[case::whole_at_the_end("hello world more", "hel", KeyModifiers::NONE, "hello world more", 16)]
+    // The second word is a new hint: one that was only dropped would leave
+    // the second key nothing to accept.
+    #[case::word_at_the_end("hello world more", "hel", KeyModifiers::CONTROL, "hello world", 11)]
+    #[case::whole_before_closers("f(hello)", "f(hel", KeyModifiers::NONE, "f(hello)", 8)]
+    #[case::word_before_closers("f(hello)", "f(hel", KeyModifiers::CONTROL, "f(hello)", 8)]
+    fn history_hint_accepted_twice_in_one_batch(
+        #[case] history: &str,
+        #[case] typed: &str,
+        #[case] modifiers: KeyModifiers,
+        #[case] buffer: &str,
+        #[case] cursor: usize,
+    ) {
+        for batched in [false, true] {
+            let mut rl = seam_engine(Box::<crate::Emacs>::default())
+                .with_auto_pairs(AutoPairs::new([('(', ')')]))
+                .with_highlighter(Box::new(FirstMatchingClosers))
+                .with_hinter(Box::new(crate::DefaultHinter::default()));
+            rl.history
+                .save(HistoryItem::from_command_line(history))
+                .unwrap();
+            drive(&mut rl, &typed.chars().map(ch).collect::<Vec<_>>());
+
+            let right = KeyEvent::new(KeyCode::Right, modifiers);
+            if batched {
+                drive(&mut rl, &[right, right]);
+            } else {
+                drive(&mut rl, &[right]);
+                drive(&mut rl, &[right]);
+            }
+
+            assert_eq!(
+                buffer_and_cursor(&rl),
+                (buffer, cursor),
+                "batched: {batched}"
+            );
+        }
+    }
+
+    // Accepting takes the hint on the screen, even when the history it came
+    // from has changed since, as one shared with another session does. Only
+    // when an earlier key of the same batch has left a different line or
+    // cursor than that paint saw is the hint looked up again.
+    #[rstest]
+    #[case::history_changed_after_the_paint(&["hello world more"], &["help me"], vec![])]
+    #[case::changed_nothing_in_the_same_batch(
+        &["hello world more"],
+        &["help me"],
+        vec![key(KeyCode::Delete)]
+    )]
+    #[case::edited_back_in_the_same_batch(
+        &["hello world more"],
+        &["help me"],
+        vec![ch('x'), key(KeyCode::Backspace)]
+    )]
+    #[case::typed_in_the_same_batch(&["hello world more", "help me"], &[], vec![ch('l')])]
+    fn history_hint_accepted_as_shown(
+        #[case] before: &[&str],
+        #[case] after: &[&str],
+        #[case] mut keys: Vec<KeyEvent>,
+    ) {
+        let mut rl = seam_engine(Box::<crate::Emacs>::default())
+            .with_hinter(Box::new(crate::DefaultHinter::default()));
+        for line in before {
+            rl.history
+                .save(HistoryItem::from_command_line(*line))
+                .unwrap();
+        }
+        drive(&mut rl, &[ch('h'), ch('e'), ch('l')]);
+        for line in after {
+            rl.history
+                .save(HistoryItem::from_command_line(*line))
+                .unwrap();
+        }
+
+        keys.push(key(KeyCode::Right));
+        drive(&mut rl, &keys);
+
+        assert_eq!(buffer_and_cursor(&rl), ("hello world more", 16));
+    }
+
+    #[test]
+    fn leaving_history_search_and_accepting_in_one_batch_refreshes_the_hint() {
+        let mut rl = seam_engine(Box::<crate::Emacs>::default())
+            .with_hinter(Box::new(crate::DefaultHinter::default()));
+        rl.history
+            .save(HistoryItem::from_command_line("hello world"))
+            .unwrap();
+        drive(&mut rl, &[ch('h'), ch('e'), ch('l')]);
+        drive(&mut rl, &[ctrl('r')]);
+
+        // Another session adds a match while the search prompt is on screen.
+        rl.history
+            .save(HistoryItem::from_command_line("help me"))
+            .unwrap();
+        drive(&mut rl, &[key(KeyCode::Esc), key(KeyCode::Right)]);
+        assert_eq!(buffer_and_cursor(&rl), ("help me", 7));
+    }
+
+    /// Counts its lookups, which for a history hinter are searches.
+    struct CountingHinter(Arc<std::sync::atomic::AtomicUsize>);
+    impl Hinter for CountingHinter {
+        fn handle(&mut self, _: &str, _: usize, _: &dyn History, _: bool, _: &str) -> String {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.complete_hint()
+        }
+        fn complete_hint(&self) -> String {
+            " more".to_string()
+        }
+        fn next_hint_token(&self) -> String {
+            self.complete_hint()
+        }
+        fn continues_text_before_cursor(&self) -> bool {
+            true
+        }
+    }
+
+    // Moving within the line tries the hint first, on every key. Where none
+    // can be accepted, the hinter is asked only for the paint of the batch.
+    #[rstest]
+    #[case::by_character("hello world", KeyModifiers::NONE, 3)]
+    #[case::by_word("one two three four", KeyModifiers::CONTROL, 13)]
+    // The closer follows other text, so the hint cannot go in its place.
+    #[case::before_text_and_a_closer("(hello", KeyModifiers::NONE, 3)]
+    fn moving_within_the_line_looks_up_no_hint(
+        #[case] typed: &str,
+        #[case] modifiers: KeyModifiers,
+        #[case] cursor: usize,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let mut rl = seam_engine(Box::<crate::Emacs>::default())
+            .with_auto_pairs(AutoPairs::new([('(', ')')]))
+            .with_hinter(Box::new(CountingHinter(Arc::clone(&lookups))));
+        drive(&mut rl, &typed.chars().map(ch).collect::<Vec<_>>());
+        lookups.store(0, Ordering::Relaxed);
+
+        let right = KeyEvent::new(KeyCode::Right, modifiers);
+        drive(&mut rl, &[key(KeyCode::Home), right, right, right]);
+
+        assert_eq!(lookups.load(Ordering::Relaxed), 1);
+        assert_eq!(rl.editor.insertion_point(), cursor);
+    }
+
     // The exit path reprints what follows the cursor. While the hint is drawn
     // over the closers that is still the closers, and the paint submit makes
     // with hints hidden must not act on the hint the hinter still holds.
@@ -11326,7 +11527,7 @@ mod tests {
 
     /// What one repaint writes to an 80-column terminal `height` rows tall.
     fn repaint_output_on(rl: &mut Reedline, height: u16) -> String {
-        repaint_output_with(rl, &DefaultPrompt::default(), height)
+        repaint_output_with(rl, &short_prompt(), height)
     }
 
     /// [`repaint_output_on`] with `prompt` in place of the default one.
@@ -11398,7 +11599,7 @@ mod tests {
                 ColumnarMenu::default().with_name("completion_menu"),
             )));
         rl.handle_event(
-            &DefaultPrompt::default(),
+            &short_prompt(),
             ReedlineEvent::Menu("completion_menu".to_string()),
         )
         .expect("menu opens");
@@ -11425,7 +11626,7 @@ mod tests {
                 ColumnarMenu::default().with_name("completion_menu"),
             )));
         rl.handle_event(
-            &DefaultPrompt::default(),
+            &short_prompt(),
             ReedlineEvent::Menu("completion_menu".to_string()),
         )
         .expect("menu opens");
@@ -11711,7 +11912,7 @@ mod tests {
 
     /// A [`FooterPrompt`] with [`FOOTER_TEXT`] as its footer.
     fn footer_prompt() -> FooterPrompt {
-        FooterPrompt(DefaultPrompt::default(), FOOTER_TEXT)
+        FooterPrompt(short_prompt(), FOOTER_TEXT)
     }
 
     /// Whether the status line, the last menu entry and the footer's last
@@ -11728,7 +11929,7 @@ mod tests {
             .with_ansi_colors(false)
             .with_completer(Box::new(DefaultCompleter::new(words)))
             .with_menu(menu);
-        let prompt = FooterPrompt(DefaultPrompt::default(), footer);
+        let prompt = FooterPrompt(short_prompt(), footer);
         rl.handle_event(&prompt, ReedlineEvent::Menu("completion_menu".to_string()))
             .expect("menu opens");
 
@@ -11794,7 +11995,7 @@ mod tests {
     #[test]
     fn footer_is_asked_with_the_screen_width() {
         let (mut rl, _) = engine_with_status_line();
-        let prompt = FooterPrompt(DefaultPrompt::default(), "width={width}");
+        let prompt = FooterPrompt(short_prompt(), "width={width}");
 
         let output = repaint_output_with(&mut rl, &prompt, 10);
 
@@ -11866,7 +12067,7 @@ mod tests {
     #[case::with_a_footer("foot1\nfoot2")]
     fn typing_under_a_status_line_draws_in_place(#[case] footer: &'static str) {
         let (mut rl, _) = engine_with_status_line();
-        let prompt = FooterPrompt(DefaultPrompt::default(), footer);
+        let prompt = FooterPrompt(short_prompt(), footer);
         repaint_output_with(&mut rl, &prompt, 10);
         let start = rl.painter.captured_for_test().len();
 
@@ -11920,5 +12121,44 @@ mod tests {
         let _file = EditorFile::create(&path, "buffer").unwrap();
         assert!(!fs::symlink_metadata(&path).unwrap().is_symlink());
         assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
+    }
+
+    /// A click that comes after a resize in the same batch was made on the
+    /// resized screen. The layout of the last paint says nothing about it, so
+    /// it moves no cursor, whichever sizes follow it.
+    #[rstest]
+    #[case::alone(&[], &[], 1)]
+    #[case::before_a_resize(&[], &[(30, 10)], 1)]
+    #[case::after_a_resize(&[(30, 10)], &[], 5)]
+    #[case::between_two(&[(30, 10)], &[(40, 10)], 5)]
+    fn a_click_is_mapped_by_the_layout_it_was_made_on(
+        #[case] before: &[(u16, u16)],
+        #[case] after: &[(u16, u16)],
+        #[case] insertion_point: usize,
+    ) {
+        let mut rl =
+            seam_engine(Box::<crate::Emacs>::default()).with_mouse_click(MouseClickMode::Enabled);
+        rl.run_edit_commands(&[EditCommand::InsertString("hello".into())]);
+        repaint_output(&mut rl);
+        // The prompt is `p` and its indicator, and the click is on the `e`.
+        let column = u16::try_from("p> h".len()).unwrap();
+        let click = Event::Mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        let resize = |sizes: &[(u16, u16)]| {
+            let events = sizes.iter().map(|(x, y)| Event::Resize(*x, *y));
+            events.collect::<Vec<_>>()
+        };
+
+        let events = [resize(before), vec![click], resize(after)].concat();
+        let _ = rl.process_input_batch(&short_prompt(), events).unwrap();
+
+        assert_eq!(rl.current_insertion_point(), insertion_point);
+        if let Some((width, _)) = before.iter().chain(after).next_back() {
+            assert_eq!(rl.painter.screen_width(), *width);
+        }
     }
 }

@@ -1,5 +1,6 @@
 use {
-    super::{menu_functions::parse_selection_char, Menu, MenuBuilder, MenuEvent, MenuSettings},
+    super::{Menu, MenuBuilder, MenuEvent, MenuSettings},
+    crate::utils::selection::{parse_selection_char, Place, Selection},
     crate::{
         core_editor::Editor,
         menu_functions::{
@@ -343,6 +344,15 @@ impl ListMenu {
     }
 }
 
+/// The row a marker picks by its number. The `-` of `!-2` says nothing here: the list has the
+/// newest entry first. A marker without a place (`!!`, `!$`, `!git`) picks none.
+fn picked_row(parsed: &Selection) -> Option<usize> {
+    let (_, pick) = parsed.marked?;
+    pick.place().map(|place| match place {
+        Place::Numbered(row) | Place::FromLast(row) => row,
+    })
+}
+
 impl Menu for ListMenu {
     /// Menu settings
     fn settings(&self) -> &MenuSettings {
@@ -415,11 +425,11 @@ impl Menu for ListMenu {
     fn update_values(&mut self, editor: &mut Editor, completer: &mut dyn Completer) {
         let (input, pos) = resolve_completer_input(editor, &mut self.input, &self.settings);
         let parsed = parse_selection_char(&input, SELECTION_CHAR);
-        self.update_row_pos(parsed.index);
+        self.update_row_pos(picked_row(&parsed));
 
         // If there are no row selector and the menu has an Edit event, this clears
         // the position together with the pages vector
-        if parsed.index.is_none() && matches!(self.event, Some(MenuEvent::Edit(_))) {
+        if parsed.marked.is_none() && matches!(self.event, Some(MenuEvent::Edit(_))) {
             self.reset_position();
         }
 
@@ -661,7 +671,7 @@ impl Menu for ListMenu {
                 self.pages.push(Page { size, full: false });
                 // A row picked with `!n` before there was a page to find it on.
                 let (input, _) = resolve_completer_input(editor, &mut self.input, &self.settings);
-                self.update_row_pos(parse_selection_char(&input, SELECTION_CHAR).index);
+                self.update_row_pos(picked_row(&parse_selection_char(&input, SELECTION_CHAR)));
             }
         }
     }
@@ -807,6 +817,34 @@ mod tests {
         painter.reserve_status_rows(1, 1);
 
         assert_eq!(menu.printable_entries(&painter), without - 1);
+    }
+
+    // A marker names a row by its number alone, whether or not it has a `-`, and
+    // one the page does not have, or that says no number, leaves the row.
+    #[rstest]
+    #[case::a_number("!2", 2)]
+    #[case::with_a_dash("!-2", 2)]
+    #[case::past_the_page("!9", 1)]
+    #[case::past_any_number("!99999999999999999999999", 1)]
+    #[cfg_attr(feature = "bashisms", case::no_number("!!", 1))]
+    fn a_marker_picks_the_row_it_numbers(#[case] line: &str, #[case] row: u16) {
+        let mut menu = ListMenu {
+            pages: vec![Page {
+                size: 4,
+                full: true,
+            }],
+            row_position: 1,
+            // Opened on an empty line.
+            input: Some(String::new()),
+            ..ListMenu::default()
+        };
+        let mut editor = Editor::default();
+        editor.set_buffer(line.into(), UndoBehavior::CreateUndoPoint);
+        let mut completer = crate::DefaultCompleter::new(vec![]);
+
+        menu.update_values(&mut editor, &mut completer);
+
+        assert_eq!(menu.row_position, row);
     }
 
     #[test]
