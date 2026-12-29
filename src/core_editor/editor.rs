@@ -25,6 +25,17 @@ use std::ops::{DerefMut, Range};
 /// overflows.
 const MAX_COUNT: usize = u16::MAX as usize;
 
+/// The most bytes the copies of one counted paste may add up to. A paste
+/// selects what it placed, so copying and pasting that again multiplies, and
+/// the painter takes many times the memory of the text to lay it out.
+const MAX_PASTED: usize = 4 << 20;
+
+/// `count` copies of `content`, or as many as the limits leave.
+fn copies(content: &str, count: usize) -> String {
+    let fitting = (MAX_PASTED / content.len().max(1)).max(1);
+    content.repeat(count.min(MAX_COUNT).min(fitting))
+}
+
 /// The brackets, then the quotes. `AnyPair` searches all of them.
 const ANY_PAIRS: &[(char, char)] = &[
     ('(', ')'),
@@ -1269,7 +1280,7 @@ impl Editor {
             }
         };
 
-        let to_paste = content.repeat(count.min(MAX_COUNT));
+        let to_paste = copies(&content, count);
         self.line_buffer.set_cursor(Cursor::point(at));
         self.line_buffer.insert_str(&to_paste);
         let pasted = to_paste.len();
@@ -1295,7 +1306,7 @@ impl Editor {
         if content.is_empty() {
             return;
         }
-        let replacement = line::normalize_line_endings(&content).repeat(count.min(MAX_COUNT));
+        let replacement = copies(&line::normalize_line_endings(&content), count);
         self.line_buffer.replace_range(start..end, &replacement);
         self.line_buffer
             .set_cursor(Cursor::new(start, start + replacement.len()));

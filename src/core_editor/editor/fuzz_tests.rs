@@ -418,6 +418,23 @@ fn no_edit_command_panics() {
 }
 
 #[test]
+fn pasting_what_was_pasted_does_not_multiply_without_end() {
+    let mut editor = Editor::default();
+    editor.set_buffer("12345678".into(), UndoBehavior::CreateUndoPoint);
+    editor.set_edit_mode(PromptEditMode::Helix(PromptHelixMode::Normal));
+    for _ in 0..4 {
+        editor.run_edit_command(&EditCommand::SelectAll);
+        editor.run_edit_command(&EditCommand::CopySelection);
+        editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
+            direction: Direction::Forward,
+            count: usize::MAX,
+            select_pasted: true,
+        });
+    }
+    assert!(editor.get_buffer().len() < 100 << 20);
+}
+
+#[test]
 fn a_huge_count_ends() {
     for command in [
         EditCommand::ReplaceChars(usize::MAX, "x".into()),

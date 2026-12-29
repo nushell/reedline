@@ -2,6 +2,7 @@ use {
     crate::{
         core_editor::{
             cursor::Cursor,
+            edit_stack::Footprint,
             graphemes::{next_grapheme_boundary, prev_grapheme_boundary},
             line, word,
         },
@@ -35,6 +36,12 @@ pub(crate) struct LineBuffer {
     /// writes either field ends in [`settle_cursor`](Self::settle_cursor), so
     /// the methods that read them can slice without a check.
     cursor: Cursor,
+}
+
+impl Footprint for LineBuffer {
+    fn footprint(&self) -> usize {
+        std::mem::size_of::<Self>() + self.lines.len()
+    }
 }
 
 impl From<&str> for LineBuffer {
@@ -485,8 +492,10 @@ impl LineBuffer {
     fn map_current_word(&mut self, change: impl FnOnce(&str) -> String) {
         let change_range = self.current_word_range();
         let changed = change(&self.get_buffer()[change_range.clone()]);
+        let end = change_range.start + changed.len();
         self.replace_range(change_range, &changed);
-        self.set_head(self.word_boundary(WordKind::Unicode, WordEdge::End, Direction::Forward));
+        // Not searched for: the word may have another length now.
+        self.set_head(end);
     }
 
     /// Uppercases the current word
