@@ -1,7 +1,9 @@
 use {
     super::MenuSettings,
     crate::{
-        menu_functions::{escape_suggestions, replace_in_buffer, resolve_completer_input},
+        menu_functions::{
+            escape_suggestions, replace_in_buffer, resolve_completer_input, CompletionPhase,
+        },
         Completer, Editor, Menu, MenuBuilder, MenuEvent, Painter, Suggestion, Suggestions,
     },
     nu_ansi_term::ansi::RESET,
@@ -53,6 +55,8 @@ pub struct DescriptionMenu {
     settings: MenuSettings,
     /// Menu status
     active: bool,
+    /// Where the menu stands between its activation and a final answer
+    phase: CompletionPhase,
     /// Default column details that are set when creating the menu
     /// These values are the reference for the working details
     default_details: DefaultMenuDetails,
@@ -89,6 +93,7 @@ impl Default for DescriptionMenu {
                 .with_marker("? ")
                 .with_only_buffer_difference(true),
             active: false,
+            phase: CompletionPhase::default(),
             default_details: DefaultMenuDetails::default(),
             min_rows: 3,
             working_details: WorkingDetails::default(),
@@ -448,12 +453,25 @@ impl Menu for DescriptionMenu {
         self.input = None;
     }
 
+    fn on_activate(&mut self) {
+        self.phase.on_activate();
+    }
+
     fn on_deactivate(&mut self) {
         self.values = Suggestions::default();
     }
 
     /// Handle menu event
     fn menu_event(&mut self, event: MenuEvent) {
+        // Navigation must not overwrite the activation or edit that fetches the first rows.
+        if self.is_awaiting_first_answer()
+            && !matches!(
+                event,
+                MenuEvent::Activate(_) | MenuEvent::Edit(_) | MenuEvent::Deactivate
+            )
+        {
+            return;
+        }
         self.handle_menu_event(&event);
         self.event = Some(event);
     }
@@ -472,7 +490,9 @@ impl Menu for DescriptionMenu {
         // completion is still in flight with nothing to show yet), so we keep the
         // current suggestions and selection rather than blanking the menu. A
         // settled result hands over its shared `Arc` without copying.
-        if let Some(values) = completer.complete(&input, pos).into_shared() {
+        let result = completer.complete(&input, pos);
+        self.phase.note(&result);
+        if let Some(values) = result.into_shared() {
             self.values = escape_suggestions(values);
             self.reset_position();
             // Not every answer comes with an event to refresh them on: the
@@ -565,52 +585,51 @@ impl Menu for DescriptionMenu {
                     self.update_examples();
                 }
             }
+        }
 
-            let max_width = self
-                .get_values()
-                .iter()
-                .map(|suggestion| {
-                    suggestion.display_value().len() + self.default_details.col_padding
-                })
-                .max()
-                .unwrap_or(0);
+        // Laid out on every paint: a background answer brings no event.
+        let max_width = self
+            .get_values()
+            .iter()
+            .map(|suggestion| suggestion.display_value().len() + self.default_details.col_padding)
+            .max()
+            .unwrap_or(0);
 
-            // If no default width is found, then the total screen width is used to estimate
-            // the column width based on the default number of columns
-            let default_width = if let Some(col_width) = self.default_details.col_width {
-                col_width
-            } else {
-                // Floored: `with_columns(0)` is representable.
-                let col_width = painter.screen_width() / self.default_details.columns.max(1);
-                col_width as usize
-            };
+        // If no default width is found, then the total screen width is used to estimate
+        // the column width based on the default number of columns
+        let default_width = if let Some(col_width) = self.default_details.col_width {
+            col_width
+        } else {
+            // Floored: `with_columns(0)` is representable.
+            let col_width = painter.screen_width() / self.default_details.columns.max(1);
+            col_width as usize
+        };
 
-            // Adjusting the working width of the column based the max line width found
-            // in the menu values. Floored: both can be 0 on a 0-width
-            // terminal, and `possible_cols` divides by this.
-            self.working_details.col_width = max_width.max(default_width).max(1);
+        // Adjusting the working width of the column based the max line width found
+        // in the menu values. Floored: both can be 0 on a 0-width
+        // terminal, and `possible_cols` divides by this.
+        self.working_details.col_width = max_width.max(default_width).max(1);
 
-            // The working columns is adjusted based on possible number of columns
-            // that could be fitted in the screen with the calculated column width
-            let possible_cols = painter.screen_width() / self.working_details.col_width as u16;
-            if possible_cols > self.default_details.columns {
-                self.working_details.columns = self.default_details.columns.max(1);
-            } else {
-                self.working_details.columns = possible_cols;
-            }
+        // The working columns is adjusted based on possible number of columns
+        // that could be fitted in the screen with the calculated column width
+        let possible_cols = painter.screen_width() / self.working_details.col_width as u16;
+        if possible_cols > self.default_details.columns {
+            self.working_details.columns = self.default_details.columns.max(1);
+        } else {
+            self.working_details.columns = possible_cols;
+        }
 
-            // Updating the working rows to display the description
-            if self.menu_required_lines(painter.screen_width()) <= painter.remaining_lines() {
-                self.working_details.description_rows = self.default_details.description_rows;
-                self.show_examples = true;
-            } else {
-                self.working_details.description_rows = painter
-                    .remaining_lines()
-                    .saturating_sub(self.default_details.selection_rows + 1)
-                    as usize;
+        // Updating the working rows to display the description
+        if self.menu_required_lines(painter.screen_width()) <= painter.remaining_lines() {
+            self.working_details.description_rows = self.default_details.description_rows;
+            self.show_examples = true;
+        } else {
+            self.working_details.description_rows = painter
+                .remaining_lines()
+                .saturating_sub(self.default_details.selection_rows + 1)
+                as usize;
 
-                self.show_examples = false;
-            }
+            self.show_examples = false;
         }
     }
 
@@ -627,6 +646,14 @@ impl Menu for DescriptionMenu {
     /// Minimum rows that should be displayed by the menu
     fn min_rows(&self) -> u16 {
         self.get_rows().min(self.min_rows)
+    }
+
+    fn results_are_provisional(&self) -> bool {
+        self.phase.provisional()
+    }
+
+    fn is_awaiting_first_answer(&self) -> bool {
+        self.phase.awaiting_first_answer()
     }
 
     /// Gets values from filler that will be displayed in the menu
@@ -1230,6 +1257,41 @@ mod tests {
         menu.update_values(&mut editor, &mut completer);
 
         assert_eq!(menu.examples, ["alpha example"]);
+    }
+
+    /// Such values also need columns and rows of their own size: the paint
+    /// before them measured an empty menu.
+    #[test]
+    fn values_arriving_after_activation_are_laid_out_like_any_other() {
+        let mut values = with_examples(&["a_really_long_suggestion_value_one", "short"]);
+        values[0].extra = Some((0..6).map(|n| format!("example {n}")).collect());
+        let fresh = crate::CompletionResult::fresh(values);
+        let layout = |answers: Vec<crate::CompletionResult>| {
+            let late = answers.len() > 1;
+            let mut menu = DescriptionMenu::default();
+            let mut editor = Editor::default();
+            let mut completer = Answers(answers.into());
+            let size = (80, 15);
+            setup_menu(&mut menu, &mut editor, &mut completer, size);
+            if late {
+                menu.update_values(&mut editor, &mut completer);
+                let mut painter = Painter::new(W::sink());
+                painter.handle_resize(size.0, size.1);
+                menu.update_working_details(&mut editor, &mut completer, &painter);
+            }
+            let details = &menu.working_details;
+            (
+                details.col_width,
+                details.columns,
+                details.description_rows,
+                menu.show_examples,
+            )
+        };
+
+        assert_eq!(
+            layout(vec![crate::CompletionResult::Pending, fresh.clone()]),
+            layout(vec![fresh]),
+        );
     }
 
     /// An example chosen among stale values belongs to an entry the fresh

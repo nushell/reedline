@@ -1,6 +1,6 @@
 use {
     super::{Menu, MenuBuilder, MenuEvent, MenuSettings},
-    crate::utils::selection::{parse_selection_char, Place},
+    crate::utils::selection::{parse_selection_char, Place, Selection},
     crate::{
         core_editor::Editor,
         menu_functions::{
@@ -63,6 +63,9 @@ pub struct ListMenu {
     active: bool,
     /// Whether this activation has received its first final answer.
     phase: CompletionPhase,
+    /// Whether the rows shown still are those of the line before the last edit
+    /// or activation, whose own answer is not in yet.
+    rows_outdated: bool,
     /// Cached values collected when querying the completer.
     /// When collecting chronological values, the menu only caches at least
     /// page_size records.
@@ -99,6 +102,7 @@ impl Default for ListMenu {
             page_size: 10,
             active: false,
             phase: CompletionPhase::default(),
+            rows_outdated: false,
             values: Suggestions::default(),
             row_position: 0,
             page: 0,
@@ -340,6 +344,15 @@ impl ListMenu {
     }
 }
 
+/// The row a marker picks by its number. The `-` of `!-2` says nothing here: the list has the
+/// newest entry first. A marker without a place (`!!`, `!$`, `!git`) picks none.
+fn picked_row(parsed: &Selection) -> Option<usize> {
+    let (_, pick) = parsed.marked?;
+    pick.place().map(|place| match place {
+        Place::Numbered(row) | Place::FromLast(row) => row,
+    })
+}
+
 impl Menu for ListMenu {
     /// Menu settings
     fn settings(&self) -> &MenuSettings {
@@ -412,15 +425,7 @@ impl Menu for ListMenu {
     fn update_values(&mut self, editor: &mut Editor, completer: &mut dyn Completer) {
         let (input, pos) = resolve_completer_input(editor, &mut self.input, &self.settings);
         let parsed = parse_selection_char(&input, SELECTION_CHAR);
-        // A marker picks a row by its number, and the `-` of `!-2` says nothing here: the list
-        // has the newest entry first. One without a place (`!!`, `!$`, `!git`) picks none.
-        let row = parsed
-            .marked
-            .and_then(|(_, pick)| pick.place())
-            .map(|place| match place {
-                Place::Numbered(row) | Place::FromLast(row) => row,
-            });
-        self.update_row_pos(row);
+        self.update_row_pos(picked_row(&parsed));
 
         // If there are no row selector and the menu has an Edit event, this clears
         // the position together with the pages vector
@@ -447,12 +452,24 @@ impl Menu for ListMenu {
 
         let result = completer.complete(&input, pos);
         self.phase.note(&result);
+        // Turning a page asks for the same line again, and outdates no rows.
+        let new_line = matches!(
+            self.event,
+            Some(MenuEvent::Activate(_) | MenuEvent::Edit(_))
+        );
+        let answered = !self.results_are_provisional();
+        let replaces_outdated = answered && self.rows_outdated;
+        self.rows_outdated = !answered && (self.rows_outdated || new_line);
         // A stale answer belongs to another line. Only an already open menu can reuse it.
         if self.is_awaiting_first_answer() {
             return;
         }
         // A pending answer leaves the current suggestions in place.
         if let Some(mut values) = result.into_shared() {
+            // The pages and the selection were made for the rows these replace.
+            if replaces_outdated {
+                self.reset_position();
+            }
             self.query_size = None;
             // Keep only the first page of an unfiltered list, even for a long history.
             if parsed.remainder.is_empty() && values.len() > self.page_size {
@@ -652,6 +669,9 @@ impl Menu for ListMenu {
             let size = self.printable_entries(painter);
             if size > 0 {
                 self.pages.push(Page { size, full: false });
+                // A row picked with `!n` before there was a page to find it on.
+                let (input, _) = resolve_completer_input(editor, &mut self.input, &self.settings);
+                self.update_row_pos(picked_row(&parse_selection_char(&input, SELECTION_CHAR)));
             }
         }
     }

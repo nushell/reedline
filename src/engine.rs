@@ -8258,6 +8258,256 @@ mod tests {
         assert_eq!(reedline.current_buffer_contents(), "first");
     }
 
+    /// Answers each request with the next of `answers`, and every later one
+    /// with the last.
+    struct ScriptedCompleter(std::collections::VecDeque<CompletionResult>);
+
+    impl ScriptedCompleter {
+        fn new(answers: impl IntoIterator<Item = CompletionResult>) -> Self {
+            Self(answers.into_iter().collect())
+        }
+    }
+
+    impl Completer for ScriptedCompleter {
+        fn complete(&mut self, _line: &str, pos: usize) -> CompletionResult {
+            let answer = match self.0.len() {
+                1 => self.0[0].clone(),
+                _ => self.0.pop_front().unwrap(),
+            };
+            match answer {
+                // The span covers the line it is asked about, as a fresh one does.
+                CompletionResult::Fresh { suggestions, .. } => CompletionResult::fresh(
+                    suggestions
+                        .iter()
+                        .cloned()
+                        .map(|suggestion| Suggestion {
+                            span: Span { start: 0, end: pos },
+                            ..suggestion
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+                other => other,
+            }
+        }
+    }
+
+    fn fresh_rows(values: &[&str]) -> CompletionResult {
+        CompletionResult::fresh(
+            values
+                .iter()
+                .map(|value| Suggestion {
+                    value: value.to_string(),
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// A row left over from completing `co`.
+    fn stale_row() -> CompletionResult {
+        DeferredCompleter::stale("console", "co", &[]).first_answer
+    }
+
+    /// Engine with `menu`, named `menu`, opened over an empty line and painted.
+    fn engine_with_open_menu(
+        menu: Box<dyn Menu>,
+        answers: impl IntoIterator<Item = CompletionResult>,
+    ) -> Reedline {
+        let mut reedline = Reedline::create()
+            .with_completer(Box::new(ScriptedCompleter::new(answers)))
+            .with_menu(ReedlineMenu::EngineCompleter(menu));
+        send(&mut reedline, ReedlineEvent::Menu("menu".into()));
+        repaint_output(&mut reedline);
+        reedline
+    }
+
+    /// Typing on in an open menu can leave it with rows of another line until
+    /// the answer for this one is in. None of them may be accepted.
+    #[rstest]
+    #[case::columnar(Box::new(ColumnarMenu::default().with_name("menu")))]
+    #[case::ide(Box::new(crate::IdeMenu::default().with_name("menu")))]
+    #[case::list(Box::new(ListMenu::default().with_name("menu")))]
+    #[case::description(Box::new(crate::DescriptionMenu::default().with_name("menu")))]
+    fn an_open_menu_accepts_no_row_of_another_line(#[case] menu: Box<dyn Menu>) {
+        let mut reedline = engine_with_open_menu(
+            menu,
+            [
+                fresh_rows(&["first", "second"]),
+                stale_row(),
+                fresh_rows(&["xylophone", "xylem"]),
+            ],
+        );
+        send_edit(&mut reedline, EditCommand::InsertChar('x'));
+        repaint_output(&mut reedline);
+
+        let status = send(&mut reedline, ReedlineEvent::MenuAccept);
+        assert!(matches!(status, EventStatus::Inapplicable));
+        assert_eq!(reedline.current_buffer_contents(), "x");
+        assert!(menu_is_active(&reedline));
+
+        settle(&mut reedline);
+        send(&mut reedline, ReedlineEvent::MenuAccept);
+        assert_eq!(reedline.current_buffer_contents(), "xylophone");
+    }
+
+    /// The same while a menu opens: nothing is shown or taken before the first
+    /// answer about this line.
+    #[rstest]
+    fn an_opening_menu_waits_for_its_first_answer(
+        #[values(
+            Box::new(ColumnarMenu::default().with_name("menu")) as Box<dyn Menu>,
+            Box::new(crate::IdeMenu::default().with_name("menu")),
+            Box::new(ListMenu::default().with_name("menu")),
+            Box::new(crate::DescriptionMenu::default().with_name("menu"))
+        )]
+        menu: Box<dyn Menu>,
+        #[values(CompletionResult::Pending, stale_row())] opening: CompletionResult,
+    ) {
+        let mut reedline = engine_with_open_menu(menu, [opening, fresh_rows(&["first", "second"])]);
+
+        assert!(!reedline.menus[0].is_visible());
+        let status = send(&mut reedline, ReedlineEvent::MenuAccept);
+        assert!(matches!(status, EventStatus::Inapplicable));
+        assert_eq!(reedline.current_buffer_contents(), "");
+
+        settle(&mut reedline);
+        assert!(reedline.menus[0].is_visible());
+        send(&mut reedline, ReedlineEvent::MenuAccept);
+        assert_eq!(reedline.current_buffer_contents(), "first");
+    }
+
+    /// `!1` names a row, also when it is typed before there are any.
+    #[rstest]
+    #[case::pending(CompletionResult::Pending)]
+    #[case::stale(stale_row())]
+    fn a_list_row_picked_before_the_first_answer_is_the_one_accepted(
+        #[case] opening: CompletionResult,
+    ) {
+        let mut reedline = engine_with_open_menu(
+            Box::new(ListMenu::default().with_name("menu")),
+            [
+                opening.clone(),
+                opening,
+                fresh_rows(&["first", "second", "third"]),
+            ],
+        );
+        send_edit(&mut reedline, EditCommand::InsertString("!1".into()));
+        repaint_output(&mut reedline);
+
+        settle(&mut reedline);
+        send(&mut reedline, ReedlineEvent::MenuAccept);
+        assert_eq!(reedline.current_buffer_contents(), "second");
+    }
+
+    /// The page and the selection were made for the rows a late answer replaces.
+    #[test]
+    fn a_late_answer_gets_a_list_page_of_its_own() {
+        let mut reedline = engine_with_open_menu(
+            Box::new(ListMenu::default().with_name("menu")),
+            [
+                fresh_rows(&["first", "second"]),
+                stale_row(),
+                fresh_rows(&["xa", "xb", "xc"]),
+            ],
+        );
+        send_edit(&mut reedline, EditCommand::InsertChar('x'));
+        repaint_output(&mut reedline);
+        settle(&mut reedline);
+
+        let painted = repaint_output(&mut reedline);
+        for row in ["xa", "xb", "xc"] {
+            assert!(painted.contains(row), "{row} is missing from {painted:?}");
+        }
+    }
+
+    /// Turning a page asks for the same line again, so an answer that comes
+    /// late to it replaces no rows of another line and keeps the page.
+    #[rstest]
+    #[case::pending_then_fresh(true)]
+    #[case::always_stale(false)]
+    fn a_late_answer_to_a_page_turn_keeps_the_page(#[case] settles: bool) {
+        let rows: Vec<String> = (0..60).map(|row| format!("row{row}")).collect();
+        let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+        let fresh = fresh_rows(&rows);
+        let late = if settles {
+            CompletionResult::Pending
+        } else {
+            CompletionResult::Stale {
+                suggestions: fresh.clone().into_shared().unwrap(),
+                origin: CompletionOrigin::new("x", 1),
+                partial: None,
+            }
+        };
+        let turns = 3;
+        // The first row of each page, over a list searched for `x`.
+        let pages = |answers: Vec<CompletionResult>, settles: bool| -> Vec<String> {
+            let menu = Box::new(ListMenu::default().with_name("menu"));
+            let mut reedline = engine_with_open_menu(menu, answers);
+            send_edit(&mut reedline, EditCommand::InsertChar('x'));
+            repaint_output(&mut reedline);
+            (0..turns)
+                .map(|_| {
+                    send(&mut reedline, ReedlineEvent::MenuPageNext);
+                    repaint_output(&mut reedline);
+                    if settles {
+                        settle(&mut reedline);
+                        repaint_output(&mut reedline);
+                    }
+                    reedline.menus[0].get_values()[0].value.clone()
+                })
+                .collect()
+        };
+
+        let expected = pages(vec![fresh.clone()], false);
+        assert_ne!(expected.first(), expected.last());
+
+        let mut answers = vec![fresh.clone(), fresh.clone()];
+        for _ in 0..turns {
+            answers.push(late.clone());
+            if settles {
+                answers.push(fresh.clone());
+            }
+        }
+        assert_eq!(pages(answers, settles), expected);
+    }
+
+    /// Closing a menu forgets its last answer, so it opens like the first time.
+    #[rstest]
+    #[case::list(Box::new(ListMenu::default().with_name("menu")))]
+    #[case::description(Box::new(crate::DescriptionMenu::default().with_name("menu")))]
+    fn a_reopened_menu_waits_for_its_first_answer(#[case] menu: Box<dyn Menu>) {
+        let rows = fresh_rows(&["first", "second"]);
+        let mut reedline =
+            engine_with_open_menu(menu, [rows.clone(), CompletionResult::Pending, rows]);
+        assert!(reedline.menus[0].is_visible());
+
+        send(&mut reedline, ReedlineEvent::Esc);
+        send(&mut reedline, ReedlineEvent::Menu("menu".into()));
+        repaint_output(&mut reedline);
+        assert!(!reedline.menus[0].is_visible());
+
+        settle(&mut reedline);
+        assert!(reedline.menus[0].is_visible());
+    }
+
+    /// A move in the same batch as the opening must not take the place of the
+    /// request for the first rows.
+    #[rstest]
+    #[case::list(Box::new(ListMenu::default().with_name("menu")))]
+    #[case::description(Box::new(crate::DescriptionMenu::default().with_name("menu")))]
+    fn a_move_before_the_first_paint_still_opens_the_menu(#[case] menu: Box<dyn Menu>) {
+        let mut reedline = Reedline::create()
+            .with_completer(Box::new(ScriptedCompleter::new([fresh_rows(&[
+                "first", "second",
+            ])])))
+            .with_menu(ReedlineMenu::EngineCompleter(menu));
+        send(&mut reedline, ReedlineEvent::Menu("menu".into()));
+        send(&mut reedline, ReedlineEvent::MenuNext);
+        repaint_output(&mut reedline);
+
+        assert!(reedline.menus[0].is_visible());
+    }
+
     /// The regression: a lone suggestion that arrives after the menu opened must still be
     /// accepted, exactly as a synchronous completer's would have been.
     #[test]
