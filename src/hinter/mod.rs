@@ -9,7 +9,16 @@ pub(crate) fn is_whitespace_str(s: &str) -> bool {
     s.chars().all(char::is_whitespace)
 }
 
+/// The first word of `string` with the whitespace before it. A CLI flag counts
+/// as one word up to the next space, since word boundaries would split
+/// `--no-verify` at each dash.
 pub(crate) fn get_first_token(string: &str) -> String {
+    let content = string.trim_start();
+    if content.starts_with('-') {
+        let flag = content.find(char::is_whitespace).unwrap_or(content.len());
+        return string[..string.len() - content.len() + flag].to_string();
+    }
+
     let mut reached_content = false;
     let result = string
         .split_word_bounds()
@@ -66,5 +75,21 @@ pub trait Hinter: Send {
     /// can only be accepted with the cursor there.
     fn continues_text_before_cursor(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::get_first_token;
+    use rstest::rstest;
+
+    #[rstest]
+    #[case::short_flag(" -la", " -la")]
+    #[case::flag_of_several_words("--no-verify origin", "--no-verify")]
+    #[case::flag_with_a_value("--color=auto src", "--color=auto")]
+    #[case::word_then_punctuation("tat).branch", "tat")]
+    #[case::punctuation_only(") | lines", ")")]
+    fn first_token_of_the_hint(#[case] hint: &str, #[case] token: &str) {
+        assert_eq!(get_first_token(hint), token);
     }
 }
