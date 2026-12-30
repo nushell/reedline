@@ -103,6 +103,11 @@ pub(crate) fn pick_after(after: &str, marker: char) -> Option<(usize, Pick<'_>)>
                     .saturating_mul(10)
                     .saturating_add(usize::from(digit - b'0'))
             });
+            // A `-` with no number after it, or a count of zero, picks
+            // nothing: the last entry is `!-1`.
+            if backward == 1 && place == 0 {
+                return None;
+            }
             let place = match backward {
                 1 => Place::FromLast(place),
                 _ => Place::Numbered(place),
@@ -130,6 +135,9 @@ mod tests {
     #[case::after_one_that_picks_nothing("let a: another :10", ':', "let a: another ", Some((":10", numbered(10))))]
     #[case::at_the_end("let a: another:", ':', "let a: another", Some((":", Pick::First)))]
     #[case::from_the_last("!-2", '!', "", Some(("!-2", Pick::At(Place::FromLast(2)))))]
+    #[case::a_minus_with_no_number("search!-", '!', "search!-", None)]
+    #[case::a_minus_before_text("search!-x", '!', "search!-x", None)]
+    #[case::zero_from_the_last("!-0", '!', "!-0", None)]
     #[case::past_any_place("!99999999999999999999999999", '!', "", Some(("!99999999999999999999999999", numbered(usize::MAX))))]
     #[case::past_any_place_before_more_text("!18446744073709551617 x", '!', "", Some(("!18446744073709551617", numbered(usize::MAX))))]
     #[case::past_any_place_from_the_last("!-99999999999999999999", '!', "", Some(("!-99999999999999999999", Pick::At(Place::FromLast(usize::MAX)))))]
