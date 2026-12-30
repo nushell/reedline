@@ -779,6 +779,41 @@ mod tests {
     }
     impl HistoryItemExtraInfo for TestExtra {}
 
+    /// Another program may have written any value the column types allow.
+    #[test]
+    fn rows_out_of_range_do_not_panic() {
+        let mut history = SqliteBackedHistory::in_memory().unwrap();
+        for n in [i64::MIN, -1, i64::MAX] {
+            history
+                .db
+                .execute(
+                    "insert into history values (?1, 'ls', ?1, ?1, null, null, ?1, ?1, '[')",
+                    [n],
+                )
+                .unwrap();
+            assert!(
+                history.load(HistoryItemId::new(n)).is_err(),
+                "broken more_info"
+            );
+            history
+                .db
+                .execute("update history set more_info = null", [])
+                .unwrap();
+            let item = history.load(HistoryItemId::new(n)).unwrap();
+            assert_eq!(item.start_timestamp, Some(HistoryTimestamp::from_millis(n)));
+            history.save(item).unwrap();
+        }
+        // No id is left above the last one.
+        assert!(history.save(HistoryItem::from_command_line("x")).is_err());
+        history
+            .db
+            .execute("update history set command_line = cast(x'ff' as text)", [])
+            .unwrap();
+        let everything = || SearchQuery::everything(SearchDirection::Backward, None);
+        assert!(history.search(everything()).is_err());
+        assert_eq!(history.count(everything()).unwrap(), 3);
+    }
+
     fn item_with_extra(cmd: &str, extra: TestExtra) -> HistoryItem<TestExtra> {
         HistoryItem {
             id: None,

@@ -405,12 +405,18 @@ impl ColumnarMenu {
         }
     }
 
+    /// Width of the longest suggestion and its padding, which a host can
+    /// configure up to `usize::MAX`
+    fn required_width(&self) -> usize {
+        self.completions
+            .longest_suggestion
+            .saturating_add(self.default_details.col_padding)
+    }
+
     /// Horizontal split of a menu row into the suggestion column and the
     /// description that follows it.
     fn column_split(&self, terminal_width: usize) -> (usize, usize) {
-        let maximum_left_size =
-            self.completions.longest_suggestion + self.default_details.col_padding;
-        let left_text_size = terminal_width.min(maximum_left_size);
+        let left_text_size = terminal_width.min(self.required_width());
         let description_size = terminal_width.saturating_sub(left_text_size);
 
         (left_text_size, description_size)
@@ -579,8 +585,7 @@ impl ColumnarMenu {
 
             // Adjusting the working width of the column based the max line width found
             // in the menu values
-            let required_width =
-                self.completions.longest_suggestion + self.default_details.col_padding;
+            let required_width = self.required_width();
 
             // Floored: 0 on a 0-width terminal, and `possible_columns`
             // divides by this.

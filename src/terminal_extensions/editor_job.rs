@@ -117,6 +117,26 @@ pub(crate) fn run(command: &mut Command) -> io::Result<()> {
     command.spawn()?.wait().map(drop)
 }
 
+/// Hands the terminal to `group`, blocking `SIGTTOU` for the call so the host
+/// is not stopped when its process group is in the background (either during
+/// teardown, or during setup if the child's `take_the_terminal` already moved
+/// the terminal to `group`).
+#[cfg(unix)]
+fn set_foreground_group(tty: std::os::fd::BorrowedFd<'_>, group: Pid) {
+    // SAFETY: the signal sets are initialized by `sigemptyset` and
+    // `pthread_sigmask` before use, and only this thread's mask changes,
+    // put back as it was below.
+    unsafe {
+        let mut ttou = std::mem::zeroed();
+        libc::sigemptyset(&mut ttou);
+        libc::sigaddset(&mut ttou, libc::SIGTTOU);
+        let mut old = std::mem::zeroed();
+        libc::pthread_sigmask(libc::SIG_BLOCK, &ttou, &mut old);
+        let _ = tcsetpgrp(tty, group);
+        libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+    }
+}
+
 /// The terminal handed to the editor's group, taken back for the host's on
 /// drop. Only made while the host's group has the terminal.
 #[cfg(unix)]
@@ -135,8 +155,14 @@ impl<'a> Handover<'a> {
             return None;
         }
         // Also set from here, as the child may not have joined it yet.
-        let _ = setpgid(Some(group), Some(group));
-        let _ = tcsetpgrp(mode.tty(), group);
+        // Block `SIGTTOU` around `tcsetpgrp` as well: if `take_the_terminal`
+        // already moved the terminal to `group` (before or after `tcgetpgrp`
+        // above), the host is in the background and an unblocked `tcsetpgrp`
+        // stops any host with default `SIGTTOU` handling.
+        if foreground != group {
+            let _ = setpgid(Some(group), Some(group));
+            set_foreground_group(mode.tty(), group);
+        }
         Some(Self { mode, host })
     }
 }
@@ -146,19 +172,7 @@ impl Drop for Handover<'_> {
     fn drop(&mut self) {
         // The host's group is in the background here, and changing the
         // terminal from there raises `SIGTTOU`, which stops it unless blocked.
-        //
-        // SAFETY: the signal sets are initialized by `sigemptyset` and
-        // `pthread_sigmask` before use, and only this thread's mask changes,
-        // put back as it was below.
-        unsafe {
-            let mut ttou = std::mem::zeroed();
-            libc::sigemptyset(&mut ttou);
-            libc::sigaddset(&mut ttou, libc::SIGTTOU);
-            let mut old = std::mem::zeroed();
-            libc::pthread_sigmask(libc::SIG_BLOCK, &ttou, &mut old);
-            let _ = tcsetpgrp(self.mode.tty(), self.host);
-            libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
-        }
+        set_foreground_group(self.mode.tty(), self.host);
     }
 }
 
@@ -184,6 +198,182 @@ mod tests {
     #[test]
     fn a_stopped_editor_carries_on() {
         run_script("kill -STOP $$; exit 3").unwrap();
+    }
+
+    /// Running the editor from a foreground host with default `SIGTTOU` handling
+    /// must not stop the host when `take_the_terminal` hands the terminal to the
+    /// child before `Handover::to` runs.
+    #[test]
+    fn handover_does_not_stop_host_with_default_sigttou() {
+        const ROLE_ENV: &str = "REEDLINE_EDITOR_JOB_PTY_ROLE";
+        const TEST_NAME: &str =
+            "terminal_extensions::editor_job::tests::handover_does_not_stop_host_with_default_sigttou";
+
+        use std::os::unix::process::CommandExt;
+        use std::time::Instant;
+
+        match std::env::var(ROLE_ENV).ok().as_deref() {
+            // Process B: foreground host in a non-orphaned process group (session
+            // leader is Process A in the same session, mirroring a real shell).
+            Some("host") => {
+                // SAFETY: `signal` with `SIG_DFL` is standard POSIX.
+                unsafe {
+                    libc::signal(libc::SIGTTOU, libc::SIG_DFL);
+                }
+                let stdin = std::io::stdin();
+                let host = getpgrp();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while tcgetpgrp(&stdin).ok() != Some(host) {
+                    assert!(
+                        Instant::now() < deadline,
+                        "host never received foreground pty"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
+
+                // 1. Deterministically exercise the race where `take_the_terminal`
+                // moves the foreground terminal to the editor BEFORE `Handover::to`.
+                let mode = TtyModeGuard::save().expect("host has controlling pty");
+                let mut sleeper = Command::new("sh");
+                sleeper.args(["-c", "sleep 5"]);
+                prepare(&mut sleeper);
+                let mut child = sleeper.spawn().unwrap();
+                let group = Pid::from_child(&child);
+                let wait_fg = Instant::now() + Duration::from_secs(5);
+                while tcgetpgrp(mode.tty()).ok() != Some(group) {
+                    assert!(
+                        Instant::now() < wait_fg,
+                        "editor pre_exec never took foreground pty"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
+                {
+                    let handover = Handover::to(&mode, group);
+                    assert!(handover.is_some(), "Handover::to must succeed");
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                assert_eq!(
+                    tcgetpgrp(&stdin).expect("host regains controlling pty"),
+                    host
+                );
+
+                // 2. End-to-end `run` with a stopped editor on the foreground PTY.
+                let mut editor = Command::new("sh");
+                editor.args(["-c", "kill -STOP $$; exit 0"]);
+                prepare(&mut editor);
+                run(&mut editor).unwrap();
+                assert_eq!(
+                    tcgetpgrp(&stdin).expect("host regains controlling pty after run"),
+                    host
+                );
+                return;
+            }
+            // Process A: session leader owning the PTY; spawns Process B in its own
+            // process group so B is NOT orphaned and receives real `SIGTTOU`.
+            Some("session") => {
+                let stdin = std::io::stdin();
+                let mut host_cmd = Command::new(std::env::current_exe().unwrap());
+                host_cmd
+                    .args(["--exact", TEST_NAME, "--nocapture"])
+                    .env(ROLE_ENV, "host")
+                    .process_group(0);
+                // Reaped via `waitpid` below so `WaitOptions::UNTRACED` catches stops.
+                #[allow(clippy::zombie_processes)]
+                let mut host = host_cmd.spawn().unwrap();
+                let host_pgid = Pid::from_child(&host);
+                let _ = setpgid(Some(host_pgid), Some(host_pgid));
+                let _ = tcsetpgrp(&stdin, host_pgid);
+
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    match waitpid(Some(host_pgid), WaitOptions::UNTRACED | WaitOptions::NOHANG) {
+                        Ok(Some((_, status))) if status.stopped() => {
+                            let sig = status.stopping_signal();
+                            let _ = host.kill();
+                            let _ = waitpid(Some(host_pgid), WaitOptions::empty());
+                            panic!("host stopped by {sig:?} during terminal handover");
+                        }
+                        Ok(Some((_, status))) => {
+                            assert!(
+                                status.exited() && status.exit_status() == Some(0),
+                                "host process failed: {status:?}"
+                            );
+                            return;
+                        }
+                        Ok(None) => {
+                            if Instant::now() >= deadline {
+                                let _ = host.kill();
+                                let _ = waitpid(Some(host_pgid), WaitOptions::empty());
+                                panic!("host process timed out during handover");
+                            }
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(Errno::INTR) => {}
+                        Err(err) => panic!("waitpid failed: {err}"),
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
+        use std::{fs::File, io::Read};
+
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let slave_name = ptsname(&master, Vec::new()).unwrap();
+
+        let mut master_reader = File::from(master);
+        let drain = thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            let mut captured = Vec::new();
+            while let Ok(n) = master_reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                captured.extend_from_slice(&buf[..n]);
+            }
+            captured
+        });
+
+        let mut session_cmd = Command::new(std::env::current_exe().unwrap());
+        session_cmd
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(ROLE_ENV, "session");
+
+        // SAFETY: only async-signal-safe libc calls run inside `pre_exec`.
+        unsafe {
+            session_cmd.pre_exec(move || {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                let fd = libc::open(slave_name.as_ptr(), libc::O_RDWR);
+                if fd == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                let _ = libc::ioctl(fd, libc::TIOCSCTTY as _, 0);
+                for target in [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+                    if libc::dup2(fd, target) == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                if fd > libc::STDERR_FILENO {
+                    libc::close(fd);
+                }
+                Ok(())
+            });
+        }
+
+        let mut session = session_cmd.spawn().unwrap();
+        let status = session.wait().unwrap();
+        let out = drain.join().unwrap_or_default();
+        assert!(
+            status.success(),
+            "pty session failed ({status:?}); output:\n{}",
+            String::from_utf8_lossy(&out)
+        );
     }
 
     /// neovim stops its whole process group, which must not be the host's.

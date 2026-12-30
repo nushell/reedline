@@ -68,9 +68,9 @@ pub struct DescriptionMenu {
     /// Menu cached values
     values: Suggestions,
     /// column position of the cursor. Starts from 0
-    col_pos: u16,
+    col_pos: usize,
     /// row position in the menu. Starts from 0
-    row_pos: u16,
+    row_pos: usize,
     /// Event sent to the menu
     event: Option<MenuEvent>,
     /// String collected after the menu is activated
@@ -168,7 +168,7 @@ impl DescriptionMenu {
         }
 
         let position = new_row * self.get_cols() + new_col;
-        if position >= self.get_values().len() as u16 {
+        if position >= self.get_values().len() {
             self.reset_position();
         } else {
             self.col_pos = new_col;
@@ -192,8 +192,8 @@ impl DescriptionMenu {
         };
 
         let position = new_row * self.get_cols() + new_col;
-        if position >= self.get_values().len() as u16 {
-            self.col_pos = (self.get_values().len() as u16 % self.get_cols()).saturating_sub(1);
+        if position >= self.get_values().len() {
+            self.col_pos = (self.get_values().len() % self.get_cols()).saturating_sub(1);
             self.row_pos = self.get_rows().saturating_sub(1);
         } else {
             self.col_pos = new_col;
@@ -203,25 +203,22 @@ impl DescriptionMenu {
 
     /// Move menu cursor one page down, stopping at the last row of the column
     fn move_next_page(&mut self) {
-        let values = self.get_values().len() as u16;
+        let values = self.get_values().len();
         let last_row = values.saturating_sub(self.col_pos + 1) / self.get_cols();
         self.row_pos = self
             .row_pos
-            .saturating_add(self.default_details.selection_rows.max(1))
+            .saturating_add(self.selection_rows().max(1))
             .min(last_row);
     }
 
     /// Move menu cursor one page up, stopping at the first row
     fn move_previous_page(&mut self) {
-        self.row_pos = self
-            .row_pos
-            .saturating_sub(self.default_details.selection_rows.max(1));
+        self.row_pos = self.row_pos.saturating_sub(self.selection_rows().max(1));
     }
 
     /// Menu index based on column and row position
     fn index(&self) -> usize {
-        let index = self.row_pos * self.get_cols() + self.col_pos;
-        index as usize
+        self.row_pos * self.get_cols() + self.col_pos
     }
 
     /// Get selected value from the menu
@@ -229,9 +226,14 @@ impl DescriptionMenu {
         self.get_values().get(self.index()).cloned()
     }
 
+    /// Rows of values shown at once
+    fn selection_rows(&self) -> usize {
+        self.default_details.selection_rows.into()
+    }
+
     /// Calculates how many rows the Menu will use
-    fn get_rows(&self) -> u16 {
-        let values = self.get_values().len() as u16;
+    fn get_rows(&self) -> usize {
+        let values = self.get_values().len();
 
         if values == 0 {
             // When the values are empty the no_records_msg is shown, taking 1 line
@@ -266,12 +268,12 @@ impl DescriptionMenu {
     }
 
     /// Returns working details columns
-    fn get_cols(&self) -> u16 {
-        self.working_details.columns.max(1)
+    fn get_cols(&self) -> usize {
+        self.working_details.columns.max(1).into()
     }
 
     /// End of line for menu
-    fn end_of_line(&self, column: u16, index: usize) -> &str {
+    fn end_of_line(&self, column: usize, index: usize) -> &str {
         let is_last = index == self.values.len().saturating_sub(1);
         if column == self.get_cols().saturating_sub(1) || is_last {
             "\n"
@@ -295,7 +297,7 @@ impl DescriptionMenu {
         &self,
         suggestion: &Suggestion,
         index: usize,
-        column: u16,
+        column: usize,
         empty_space: usize,
         use_ansi_coloring: bool,
     ) -> String {
@@ -591,7 +593,12 @@ impl Menu for DescriptionMenu {
         let max_width = self
             .get_values()
             .iter()
-            .map(|suggestion| suggestion.display_value().len() + self.default_details.col_padding)
+            .map(|suggestion| {
+                suggestion
+                    .display_value()
+                    .len()
+                    .saturating_add(self.default_details.col_padding)
+            })
             .max()
             .unwrap_or(0);
 
@@ -607,8 +614,10 @@ impl Menu for DescriptionMenu {
 
         // Adjusting the working width of the column based the max line width found
         // in the menu values. Floored: both can be 0 on a 0-width
-        // terminal, and `possible_cols` divides by this.
-        self.working_details.col_width = max_width.max(default_width).max(1);
+        // terminal, and `possible_cols` divides by this. Capped: it is cast to
+        // `u16` there, and `format!` panics on a wider padding.
+        self.working_details.col_width =
+            max_width.max(default_width).clamp(1, usize::from(u16::MAX));
 
         // The working columns is adjusted based on possible number of columns
         // that could be fitted in the screen with the calculated column width
@@ -626,7 +635,7 @@ impl Menu for DescriptionMenu {
         } else {
             self.working_details.description_rows = painter
                 .remaining_lines()
-                .saturating_sub(self.default_details.selection_rows + 1)
+                .saturating_sub(self.default_details.selection_rows.saturating_add(1))
                 as usize;
 
             self.show_examples = false;
@@ -645,7 +654,7 @@ impl Menu for DescriptionMenu {
 
     /// Minimum rows that should be displayed by the menu
     fn min_rows(&self) -> u16 {
-        self.get_rows().min(self.min_rows)
+        self.get_rows().min(self.min_rows.into()) as u16
     }
 
     fn results_are_provisional(&self) -> bool {
@@ -672,15 +681,16 @@ impl Menu for DescriptionMenu {
             return None;
         }
 
-        let columns = self.get_cols() as usize;
-        let rows = self.default_details.selection_rows;
+        let columns = self.get_cols();
+        let rows = self.selection_rows();
+        let menu_row = usize::from(menu_row);
         let menu_column = column as usize / self.get_width();
         if menu_column >= columns || menu_row >= rows {
             return None;
         }
 
         let skip_row = (self.row_pos + 1).saturating_sub(rows);
-        let index = (skip_row + menu_row) as usize * columns + menu_column;
+        let index = (skip_row + menu_row) * columns + menu_column;
         if index >= self.get_values().len() {
             return None;
         }
@@ -694,8 +704,8 @@ impl Menu for DescriptionMenu {
         }
 
         let columns = self.get_cols();
-        self.row_pos = (index as u16) / columns;
-        self.col_pos = (index as u16) % columns;
+        self.row_pos = index / columns;
+        self.col_pos = index % columns;
         self.skipped_rows = 0;
         self.update_examples();
     }
@@ -706,10 +716,11 @@ impl Menu for DescriptionMenu {
             .iter()
             .fold(0, |acc, example| example.lines().count() + acc);
 
-        self.default_details.selection_rows
-            + self.default_details.description_rows as u16
-            + example_lines as u16
-            + 3
+        self.selection_rows()
+            .saturating_add(self.default_details.description_rows)
+            .saturating_add(example_lines)
+            .saturating_add(3)
+            .min(u16::MAX.into()) as u16
     }
 
     fn menu_string(&self, _available_lines: u16, use_ansi_coloring: bool) -> String {
@@ -718,10 +729,10 @@ impl Menu for DescriptionMenu {
         } else {
             // The skip values represent the number of lines that should be skipped
             // while printing the menu
-            let available_lines = self.default_details.selection_rows;
+            let available_lines = self.selection_rows();
             let skip_values = if self.row_pos >= available_lines {
                 let skip_lines = self.row_pos.saturating_sub(available_lines) + 1;
-                (skip_lines * self.get_cols()) as usize
+                skip_lines * self.get_cols()
             } else {
                 0
             };
@@ -729,7 +740,7 @@ impl Menu for DescriptionMenu {
             // It seems that crossterm prefers to have a complete string ready to be printed
             // rather than looping through the values and printing multiple things
             // This reduces the flickering when printing the menu
-            let available_values = (available_lines * self.get_cols()) as usize;
+            let available_values = available_lines * self.get_cols();
             let selection_values: String = self
                 .get_values()
                 .iter()
@@ -739,7 +750,7 @@ impl Menu for DescriptionMenu {
                 .map(|(index, suggestion)| {
                     // Correcting the enumerate index based on the number of skipped values
                     let index = index + skip_values;
-                    let column = index as u16 % self.get_cols();
+                    let column = index % self.get_cols();
                     let empty_space = self
                         .get_width()
                         .saturating_sub(suggestion.display_value().len());
@@ -848,9 +859,9 @@ mod tests {
     #[case::full_last_column(3, 0, [3, 3, 3, 3], [0, 0, 0, 0])]
     fn page_moves_stop_at_first_and_last_row(
         #[case] columns: u16,
-        #[case] col_pos: u16,
-        #[case] down: [u16; 4],
-        #[case] up: [u16; 4],
+        #[case] col_pos: usize,
+        #[case] down: [usize; 4],
+        #[case] up: [usize; 4],
     ) {
         let mut completer = FakeCompleter {
             completions: (0..10).map(|v| v.to_string()).collect(),

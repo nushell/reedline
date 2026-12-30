@@ -343,7 +343,7 @@ fn cut_to_width(value: &str, width: usize) -> String {
 // Menu functionality
 impl IdeMenu {
     fn move_next(&mut self) {
-        if self.selected < (self.completions.suggestions().len() as u16).saturating_sub(1) {
+        if self.selected < self.last_index() {
             self.selected += 1;
         } else {
             self.selected = 0;
@@ -354,13 +354,13 @@ impl IdeMenu {
         if self.selected > 0 {
             self.selected -= 1;
         } else {
-            self.selected = self.completions.suggestions().len().saturating_sub(1) as u16;
+            self.selected = self.last_index();
         }
     }
 
     /// Move the selection one page down, stopping at the last suggestion
     fn move_next_page(&mut self) {
-        let last = (self.completions.suggestions().len() as u16).saturating_sub(1);
+        let last = self.last_index();
         self.selected = self
             .selected
             .saturating_add(self.working_details.visible_items.max(1))
@@ -372,6 +372,13 @@ impl IdeMenu {
         self.selected = self
             .selected
             .saturating_sub(self.working_details.visible_items.max(1));
+    }
+
+    /// The last index `selected` can hold, short of the last suggestion when
+    /// there are more than `u16` counts
+    fn last_index(&self) -> u16 {
+        let last = self.completions.suggestions().len().saturating_sub(1);
+        last.min(u16::MAX.into()) as u16
     }
 
     fn index(&self) -> usize {
@@ -393,7 +400,7 @@ impl IdeMenu {
 
     /// Calculates how many rows the Menu will try to use (if available)
     fn get_rows(&self) -> u16 {
-        let mut values = self.get_values().len() as u16;
+        let mut values = self.get_values().len().min(u16::MAX.into()) as u16;
 
         if values == 0 {
             // While a background completion is still in flight there is nothing to
@@ -404,7 +411,7 @@ impl IdeMenu {
 
         if self.default_details.border.is_some() {
             // top and bottom border take 1 line each
-            values += 2;
+            values = values.saturating_add(2);
         }
 
         let description_height = self
@@ -727,21 +734,27 @@ impl IdeMenu {
         );
 
         self.working_details.menu_width = completion_width
-            + self.working_details.description_offset
-            + self.working_details.description_width;
+            .saturating_add(self.working_details.description_offset)
+            .saturating_add(self.working_details.description_width);
 
         let visible_items = available_lines.saturating_sub(border_width);
         self.working_details.visible_items = visible_items;
         self.skip_values = scroll_offset(self.selected, self.skip_values, visible_items);
     }
 
+    /// Width of the longest suggestion, as wide as the layout can count
+    fn longest_suggestion(&self) -> u16 {
+        self.completions.longest_suggestion.min(u16::MAX.into()) as u16
+    }
+
     fn calculate_completion_width(&self, border_width: u16) -> u16 {
         const PADDING_SIDES: u16 = 2;
         const ELLIPSIS_WIDTH: u16 = 3;
 
-        let desired_width = (self.completions.longest_suggestion.min(u16::MAX as usize) as u16)
-            + (PADDING_SIDES * self.default_details.padding)
-            + border_width;
+        let desired_width = self
+            .longest_suggestion()
+            .saturating_add(PADDING_SIDES.saturating_mul(self.default_details.padding))
+            .saturating_add(border_width);
 
         // Big enough to show "..."
         let minimum_required = self
@@ -768,7 +781,7 @@ impl IdeMenu {
             .saturating_sub(border_width / HALF_DIVISOR);
 
         // Columns at which completion box begins
-        let mut start_pos = (base as i16 + self.default_details.cursor_offset).max(0) as u16;
+        let mut start_pos = base.saturating_add_signed(self.default_details.cursor_offset);
 
         if self.default_details.correct_cursor_pos {
             let base_string_width = self.completions.shortest_base_string.width();
@@ -799,7 +812,8 @@ impl IdeMenu {
             // Horizontal space on the left and right (not including description)
             let requested_offset = self.default_details.description_offset;
             let usable_left = start_pos.saturating_sub(requested_offset);
-            let usable_right = terminal_width.saturating_sub(end_pos + requested_offset);
+            let usable_right =
+                terminal_width.saturating_sub(end_pos.saturating_add(requested_offset));
 
             let place_on_right = match self.default_details.description_mode {
                 DescriptionMode::Left => false,
@@ -826,9 +840,9 @@ impl IdeMenu {
                 .0;
 
             let max_allowed_offset =
-                terminal_width.saturating_sub(completion_width + description_width);
+                terminal_width.saturating_sub(completion_width.saturating_add(description_width));
             let final_offset = requested_offset.min(max_allowed_offset);
-            let total_footprint = description_width + final_offset;
+            let total_footprint = description_width.saturating_add(final_offset);
 
             self.working_details.description_width = description_width;
             self.working_details.description_offset = final_offset;
@@ -842,7 +856,7 @@ impl IdeMenu {
 
             self.working_details.space_left = start_pos.saturating_sub(left_offset as u16);
             self.working_details.space_right =
-                terminal_width.saturating_sub(end_pos + right_offset as u16);
+                terminal_width.saturating_sub(end_pos.saturating_add(right_offset as u16));
         } else {
             self.working_details.description_width = EMPTY_DIMENSION;
             self.working_details.description_offset = EMPTY_DIMENSION;
@@ -988,12 +1002,18 @@ impl Menu for IdeMenu {
         let description_left = if details.description_is_right {
             0
         } else {
-            details.description_width + details.description_offset
+            details
+                .description_width
+                .saturating_add(details.description_offset)
         };
         let shift = self.marker_shifted_box.load(Ordering::Relaxed) as u16;
-        let menu_left = details.space_left + description_left + shift;
-        let menu_right = menu_left + self.working_details.completion_width;
-        if column < menu_left + border || column + border >= menu_right {
+        let menu_left = details
+            .space_left
+            .saturating_add(description_left)
+            .saturating_add(shift);
+        let menu_right = menu_left.saturating_add(details.completion_width);
+        if column < menu_left.saturating_add(border) || column.saturating_add(border) >= menu_right
+        {
             return None;
         }
 
@@ -1004,7 +1024,7 @@ impl Menu for IdeMenu {
             return None;
         }
 
-        let index = (self.skip_values + menu_row) as usize;
+        let index = usize::from(self.skip_values) + usize::from(menu_row);
         if index >= self.get_values().len() {
             return None;
         }
@@ -1062,9 +1082,11 @@ impl Menu for IdeMenu {
 
             let available_values = available_lines.saturating_sub(border_width) as usize;
 
-            let max_padding = self.working_details.completion_width.saturating_sub(
-                self.completions.longest_suggestion.min(u16::MAX as usize) as u16 + border_width,
-            ) / 2;
+            let max_padding = self
+                .working_details
+                .completion_width
+                .saturating_sub(self.longest_suggestion().saturating_add(border_width))
+                / 2;
 
             let corrected_padding = self.default_details.padding.min(max_padding) as usize;
 
@@ -1169,9 +1191,8 @@ impl Menu for IdeMenu {
                         (None, Some(desc)) => strings.push(format!(
                             "{}{}",
                             " ".repeat(
-                                (self.working_details.completion_width
-                                    + self.working_details.description_offset)
-                                    as usize
+                                usize::from(self.working_details.completion_width)
+                                    + usize::from(self.working_details.description_offset)
                                     + shift
                             ) + distance_left,
                             desc,
