@@ -36,13 +36,21 @@ use std::{io, time::Duration};
 
 use crossterm::event::{self, Event};
 
-/// [`crossterm::event::poll`], but fails instead of spinning on a dead tty
+/// [`crossterm::event::poll`], but fails instead of spinning on a dead tty,
+/// and on Windows turns virtual terminal input off again when no event came
 pub(crate) fn poll(timeout: Duration) -> io::Result<bool> {
     #[cfg(unix)]
     if let Some(watch) = unix::watch() {
         return watch.poll(timeout);
     }
-    event::poll(timeout)
+    let ready = event::poll(timeout);
+    // Awake anyway, so the next key need not be the one that finds it on. With
+    // an event waiting this is left to `read`.
+    #[cfg(windows)]
+    if matches!(ready, Ok(false)) {
+        super::raw_mode::clear_virtual_terminal_input();
+    }
+    ready
 }
 
 /// [`crossterm::event::read`], but fails instead of spinning on a dead tty,

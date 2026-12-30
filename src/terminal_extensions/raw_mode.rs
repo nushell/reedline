@@ -17,7 +17,7 @@
 //! that console. crossterm's raw mode leaves the flag alone, yet its event
 //! reader expects key events, not VT sequences, so entering raw mode clears
 //! it. A program can also set it while the editor already waits, so
-//! `input::read` clears it again after each event.
+//! `input` clears it again after each event and each poll without one.
 
 use std::io;
 
