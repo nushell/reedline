@@ -359,13 +359,15 @@ fn no_answer() -> std::io::Error {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct PainterSuspendedState {
     previous_prompt_rows_range: RangeInclusive<u16>,
-    /// Whether the prompt reached the last row of the screen it was captured on.
+    /// Whether the prompt reached the last row of the screen it was captured on,
+    /// or may have, since its row was not known.
     /// Recorded here rather than tested at re-use, since by then the screen may have
     /// been resized by whatever ran in between.
     was_flush_at_bottom: bool,
     /// The cell the cursor sat on when the painter was suspended, `None` when the
-    /// terminal could not be queried. An in-place return lands on exactly this
-    /// cell again; a program that scrolled the screen does not.
+    /// terminal could not be queried or when the cell was column 0 of the last row.
+    /// An in-place return lands on exactly this cell again; a program that scrolled
+    /// the screen does not.
     cursor: Option<(u16, u16)>,
 }
 
@@ -378,8 +380,9 @@ impl PainterSuspendedState {
     /// nushell/reedline#1130: a program that scrolled the terminal also returns
     /// inside the stored range. The recorded `cursor` tells the two apart, and
     /// nushell/reedline#1196 is what happens when it is not consulted. A cursor
-    /// that could not be recorded counts as moved: without a measurement there
-    /// is no ground to claim the screen is untouched.
+    /// that was not recorded counts as moved: without a measurement, or on the
+    /// cell where scrolled output ends too, there is no ground to claim the
+    /// screen is untouched.
     fn can_reuse_prompt_at(&self, (column, row): (u16, u16)) -> bool {
         let inside_range = self.previous_prompt_rows_range.contains(&row);
         let cursor_unmoved = Some((column, row)) == self.cursor;
@@ -407,10 +410,15 @@ enum PromptRowSelector {
 /// which keeps terminal I/O testable.
 fn cursor_position_for_term(stdout: &W, is_term_dumb: bool) -> Result<Option<(u16, u16)>> {
     if is_term_dumb {
-        Ok(None)
-    } else {
-        stdout.cursor_position().map(Some)
+        return Ok(None);
     }
+    let (column, row) = stdout.cursor_position()?;
+    // crossterm takes one off each number of the reply unchecked, so a
+    // terminal that answers `0` arrives as `u16::MAX`: no cell to draw from.
+    if column == u16::MAX || row == u16::MAX {
+        return Err(std::io::Error::other("a cursor position off any screen"));
+    }
+    Ok(Some((column, row)))
 }
 
 /// The lines an external message prints as. A newline ends a line rather
@@ -1043,33 +1051,29 @@ impl Painter {
     /// Returns the state necessary before suspending the painter (to run a host command event).
     ///
     /// This state will be used to re-initialize the painter to re-use last prompt if possible.
-    pub(crate) fn state_before_suspension(&self) -> PainterSuspendedState {
+    pub(crate) fn state_before_suspension(&mut self) -> PainterSuspendedState {
         // One DSR round-trip per suspension is cheap next to whatever the host
         // is about to run, and it turns "might have scrolled" into a fact.
-        let cursor = cursor_position_for_term(&self.stdout, self.term_is_dumb)
-            .ok()
-            .flatten();
+        let cursor = self.measure_cursor_position().ok().flatten();
         // A prompt whose row was never asked for is that many rows above
-        // the cursor just read.
-        let start_row = match (self.prompt_start_row.rows_below_start(), cursor) {
-            (Some(below), Some((_, row))) => row.saturating_sub(below),
-            _ => self.prompt_start_row.last_known_row(),
+        // the cursor just read. Without one its row stays unknown.
+        let (start_row, row_unknown) = match (self.prompt_start_row.rows_below_start(), cursor) {
+            (Some(below), Some((_, row))) => (row.saturating_sub(below), false),
+            (below, _) => (self.prompt_start_row.last_known_row(), below.is_some()),
         };
         let final_row = start_row.saturating_add(self.last_required_lines);
+        let last_row = self.screen_height().saturating_sub(1);
         PainterSuspendedState {
             previous_prompt_rows_range: start_row..=final_row,
             // `final_row` can overshoot the last visible row for a prompt at the very
             // bottom, so this is `>=` rather than an equality.
-            was_flush_at_bottom: final_row >= self.screen_height().saturating_sub(1),
-            // One DSR round-trip per suspension is cheap next to whatever the host
-            // is about to run, and it turns "might have scrolled" into a fact.
-            cursor: if self.query_strikes.should_ask() {
-                cursor_position_for_term(&self.stdout, self.term_is_dumb)
-                    .ok()
-                    .flatten()
-            } else {
-                None
-            },
+            //
+            // A prompt on an unknown row may be there too. With no cursor recorded
+            // that rules out drawing it where it was, which nobody knows.
+            was_flush_at_bottom: row_unknown || final_row >= last_row,
+            // Output that scrolled the screen ends on column 0 of the last row
+            // too, so finding the cursor there again proves nothing.
+            cursor: cursor.filter(|&(column, row)| (column, row) != (0, last_row)),
         }
     }
 
@@ -1734,7 +1738,8 @@ impl Painter {
     fn queue_universal_scroll(&mut self, num: u16) -> Result<()> {
         // If cursor is not near end of screen printing new will not scroll terminal.
         // Move it to the last line to ensure that every newline results in scroll
-        self.stdout.queue(MoveTo(0, self.screen_height() - 1))?;
+        self.stdout
+            .queue(MoveTo(0, self.screen_height().saturating_sub(1)))?;
         for _ in 0..num {
             self.stdout.queue(Print("\n"))?;
         }
@@ -1832,6 +1837,8 @@ impl Painter {
 
 mod frame;
 pub(crate) use frame::FrameClick;
+#[cfg(test)]
+mod random_tests;
 #[cfg(test)]
 mod screen_tests;
 

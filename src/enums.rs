@@ -887,7 +887,10 @@ pub enum EditCommand {
 
     /// Run the wrapped edit command `count` times as one cut (a vi count).
     ///
-    /// The text the runs cut is gathered into a single cut buffer entry, in
+    /// A command with a [`MotionTarget`] runs once instead, over `count` steps
+    /// of its motion, and so do [`CutChar`](EditCommand::CutChar) and
+    /// [`CutCharLeft`](EditCommand::CutCharLeft). Any other command runs
+    /// `count` times: the text the runs cut is gathered into a single cut buffer entry, in
     /// the order it had in the line, where the same commands run one by one
     /// leave only the last piece. A command that copies keeps its last copy,
     /// and a paste reads the same cut buffer on every run.
@@ -929,6 +932,20 @@ pub enum EditCommand {
 }
 
 impl EditCommand {
+    /// Whether [`Repeat`](EditCommand::Repeat) hands its count to the command,
+    /// which then runs once.
+    pub(crate) fn takes_count(&self) -> bool {
+        matches!(
+            self,
+            EditCommand::Cut { .. }
+                | EditCommand::Copy { .. }
+                | EditCommand::Change { .. }
+                | EditCommand::Erase(_)
+                | EditCommand::CutChar
+                | EditCommand::CutCharLeft
+        )
+    }
+
     /// Whether the command pastes from the cut buffer.
     ///
     /// [`OnSystemClipboard`](EditCommand::OnSystemClipboard) hands these the

@@ -7,7 +7,7 @@ use crate::core_editor::graphemes::{
     ensure_grapheme_boundary_prev, next_grapheme_boundary, prev_grapheme_boundary,
 };
 use crate::core_editor::resolve::resolve_selection;
-use crate::core_editor::{commit, line, operator_span, resolve_motion, RestPolicy};
+use crate::core_editor::{commit, line, operator_span, recohere, resolve_motion, RestPolicy};
 use crate::enums::{
     EditType, TextObject, TextObjectBracket, TextObjectQuote, TextObjectScope, TextObjectType,
     UndoBehavior,
@@ -18,12 +18,23 @@ use crate::{Direction, Granularity, MotionTarget, WordEdge, WordKind};
 use std::cmp::{max, min};
 use std::ops::{DerefMut, Range};
 
-/// The most copies one counted paste places.
+/// The most copies one counted paste places, and the most runs of a repeat.
 ///
 /// The edit modes cap a typed count at the same value. A host can build the
 /// command with any count though, and `str::repeat` panics once the length
 /// overflows.
-const MAX_PASTE_COUNT: usize = u16::MAX as usize;
+const MAX_COUNT: usize = u16::MAX as usize;
+
+/// The most bytes the copies of one counted paste may add up to. A paste
+/// selects what it placed, so copying and pasting that again multiplies, and
+/// the painter takes many times the memory of the text to lay it out.
+const MAX_PASTED: usize = 4 << 20;
+
+/// `count` copies of `content`, or as many as the limits leave.
+fn copies(content: &str, count: usize) -> String {
+    let fitting = (MAX_PASTED / content.len().max(1)).max(1);
+    content.repeat(count.min(MAX_COUNT).min(fitting))
+}
 
 /// The brackets, then the quotes. `AnyPair` searches all of them.
 const ANY_PAIRS: &[(char, char)] = &[
@@ -136,7 +147,12 @@ impl Editor {
         if let EditCommand::Repeat { count, command } = command {
             return self.repeat(*count, command);
         }
+        self.run_counted(command, 1)
+    }
 
+    /// Run `command`, once. `count` reaches only the commands that
+    /// [take one](EditCommand::takes_count).
+    fn run_counted(&mut self, command: &EditCommand, count: usize) -> EditCommandStatus {
         let initial_cursor = self.line_buffer.cursor();
         let mut status = EditCommandStatus::Applied;
 
@@ -226,12 +242,13 @@ impl Editor {
                 SelectionExtent::Span => {
                     let geom = self.caret_geometry();
                     let origin = self.insertion_point();
-                    let selection = resolve_selection(self.get_buffer(), origin, *t, geom);
+                    let buf = self.get_buffer();
+                    // A `Position` target can be inside a char.
+                    let selection = recohere(buf, resolve_selection(buf, origin, *t, geom));
                     let selection =
                         if self.edit_mode.rest_policy().is_block() || selection.is_empty() {
                             selection
                         } else {
-                            let buf = self.get_buffer();
                             if selection.head() >= selection.anchor() {
                                 selection.move_head(prev_grapheme_boundary(buf, selection.head()))
                             } else {
@@ -258,47 +275,17 @@ impl Editor {
             EditCommand::Cut {
                 target,
                 granularity,
-            } => {
-                let sel = operator_span(
-                    self.get_buffer(),
-                    self.insertion_point(),
-                    *target,
-                    self.caret_geometry(),
-                );
-                self.operate(sel, OperatorVerb::Cut, *granularity);
-            }
+            } => self.operate_to(*target, count, OperatorVerb::Cut, *granularity),
             EditCommand::Copy {
                 target,
                 granularity,
-            } => {
-                let sel = operator_span(
-                    self.get_buffer(),
-                    self.insertion_point(),
-                    *target,
-                    self.caret_geometry(),
-                );
-                self.operate(sel, OperatorVerb::Copy, *granularity);
-            }
+            } => self.operate_to(*target, count, OperatorVerb::Copy, *granularity),
             EditCommand::Change {
                 target,
                 granularity,
-            } => {
-                let sel = operator_span(
-                    self.get_buffer(),
-                    self.insertion_point(),
-                    *target,
-                    self.caret_geometry(),
-                );
-                self.operate(sel, OperatorVerb::Change, *granularity);
-            }
+            } => self.operate_to(*target, count, OperatorVerb::Change, *granularity),
             EditCommand::Erase(t) => {
-                let sel = operator_span(
-                    self.get_buffer(),
-                    self.insertion_point(),
-                    *t,
-                    self.caret_geometry(),
-                );
-                self.operate(sel, OperatorVerb::Erase, Granularity::CharWise);
+                self.operate_to(*t, count, OperatorVerb::Erase, Granularity::CharWise)
             }
             EditCommand::InsertChar(c) => self.insert_char(*c),
             EditCommand::Complete => {}
@@ -312,8 +299,8 @@ impl Editor {
             EditCommand::Backspace => self.backspace(),
             EditCommand::BackspacePair { open, close } => self.backspace_pair(*open, *close),
             EditCommand::Delete => self.delete(),
-            EditCommand::CutChar => self.cut_char(),
-            EditCommand::CutCharLeft => self.cut_char_left(),
+            EditCommand::CutChar => self.cut_char(count),
+            EditCommand::CutCharLeft => self.cut_char_left(count),
             EditCommand::BackspaceWord => self.line_buffer.delete_word_left(),
             EditCommand::DeleteWord => {
                 self.clear_selection();
@@ -783,7 +770,11 @@ impl Editor {
     /// every `Move`, and every `Extend` under that extent, funnels here after
     /// its target is resolved via [`resolve_motion`]. [`SelectionExtent::Span`]
     /// extension goes around it through [`Cursor::extend_span`].
+    ///
+    /// `MoveToPosition` brings any offset a host sends, so a `target` past the
+    /// text or inside a char is moved back to the next valid one.
     fn move_head_to(&mut self, target: usize, select: bool) {
+        let target = self.line_buffer.get_buffer().floor_char_boundary(target);
         let next = self.line_buffer.cursor().put_cursor(
             self.line_buffer.get_buffer(),
             target,
@@ -828,13 +819,25 @@ impl Editor {
     /// already encodes inclusivity, so the consumed range matches the old
     /// hand-built `insertion_point..*_index` ranges.
     fn apply_operator(&mut self, target: MotionTarget, verb: OperatorVerb) {
+        self.operate_to(target, 1, verb, Granularity::CharWise);
+    }
+
+    /// Run an operator once, over all `count` steps of `target`.
+    fn operate_to(
+        &mut self,
+        target: MotionTarget,
+        count: usize,
+        verb: OperatorVerb,
+        granularity: Granularity,
+    ) {
         let sel = operator_span(
             self.get_buffer(),
             self.insertion_point(),
             target,
+            count,
             self.caret_geometry(),
         );
-        self.operate(sel, verb, Granularity::CharWise);
+        self.operate(sel, verb, granularity);
     }
 
     pub(crate) fn move_line_up(&mut self, select: bool) {
@@ -1079,7 +1082,7 @@ impl Editor {
                 &self.line_buffer.get_buffer()[..end_offset],
                 Granularity::LineWise,
             );
-            self.line_buffer.clear_range(..end_offset);
+            self.line_buffer.clear_range(0..end_offset);
             self.line_buffer.move_to_start();
         }
     }
@@ -1160,7 +1163,7 @@ impl Editor {
     fn kill_line(&mut self) {
         self.clear_selection();
         if self.line_buffer.insertion_point() == self.line_buffer.find_current_line_end() {
-            self.cut_char()
+            self.cut_char(1)
         } else {
             self.cut_to_line_end()
         }
@@ -1211,13 +1214,16 @@ impl Editor {
         );
     }
 
-    fn cut_char(&mut self) {
+    fn cut_char(&mut self, count: usize) {
         if self.line_buffer.selection_anchor().is_some() {
             self.cut_selection_to_cut_buffer(Granularity::CharWise);
         } else {
-            let insertion_offset = self.line_buffer.insertion_point();
-            let next_char = self.line_buffer.grapheme_right_index();
-            self.cut_range(insertion_offset..next_char);
+            self.operate_to(
+                MotionTarget::Grapheme(Direction::Forward),
+                count,
+                OperatorVerb::Cut,
+                Granularity::CharWise,
+            );
         }
     }
 
@@ -1264,7 +1270,7 @@ impl Editor {
             }
         };
 
-        let to_paste = content.repeat(count.min(MAX_PASTE_COUNT));
+        let to_paste = copies(&content, count);
         self.line_buffer.set_cursor(Cursor::point(at));
         self.line_buffer.insert_str(&to_paste);
         let pasted = to_paste.len();
@@ -1290,7 +1296,7 @@ impl Editor {
         if content.is_empty() {
             return;
         }
-        let replacement = line::normalize_line_endings(&content).repeat(count.min(MAX_PASTE_COUNT));
+        let replacement = copies(&line::normalize_line_endings(&content), count);
         self.line_buffer.replace_range(start..end, &replacement);
         self.line_buffer
             .set_cursor(Cursor::new(start, start + replacement.len()));
@@ -1350,6 +1356,11 @@ impl Editor {
     /// the terminator it stands for, since the last line of the buffer is cut
     /// without one.
     fn repeat(&mut self, count: usize, command: &EditCommand) -> EditCommandStatus {
+        let count = count.min(MAX_COUNT);
+        if count > 0 && command.takes_count() {
+            return self.run_counted(command, count);
+        }
+
         let mut status = EditCommandStatus::Inapplicable;
         let mut run = |editor: &mut Self| {
             if editor.run_edit_command(command) == EditCommandStatus::Applied {
@@ -1511,7 +1522,8 @@ impl Editor {
         // See `replace_char`: collapse the selection so the deletes start at the
         // caret rather than overshooting from the head.
         self.line_buffer.collapse_to_caret();
-        for _ in 0..n_chars {
+        // No text holds more graphemes than bytes, and a host may ask for any number.
+        for _ in 0..n_chars.min(self.line_buffer.len()) {
             self.line_buffer.delete_right_grapheme();
         }
 
@@ -1693,12 +1705,15 @@ impl Editor {
     /// stale anchor pointing into the mutated buffer. The cut is clamped to
     /// the current line so `X` never crosses a terminator (unconditional,
     /// unlike the `cross_line_cursor`-gated clamp in `resolve_head`).
-    fn cut_char_left(&mut self) {
+    fn cut_char_left(&mut self, count: usize) {
         self.clear_selection();
-        let cur_pos = self.line_buffer.insertion_point();
-        let left_index = self.line_buffer.grapheme_left_index();
-        if left_index < cur_pos && left_index >= self.line_buffer.current_line_range().start {
-            self.cut_range(left_index..cur_pos);
+        if self.line_buffer.insertion_point() > self.line_buffer.current_line_range().start {
+            self.operate_to(
+                MotionTarget::Grapheme(Direction::Backward),
+                count,
+                OperatorVerb::Cut,
+                Granularity::CharWise,
+            );
         }
     }
 
@@ -2449,6 +2464,9 @@ fn insert_clipboard_content_after(line_buffer: &mut LineBuffer, clipboard: &mut 
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) mod fuzz_tests;
 
 #[cfg(test)]
 mod test {
@@ -4634,10 +4652,10 @@ mod test {
             assert_eq!(typed.editor.get_buffer(), rest);
         }
 
-        /// The last line of the buffer is cut without a terminator, which
-        /// must not glue it to the line gathered before it.
+        /// The last line of the buffer has no terminator, and the cut stays
+        /// linewise all the same.
         #[test]
-        fn counted_lines_are_gathered_as_lines_up_to_the_last_one() {
+        fn counted_lines_are_cut_as_lines_up_to_the_last_one() {
             let mut typed = Typed::new("a\nb\nc", "old");
             typed.editor.move_to_position(2, false);
             typed.editor.commit_cursor();
@@ -4646,7 +4664,7 @@ mod test {
 
             assert_eq!(
                 typed.editor.system_clipboard.get(),
-                ("b\nc\n".to_string(), Granularity::LineWise)
+                ("b\nc".to_string(), Granularity::LineWise)
             );
             assert_eq!(typed.editor.get_buffer(), "a");
 
@@ -4655,9 +4673,9 @@ mod test {
         }
 
         #[rstest]
-        #[case::to_a_found_char("a b c d", 0, "\"+2dfb", "a b", " c d")]
-        #[case::back_to_a_found_char("a b c d", 6, "\"+2dFb", "b c ", "a d")]
-        fn a_counted_find_is_gathered_in_line_order(
+        #[case::to_a_found_char("a b c b d", 0, "\"+2dfb", "a b c b", " d")]
+        #[case::back_to_a_found_char("a b c b d", 8, "\"+2dFb", "b c b ", "a d")]
+        fn a_counted_find_is_one_cut(
             #[case] buffer: &str,
             #[case] at: usize,
             #[case] keys: &str,
@@ -4708,16 +4726,13 @@ mod test {
             assert_eq!(typed.cut_buffer(), "reg");
         }
 
-        /// A count does not widen a yank yet, with or without a register:
-        /// every repeat copies the same line. The clipboard must hold it
-        /// once, not once per repeat.
         #[test]
-        fn a_counted_yank_keeps_one_copy() {
+        fn a_counted_yank_takes_all_the_lines() {
             let mut typed = Typed::new("a\nb\nc", "old");
 
-            typed.keys("\"+3yy");
+            typed.keys("\"+2yy");
 
-            assert_eq!(typed.clipboard(), "a\n");
+            assert_eq!(typed.clipboard(), "a\nb\n");
             assert_eq!(typed.editor.get_buffer(), "a\nb\nc");
         }
     }
@@ -4741,8 +4756,11 @@ mod test {
 
         /// Type `keys` in vi normal mode at the start of `buffer`.
         fn typed(buffer: &str, keys: &str) -> Editor {
+            typed_at(buffer, 0, keys)
+        }
+
+        fn typed_at(buffer: &str, at: usize, keys: &str) -> Editor {
             let mut editor = vi_editor(buffer, PromptViMode::Normal);
-            editor.move_to_position(0, false);
             editor.cut_buffer.set("reg", Granularity::CharWise);
             let mut vi = Vi::default();
             for code in std::iter::once(KeyCode::Esc).chain(keys.chars().map(KeyCode::Char)) {
@@ -4755,6 +4773,10 @@ mod test {
                 editor.sync_edit_mode(vi.edit_mode());
                 run(&mut editor, event);
                 editor.set_edit_mode(vi.edit_mode());
+                // `Esc` steps left.
+                if code == KeyCode::Esc {
+                    editor.move_to_position(at, false);
+                }
             }
             editor
         }
@@ -4766,7 +4788,7 @@ mod test {
         #[case::text_objects("one two three", "2daw", "one two ", "three")]
         #[case::a_change("one two three", "2cw", "one two", " three")]
         #[case::dot_cuts_the_count_again("a b c d e", "2dw.", "c d ", "e")]
-        #[case::undo_takes_back_one_piece("a b c d", "3dwu", "a b c ", "c d")]
+        #[case::undo_takes_back_all_of_it("a b c d", "3dwu", "a b c ", "a b c d")]
         #[case::nothing_to_cut("abc", "3X", "reg", "abc")]
         fn the_cut_buffer_holds_all_of_it(
             #[case] buffer: &str,
@@ -4777,6 +4799,45 @@ mod test {
             let mut editor = typed(buffer, keys);
 
             assert_eq!(editor.cut_buffer.get().0, cut);
+            assert_eq!(editor.get_buffer(), rest);
+        }
+
+        /// Results of vim from the cursor on byte `at`, but for the two cases on
+        /// an empty line, where vim does nothing. A command run
+        /// once per count got these wrong: the caret steps back at the line
+        /// end, so the next run took text in front of it, and a yank took the
+        /// same text again.
+        #[rstest]
+        #[case::chars_at_the_line_end("foo bar", 6, "3x", "r", "foo ba")]
+        #[case::chars_stay_on_the_line("ab\ncd", 1, "3x", "b", "a\ncd")]
+        #[case::right_at_the_line_end("foo bar", 5, "4dl", "reg", "foo b")]
+        #[case::word_ends("foo bar", 4, "2de", "bar", "foo ")]
+        #[case::words("foo bar", 5, "d2w", "ar", "foo b")]
+        #[case::yanked_words("one two three", 0, "y2w", "one two ", "one two three")]
+        #[case::yanked_words_back("one two three", 8, "y2b", "one two ", "one two three")]
+        #[case::yanked_chars("abcd", 1, "y2l", "bc", "abcd")]
+        #[case::yanked_lines("a\nb\nc", 0, "2yy", "a\nb\n", "a\nb\nc")]
+        #[case::lines_down("a\nb\nc\nd", 0, "d2j", "a\nb\nc\n", "d")]
+        #[case::changed_lines("a\nb\nc", 0, "2cc", "a\nb", "\nc")]
+        #[case::to_a_line_end("ab\ncd\nef", 1, "d2$", "b\ncd", "a\nef")]
+        #[case::rest_of_the_line("ab cd", 4, "2D", "d", "ab c")]
+        #[case::till_the_second("1a2a3", 0, "d2ta", "1a2", "a3")]
+        #[case::to_a_line_number("a\nb\nc\nd", 0, "d3gg", "a\nb\nc\n", "d")]
+        #[case::back_to_a_line_number("ab\ncd\nef", 6, "2dG", "cd\nef", "ab")]
+        #[case::left_from_an_empty_line("a\n\nb", 2, "2dh", "reg", "a\nb")]
+        #[case::chars_on_an_empty_line("\nabc", 0, "3x", "\n", "abc")]
+        #[case::found_on_another_line("foo bar\n  baz", 12, "2dTa", "reg", "foo bar\n  baz")]
+        #[case::too_few_to_find("1a23", 0, "d2fa", "reg", "1a23")]
+        fn a_count_goes_into_the_motion(
+            #[case] buffer: &str,
+            #[case] at: usize,
+            #[case] keys: &str,
+            #[case] register: &str,
+            #[case] rest: &str,
+        ) {
+            let mut editor = typed_at(buffer, at, keys);
+
+            assert_eq!(editor.cut_buffer.get().0, register);
             assert_eq!(editor.get_buffer(), rest);
         }
 

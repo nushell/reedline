@@ -2,6 +2,7 @@ use {
     crate::{
         core_editor::{
             cursor::Cursor,
+            edit_stack::Footprint,
             graphemes::{next_grapheme_boundary, prev_grapheme_boundary},
             line, word,
         },
@@ -30,7 +31,17 @@ pub(crate) struct LineBuffer {
     /// is a plain insertion point; a wider one carries the active selection.
     /// Single source of truth — the old `insertion_point` + `selection_anchor`
     /// pair collapsed into this.
+    ///
+    /// Both ends are always on a char boundary of `lines`. Every method that
+    /// writes either field ends in [`settle_cursor`](Self::settle_cursor), so
+    /// the methods that read them can slice without a check.
     cursor: Cursor,
+}
+
+impl Footprint for LineBuffer {
+    fn footprint(&self) -> usize {
+        std::mem::size_of::<Self>() + self.lines.len()
+    }
 }
 
 impl From<&str> for LineBuffer {
@@ -81,8 +92,7 @@ impl LineBuffer {
     /// Sets the current edit position. Does not touch the selection anchor —
     /// use [`clear_selection`](Self::clear_selection) explicitly when needed.
     ///
-    /// ## Unicode safety:
-    /// Not checked, improper use may cause panics in following operations
+    /// An offset past the end or inside a char is moved back to the next valid one.
     pub(crate) fn set_insertion_point(&mut self, offset: usize) {
         self.set_head(offset);
     }
@@ -100,6 +110,17 @@ impl LineBuffer {
         } else {
             self.cursor.move_head(head)
         };
+        self.settle_cursor();
+    }
+
+    /// Move a cursor end that is past the text or inside a char back to the
+    /// next valid offset.
+    ///
+    /// An edit takes text away that a selection may still reach over, and a host
+    /// may send any offset. Slicing at either would panic.
+    fn settle_cursor(&mut self) {
+        let valid = |pos| self.lines.floor_char_boundary(pos);
+        self.cursor = Cursor::new(valid(self.cursor.anchor()), valid(self.cursor.head()));
     }
 
     /// Returns the cursor as a [`Cursor`] (anchor + head), reflecting any
@@ -111,10 +132,10 @@ impl LineBuffer {
     /// Sets the cursor to the given [`Cursor`]. An empty cursor (anchor == head)
     /// is a plain insertion point; a non-empty cursor carries a selection.
     ///
-    /// ## Unicode safety:
-    /// Not checked, improper use may cause panics in following operations
+    /// An end past the text or inside a char is moved back to the next valid offset.
     pub(crate) fn set_cursor(&mut self, cursor: Cursor) {
         self.cursor = cursor;
+        self.settle_cursor();
     }
 
     /// The current selection anchor, if any. `Some(pos)` while a selection is
@@ -150,7 +171,7 @@ impl LineBuffer {
         let cursor = self.cursor();
 
         // Inclusivity is geometric (widened by put_cursor).
-        Some((cursor.start(), cursor.end().min(self.len())))
+        Some((cursor.start(), cursor.end()))
     }
 
     /// Deletes the selected text, if any, and leaves a point cursor where it was.
@@ -329,8 +350,6 @@ impl LineBuffer {
     ///
     /// Sets cursor to end of inserted string
     ///
-    /// ## Unicode safety:
-    /// Does not validate the incoming string or the current cursor position
     pub(crate) fn insert_str(&mut self, string: &str) {
         self.lines.insert_str(self.insertion_point(), string);
         self.set_head(self.insertion_point() + string.len());
@@ -359,6 +378,7 @@ impl LineBuffer {
         // Block/selection cursor (head past the caret) would otherwise leave the
         // covered grapheme behind while reporting it as cut.
         self.lines.truncate(self.insertion_point());
+        self.settle_cursor();
     }
 
     /// Clear beginning at the cursor up to the end of the line.
@@ -372,7 +392,7 @@ impl LineBuffer {
     /// Clear from the start of the buffer to the cursor.
     /// Keeps the cursor at the beginning of the line/buffer.
     pub(crate) fn clear_to_insertion_point(&mut self) {
-        self.clear_range(..self.cursor.head());
+        self.clear_range(0..self.cursor.head());
         self.set_head(0);
     }
 
@@ -399,22 +419,21 @@ impl LineBuffer {
 
     /// Clear text covered by `range` in the current line
     ///
-    /// Safety: Does not change the insertion point/offset and is thus not unicode safe!
-    pub(crate) fn clear_range<R>(&mut self, range: R)
-    where
-        R: std::ops::RangeBounds<usize>,
-    {
+    /// Moves the cursor only when it would be left outside the text.
+    pub(crate) fn clear_range(&mut self, range: Range<usize>) {
         self.replace_range(range, "");
     }
 
     /// Substitute text covered by `range` in the current line
     ///
-    /// Safety: Does not change the insertion point/offset and is thus not unicode safe!
-    pub(crate) fn replace_range<R>(&mut self, range: R, replace_with: &str)
-    where
-        R: std::ops::RangeBounds<usize>,
-    {
-        self.lines.replace_range(range, replace_with);
+    /// Moves the cursor only when it would be left outside the text. A range
+    /// that does not fit the text is cut down to what does, and one that ends
+    /// before it starts covers nothing.
+    pub(crate) fn replace_range(&mut self, range: Range<usize>, replace_with: &str) {
+        let start = self.lines.floor_char_boundary(range.start);
+        let end = self.lines.floor_char_boundary(range.end).max(start);
+        self.lines.replace_range(start..end, replace_with);
+        self.settle_cursor();
     }
 
     /// Checks to see if the current edit position is pointing to whitespace
@@ -473,8 +492,10 @@ impl LineBuffer {
     fn map_current_word(&mut self, change: impl FnOnce(&str) -> String) {
         let change_range = self.current_word_range();
         let changed = change(&self.get_buffer()[change_range.clone()]);
+        let end = change_range.start + changed.len();
         self.replace_range(change_range, &changed);
-        self.set_head(self.word_boundary(WordKind::Unicode, WordEdge::End, Direction::Forward));
+        // Not searched for: the word may have another length now.
+        self.set_head(end);
     }
 
     /// Uppercases the current word
@@ -697,8 +718,10 @@ impl LineBuffer {
 
     /// Finds index for the first occurrence of a char to the left of offset
     pub(crate) fn find_char_left(&self, c: char, current_line: bool) -> Option<usize> {
+        // The line of the caret, not of the head: a selection that takes a line
+        // break along has its head on the next line, past the caret.
         let range = if current_line {
-            self.current_line_range().start..self.insertion_point()
+            self.line_range_at(self.insertion_point()).start..self.insertion_point()
         } else {
             0..self.insertion_point()
         };
@@ -834,8 +857,10 @@ impl LineBuffer {
         open_char: char,
         close_char: char,
     ) -> Option<Range<usize>> {
+        // The line of `position`: the head may be on another one when a
+        // selection takes a line break along.
         let search_range = if only_search_current_line {
-            self.current_line_range()
+            self.line_range_at(position)
         } else {
             0..self.lines.len()
         };

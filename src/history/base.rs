@@ -135,9 +135,9 @@ pub struct SearchQuery {
     pub start_time: Option<HistoryTimestamp>,
     /// if given, only get results after/before this time (depending on direction)
     pub end_time: Option<HistoryTimestamp>,
-    /// if given, only get results after/before this id (depending on direction)
+    /// if given, only get results after/before this id, without the id itself (depending on direction)
     pub start_id: Option<HistoryItemId>,
-    /// if given, only get results after/before this id (depending on direction)
+    /// if given, only get results before/after this id, without the id itself (depending on direction)
     pub end_id: Option<HistoryItemId>,
     /// How many results to get
     pub limit: Option<i64>,
@@ -441,6 +441,30 @@ mod test {
         })?;
         search_returned(&*history, res, vec![1, 4])?;
 
+        Ok(())
+    }
+
+    /// `start_id` and `end_id` are ids, both exclusive, for either backend.
+    #[rstest]
+    #[case::file(TestBackend::File)]
+    #[cfg_attr(feature = "_sqlite", case::sqlite(TestBackend::Sqlite))]
+    fn search_between_ids_is_exclusive(#[case] backend: TestBackend) -> Result<()> {
+        let history = create_filled_example_history(backend)?;
+        let between = |direction, start_id, end_id| SearchQuery {
+            start_id: Some(HistoryItemId::new(start_id)),
+            end_id: Some(HistoryItemId::new(end_id)),
+            ..SearchQuery::everything(direction, None)
+        };
+        search_returned(
+            &*history,
+            history.search(between(SearchDirection::Forward, 1, 4))?,
+            vec![2, 3],
+        )?;
+        search_returned(
+            &*history,
+            history.search(between(SearchDirection::Backward, 4, 1))?,
+            vec![3, 2],
+        )?;
         Ok(())
     }
 

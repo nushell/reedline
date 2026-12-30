@@ -1020,6 +1020,7 @@ fn input_typed_after_a_right_prompt_written_alone_is_written_from_its_mark() {
 // More than the screen holds is cut to the screen: the scroll stops once
 // the anchor reaches the top, rather than push blank rows into scrollback.
 #[case::more_than_the_screen_holds(2, 7, 5, 2, 0)]
+#[case::a_sum_past_u16_still_scrolls(65_534, 34, 65_535, 33, 65_501)]
 fn make_room_scrolls_just_enough_and_moves_the_anchor_with_it(
     #[case] anchor: u16,
     #[case] visible: u16,

@@ -1205,6 +1205,9 @@ impl Reedline {
     ///
     /// Note, by default abbreviations are expanded everywhere. To suppress expansion in certain
     /// syntactic positions (e.g. string literals), override [`Highlighter::should_expand_abbr`].
+    ///
+    /// Text from a bracketed paste, or one a [`PasteBurstHook`](crate::PasteBurstHook) detects, stays as it is. Any other paste
+    /// reaches the engine as single keys, and its abbreviations are expanded like typed ones.
     pub fn with_abbreviations(mut self, abbreviations: HashMap<String, String>) -> Self {
         self.abbreviations.extend(abbreviations);
         self
@@ -1950,7 +1953,23 @@ impl Reedline {
                         mode_switches.push((reedline_events.len(), self.edit_mode.edit_mode()));
                     }
                     match event {
-                        ReedlineEvent::Edit(edit) if !switched => edits.extend(edit),
+                        ReedlineEvent::Edit(edit) if !switched => {
+                            if self.abbreviations.is_empty() {
+                                edits.extend(edit);
+                            } else {
+                                // Flush right after `InsertChar(' ')` so space-triggered
+                                // abbreviation expansion runs at each word boundary even when
+                                // multiple keystrokes arrive in one coalesced batch.
+                                for cmd in edit {
+                                    let is_space = matches!(cmd, EditCommand::InsertChar(' '));
+                                    edits.push(cmd);
+                                    if is_space {
+                                        reedline_events
+                                            .push(ReedlineEvent::Edit(std::mem::take(&mut edits)));
+                                    }
+                                }
+                            }
+                        }
                         ReedlineEvent::Resize(x, y) => match resize_at {
                             // Later sizes replace the first, which keeps its place.
                             Some(at) => reedline_events[at] = ReedlineEvent::Resize(x, y),
@@ -2483,9 +2502,12 @@ impl Reedline {
                     self.close_a_menu_past_its_word(&commands);
                 }
 
-                // Check if a space was just inserted and try to expand abbreviations
+                // Check if a space was just inserted and try to expand abbreviations.
+                // Check `last()` rather than `first()` because `process_input_batch`
+                // coalesces consecutive typed characters into one `Edit` batch and
+                // flushes at each space boundary.
                 if status == EditCommandStatus::Applied
-                    && matches!(commands.first(), Some(EditCommand::InsertChar(' ')))
+                    && matches!(commands.last(), Some(EditCommand::InsertChar(' ')))
                 {
                     if let Some(event) = self.try_expand_abbreviation_at_cursor(false) {
                         return self.handle_editor_event(prompt, event);
@@ -4091,6 +4113,8 @@ fn closer_offsets_for_hint(
 
 #[cfg(test)]
 mod frame_tests;
+#[cfg(test)]
+mod random_events;
 
 #[cfg(test)]
 mod tests {
@@ -6608,6 +6632,29 @@ mod tests {
         );
     }
 
+    /// Changing the case can change the length: `İ` takes two bytes, its lower
+    /// case three, and `ẞ` goes from three to two. With the cursor behind the
+    /// last word, that word is the one changed.
+    #[rstest]
+    #[case("İ", "i\u{307}")]
+    #[case("ẞ", "ß")]
+    fn alt_l_ends_behind_a_word_that_changed_its_length(
+        #[case] word: &str,
+        #[case] lowered: &str,
+        #[values("", "one ")] before: &str,
+    ) {
+        let mut rl = seam_engine(Box::<crate::Emacs>::default());
+        rl.run_edit_commands(&[EditCommand::InsertString(format!("{before}{word}"))]);
+
+        drive_until_signal(
+            &mut rl,
+            &[KeyEvent::new(KeyCode::Char('l'), KeyModifiers::ALT)],
+        );
+
+        assert_eq!(rl.editor.get_buffer(), format!("{before}{lowered}"));
+        assert_eq!(rl.editor.insertion_point(), before.len() + lowered.len());
+    }
+
     /// `D` on a selection deletes its lines whole, as `X` does and as vim
     /// does for both. Starts from `one two` over `three` with the cursor on `two`.
     #[rstest]
@@ -7838,6 +7885,70 @@ mod tests {
 
         assert_eq!(rl.current_buffer_contents(), buffer);
         assert_eq!(rl.current_insertion_point(), cursor);
+    }
+
+    /// Keys that arrive in one batch expand abbreviations as typed ones do.
+    #[rstest]
+    #[case::before_enter("gst ", false, "git status ")]
+    #[case::mid_batch("gst -s", false, "git status -s")]
+    #[case::two_in_a_batch("gc && gst ", false, "git commit && git status ")]
+    #[case::allowed_by_the_highlighter("gst -s", true, "git status -s")]
+    #[case::vetoed_by_the_highlighter("echo gst ", true, "echo gst ")]
+    fn abbreviations_expand_in_a_batch(
+        #[case] typed: &str,
+        #[case] first_word_only: bool,
+        #[case] submitted: &str,
+    ) {
+        struct FirstWordOnly;
+        impl Highlighter for FirstWordOnly {
+            fn highlight(&self, line: &str, _cursor: usize) -> crate::StyledText {
+                let mut styled = crate::StyledText::new();
+                styled.push((nu_ansi_term::Style::new(), line.to_string()));
+                styled
+            }
+
+            fn should_expand_abbr(
+                &self,
+                _line: &str,
+                cursor: usize,
+                _context: AbbrExpandContext,
+            ) -> bool {
+                cursor == 0
+            }
+        }
+
+        let abbreviations = HashMap::from([
+            ("gc".to_string(), "git commit".to_string()),
+            ("gst".to_string(), "git status".to_string()),
+        ]);
+        let mut rl = seam_engine(Box::<crate::Vi>::default()).with_abbreviations(abbreviations);
+        if first_word_only {
+            rl = rl.with_highlighter(Box::new(FirstWordOnly));
+        }
+        let mut events: Vec<Event> = typed.chars().map(|c| Event::Key(ch(c))).collect();
+        events.push(Event::Key(key(KeyCode::Enter)));
+
+        match rl
+            .process_input_batch(&DefaultPrompt::default(), events)
+            .expect("batch ok")
+        {
+            ControlFlow::Break(Signal::Success(buf)) => assert_eq!(buf, submitted),
+            other => panic!("expected submit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn abbreviation_does_not_expand_on_pasted_text_with_spaces() {
+        let abbreviations = HashMap::from([("gst".to_string(), "git status".to_string())]);
+        let mut rl = seam_engine(Box::<crate::Vi>::default()).with_abbreviations(abbreviations);
+        let flow = rl
+            .process_input_batch(
+                &DefaultPrompt::default(),
+                vec![Event::Paste("gst -s".to_string())],
+            )
+            .expect("batch ok");
+        assert!(matches!(flow, ControlFlow::Continue(())));
+        assert_eq!(rl.current_buffer_contents(), "gst -s");
     }
 
     #[test]
