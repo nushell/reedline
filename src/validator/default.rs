@@ -5,7 +5,7 @@ pub struct DefaultValidator;
 
 impl Validator for DefaultValidator {
     fn validate(&self, line: &str) -> ValidationResult {
-        if line.split('"').count().is_multiple_of(2) || incomplete_brackets(line) {
+        if incomplete(line) {
             ValidationResult::Incomplete
         } else {
             ValidationResult::Complete
@@ -13,11 +13,18 @@ impl Validator for DefaultValidator {
     }
 }
 
-fn incomplete_brackets(line: &str) -> bool {
+fn incomplete(line: &str) -> bool {
     let mut balance: Vec<char> = Vec::new();
+    let mut in_quotes = false;
 
     for c in line.chars() {
-        if c == '{' {
+        if in_quotes {
+            // Brackets inside a quoted string are text, not syntax. A
+            // backslash is text as well, or `cd "C:\Users\"` would never end.
+            in_quotes = c != '"';
+        } else if c == '"' {
+            in_quotes = true;
+        } else if c == '{' {
             balance.push('}');
         } else if c == '[' {
             balance.push(']');
@@ -32,7 +39,7 @@ fn incomplete_brackets(line: &str) -> bool {
         }
     }
 
-    !balance.is_empty()
+    in_quotes || !balance.is_empty()
 }
 
 #[cfg(test)]
@@ -45,8 +52,12 @@ mod test {
     #[case("(([[]]", true)]
     #[case("{[}]", true)]
     #[case("{[]}{()}", false)]
-    fn test_incomplete_brackets(#[case] input: &str, #[case] expected: bool) {
-        let result = incomplete_brackets(input);
+    #[case(r#"echo "(""#, false)]
+    #[case(r#"echo "(" ("#, true)]
+    #[case(r#"echo "abc"#, true)]
+    #[case(r#"cd "C:\Users\""#, false)]
+    fn test_incomplete(#[case] input: &str, #[case] expected: bool) {
+        let result = incomplete(input);
 
         assert_eq!(result, expected);
     }
