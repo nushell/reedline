@@ -509,9 +509,9 @@ impl SqliteBackedHistory {
         }
         if let Some(end) = query.end_id {
             wheres.push(if is_asc {
-                ":end_id >= id"
+                ":end_id > id"
             } else {
-                ":end_id <= id"
+                ":end_id < id"
             });
             params.push((":end_id", Box::new(end.0)));
         }
