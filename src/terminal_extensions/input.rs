@@ -30,7 +30,7 @@
 //!   a terminal that never answers, until the painter stops asking it.
 //!
 //! Elsewhere, and on unix when the tty cannot be polled (macOS `poll` rejects
-//! some devices with `POLLNVAL`), these are crossterm's own functions.
+//! some devices with `POLLNVAL`), crossterm does the waiting.
 
 use std::{io, time::Duration};
 
@@ -45,13 +45,20 @@ pub(crate) fn poll(timeout: Duration) -> io::Result<bool> {
     event::poll(timeout)
 }
 
-/// [`crossterm::event::read`], but fails instead of spinning on a dead tty
+/// [`crossterm::event::read`], but fails instead of spinning on a dead tty,
+/// and on Windows turns virtual terminal input off again
 pub(crate) fn read() -> io::Result<Event> {
     #[cfg(unix)]
     if let Some(watch) = unix::watch() {
         while !watch.poll(Duration::MAX)? {}
     }
-    event::read()
+    let event = event::read();
+    // A program sharing the console can turn it on while the editor waits, and
+    // crossterm can't decode the keys it causes. The key that ended this wait
+    // may already be garbled, the ones after it are not.
+    #[cfg(windows)]
+    super::raw_mode::clear_virtual_terminal_input();
+    event
 }
 
 /// Fail if the tty is already gone, before anything asks it for the cursor
