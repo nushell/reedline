@@ -215,7 +215,11 @@ impl Command {
                     granularity: Granularity::LineWise,
                 })]
             }
-            Self::DeleteToEnd => vec![ReedlineOption::Edit(EditCommand::CutToLineEnd)],
+            // `D` ≡ `d$`.
+            Self::DeleteToEnd => vec![ReedlineOption::Edit(EditCommand::Cut {
+                target: MotionTarget::LineEdge(Direction::Forward),
+                granularity: Granularity::CharWise,
+            })],
             Self::DeleteCharBackward => vec![ReedlineOption::Edit(EditCommand::CutCharLeft)],
             Self::AppendToEnd => vec![ReedlineOption::Edit(EditCommand::MoveToLineEnd {
                 select: false,
@@ -333,8 +337,12 @@ impl Command {
                 Motion::NonBlankStart => Some(vec![ReedlineOption::Edit(
                     EditCommand::CutFromLineNonBlankStart,
                 )]),
-                Motion::Left => Some(vec![ReedlineOption::Edit(EditCommand::Backspace)]),
-                Motion::Right => Some(vec![ReedlineOption::Edit(EditCommand::Delete)]),
+                Motion::Left => Some(vec![ReedlineOption::Edit(EditCommand::Erase(
+                    MotionTarget::Grapheme(Direction::Backward),
+                ))]),
+                Motion::Right => Some(vec![ReedlineOption::Edit(EditCommand::Erase(
+                    MotionTarget::Grapheme(Direction::Forward),
+                ))]),
                 // `dj`/`dk`/`dgg`/`dG` — whole lines to the adjacent line or the
                 // buffer edge, linewise. The targets + the LineWise snap (incl.
                 // the buffer-end `\n` fixup) reproduce the dedicated commands.
@@ -404,8 +412,12 @@ impl Command {
                     Motion::NonBlankStart => Some(vec![ReedlineOption::Edit(
                         EditCommand::CutFromLineNonBlankStart,
                     )]),
-                    Motion::Left => Some(vec![ReedlineOption::Edit(EditCommand::Backspace)]),
-                    Motion::Right => Some(vec![ReedlineOption::Edit(EditCommand::Delete)]),
+                    Motion::Left => Some(vec![ReedlineOption::Edit(EditCommand::Erase(
+                        MotionTarget::Grapheme(Direction::Backward),
+                    ))]),
+                    Motion::Right => Some(vec![ReedlineOption::Edit(EditCommand::Erase(
+                        MotionTarget::Grapheme(Direction::Forward),
+                    ))]),
                     // `cj`/`ck`/`cgg`/`cG` — linewise change: the spanned lines'
                     // content is cut, one blank line remains, and insert mode
                     // re-enters on it (`Change`'s LineWise snap keeps the
@@ -469,8 +481,14 @@ impl Command {
                 Motion::NonBlankStart => Some(vec![ReedlineOption::Edit(
                     EditCommand::CopyFromLineNonBlankStart,
                 )]),
-                Motion::Left => Some(vec![ReedlineOption::Edit(EditCommand::CopyLeft)]),
-                Motion::Right => Some(vec![ReedlineOption::Edit(EditCommand::CopyRight)]),
+                Motion::Left => Some(vec![ReedlineOption::Edit(EditCommand::Copy {
+                    target: MotionTarget::Grapheme(Direction::Backward),
+                    granularity: Granularity::CharWise,
+                })]),
+                Motion::Right => Some(vec![ReedlineOption::Edit(EditCommand::Copy {
+                    target: MotionTarget::Grapheme(Direction::Forward),
+                    granularity: Granularity::CharWise,
+                })]),
                 // `yj`/`yk`/`ygg`/`yG` — whole lines to the adjacent line or
                 // the buffer edge, linewise.
                 Motion::Down | Motion::Up | Motion::FirstLine | Motion::LastLine => {
