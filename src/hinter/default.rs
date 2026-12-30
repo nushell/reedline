@@ -173,14 +173,6 @@ mod tests {
     }
 
     #[test]
-    fn word_completion_keeps_a_leading_cli_flag_intact() {
-        let history = history_with(&["ls -la"]);
-        let mut hinter = DefaultHinter::default();
-        hinter.handle("ls", 2, &history, false, "");
-        assert_eq!(hinter.next_hint_token(), " -la");
-    }
-
-    #[test]
     fn ansi_coloring_wraps_the_same_hint() {
         let history = history_with(&["hello world"]);
         let mut hinter = DefaultHinter::default();

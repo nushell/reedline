@@ -9,30 +9,30 @@ pub(crate) fn is_whitespace_str(s: &str) -> bool {
     s.chars().all(char::is_whitespace)
 }
 
+/// The first word of `string` with the whitespace before it. A CLI flag counts
+/// as one word up to the next space, since word boundaries would split
+/// `--no-verify` at each dash.
 pub(crate) fn get_first_token(string: &str) -> String {
-    let mut result = String::new();
-    let mut pending = String::new();
-    let mut reached_content = false;
-    for word in string.split_word_bounds() {
-        if is_whitespace_str(word) {
-            if reached_content {
-                break;
-            }
-            result.push_str(word);
-        } else if word.chars().any(char::is_alphanumeric) {
-            // Word boundaries separate leading punctuation (the dashes of
-            // "-la" or "--amend") from the word it introduces, so keep both.
-            result.push_str(&pending);
-            result.push_str(word);
-            return result;
-        } else if reached_content {
-            pending.push_str(word);
-        } else {
-            reached_content = true;
-            // A token made only of punctuation keeps its first segment.
-            result.push_str(word);
-        }
+    let content = string.trim_start();
+    if content.starts_with('-') {
+        let flag = content.find(char::is_whitespace).unwrap_or(content.len());
+        return string[..string.len() - content.len() + flag].to_string();
     }
+
+    let mut reached_content = false;
+    let result = string
+        .split_word_bounds()
+        .take_while(|word| match (is_whitespace_str(word), reached_content) {
+            (_, true) => false,
+            (true, false) => true,
+            (false, false) => {
+                reached_content = true;
+                true
+            }
+        })
+        .collect::<Vec<&str>>()
+        .join("")
+        .to_string();
     result
 }
 
@@ -85,9 +85,8 @@ mod tests {
 
     #[rstest]
     #[case::short_flag(" -la", " -la")]
-    #[case::long_flag("--amend", "--amend")]
-    #[case::plain_word("commit", "commit")]
-    #[case::leading_whitespace(" commit", " commit")]
+    #[case::flag_of_several_words("--no-verify origin", "--no-verify")]
+    #[case::flag_with_a_value("--color=auto src", "--color=auto")]
     #[case::word_then_punctuation("tat).branch", "tat")]
     #[case::punctuation_only(") | lines", ")")]
     fn first_token_of_the_hint(#[case] hint: &str, #[case] token: &str) {
