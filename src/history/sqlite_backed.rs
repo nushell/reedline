@@ -509,9 +509,9 @@ impl SqliteBackedHistory {
         }
         if let Some(end) = query.end_id {
             wheres.push(if is_asc {
-                ":end_id >= id"
+                ":end_id > id"
             } else {
-                ":end_id <= id"
+                ":end_id < id"
             });
             params.push((":end_id", Box::new(end.0)));
         }
@@ -831,6 +831,43 @@ mod tests {
             .collect();
         assert_eq!(found, vec!["middle".to_string()]);
         assert_eq!(db.count(query())?, 1);
+        Ok(())
+    }
+
+    /// `end_id` is exclusive, like `start_id` and both bounds of the file backend.
+    #[cfg(feature = "_sqlite")]
+    #[test]
+    fn search_end_id_is_exclusive() -> crate::Result<()> {
+        use crate::history::base::SearchQuery;
+
+        let mut db = SqliteBackedHistory::in_memory()?;
+        for cmd in ["one", "two", "three", "four"] {
+            db.save(HistoryItem::from_command_line(cmd))?;
+        }
+
+        let found = |direction: SearchDirection,
+                     start_id: Option<i64>,
+                     end_id: i64|
+         -> crate::Result<Vec<String>> {
+            Ok(db
+                .search(SearchQuery {
+                    start_id: start_id.map(HistoryItemId::new),
+                    end_id: Some(HistoryItemId::new(end_id)),
+                    ..SearchQuery::everything(direction, None)
+                })?
+                .into_iter()
+                .map(|i| i.command_line)
+                .collect())
+        };
+
+        assert_eq!(
+            found(SearchDirection::Forward, None, 4)?,
+            vec!["one", "two", "three"]
+        );
+        assert_eq!(
+            found(SearchDirection::Backward, Some(4), 1)?,
+            vec!["three", "two"]
+        );
         Ok(())
     }
 
