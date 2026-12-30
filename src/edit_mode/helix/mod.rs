@@ -309,7 +309,13 @@ impl Helix {
             }
         }
 
-        let outcome = match (self.pending.take(), key.code) {
+        // `Esc` always reaches the machine (see above): drop the pending prefix
+        // so `interpret` can deselect or leave select mode instead of rejecting
+        // the non-char key in `complete_pending`.
+        let outcome = match (
+            self.pending.take().filter(|_| key.code != KeyCode::Esc),
+            key.code,
+        ) {
             // Handle a pending key event
             (Some(pending), _) => complete_pending(pending, self.count.unwrap_or(1), key),
             // Handle a count modifier
@@ -1467,6 +1473,31 @@ mod test {
             helix.parse_event(chr('w')),
             ReedlineEvent::Edit(vec![EditCommand::Select(w())])
         );
+    }
+
+    #[test]
+    fn esc_leaves_select_mode_with_a_pending_prefix() {
+        let mut helix = normal();
+        let _ = helix.parse_event(chr('v'));
+        assert_eq!(helix.mode, HelixMode::Select);
+        assert_eq!(helix.parse_event(chr('g')), ReedlineEvent::None);
+        assert_eq!(helix.pending, Some(Pending::Goto));
+        let _ = helix.parse_event(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(helix.mode, HelixMode::Normal);
+        assert_eq!(helix.pending, None);
+        assert_eq!(helix.count, None);
+    }
+
+    #[test]
+    fn esc_deselects_with_a_pending_prefix() {
+        let mut helix = normal();
+        let _ = helix.parse_event(chr('f'));
+        assert_eq!(
+            helix.parse_event(key(KeyCode::Esc, KeyModifiers::NONE)),
+            ReedlineEvent::Multiple(vec![ReedlineEvent::Esc, ReedlineEvent::Repaint])
+        );
+        assert_eq!(helix.pending, None);
+        assert_eq!(helix.count, None);
     }
 
     // ---- operators and mode transitions ----
