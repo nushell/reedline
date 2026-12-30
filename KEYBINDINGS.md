@@ -22,6 +22,10 @@ argument of `f`. A key the sequence has no use for still reaches the table,
 and a binding found there fires and abandons the sequence: any non-character
 key, and any `Ctrl` or `Alt` chord.
 
+A count waits for no argument, so it goes to a binding typed after it: `3`
+and then `Left` moves three to the left. Bindings that edit, move, or step
+through the history or a menu are repeated. Any other binding runs once.
+
 ## Common bindings
 
 Four sets are shared between modes:
@@ -324,9 +328,8 @@ the selection instead of replacing it.
 A count prefixes any modal key but `g`. Upstream reads `3gg` as "go to line
 3", which reedline has no target for yet, so a counted `g` is rejected and
 drops both the count and the `g`: `3gh` and `3gl` act as a bare `h` and `l`,
-and the second `g` of `3gg` starts an ordinary goto. A count only multiplies
-modal keys: a bound chord typed after one fires once and drops the count, so
-`3Alt-d` is `Alt-d` once, not three times.
+and the second `g` of `3gg` starts an ordinary goto. A bound key takes
+the count too, see [above](#how-to-read-this).
 
 Descriptions follow
 [upstream's keymap](https://docs.helix-editor.com/keymap.html).
