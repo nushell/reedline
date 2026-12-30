@@ -7,7 +7,7 @@ use crate::core_editor::graphemes::{
     ensure_grapheme_boundary_prev, next_grapheme_boundary, prev_grapheme_boundary,
 };
 use crate::core_editor::resolve::resolve_selection;
-use crate::core_editor::{commit, line, operator_span, resolve_motion, RestPolicy};
+use crate::core_editor::{commit, line, operator_span, recohere, resolve_motion, RestPolicy};
 use crate::enums::{
     EditType, TextObject, TextObjectBracket, TextObjectQuote, TextObjectScope, TextObjectType,
     UndoBehavior,
@@ -18,12 +18,23 @@ use crate::{Direction, Granularity, MotionTarget, WordEdge, WordKind};
 use std::cmp::{max, min};
 use std::ops::{DerefMut, Range};
 
-/// The most copies one counted paste places.
+/// The most copies one counted paste places, and the most runs of a repeat.
 ///
 /// The edit modes cap a typed count at the same value. A host can build the
 /// command with any count though, and `str::repeat` panics once the length
 /// overflows.
-const MAX_PASTE_COUNT: usize = u16::MAX as usize;
+const MAX_COUNT: usize = u16::MAX as usize;
+
+/// The most bytes the copies of one counted paste may add up to. A paste
+/// selects what it placed, so copying and pasting that again multiplies, and
+/// the painter takes many times the memory of the text to lay it out.
+const MAX_PASTED: usize = 4 << 20;
+
+/// `count` copies of `content`, or as many as the limits leave.
+fn copies(content: &str, count: usize) -> String {
+    let fitting = (MAX_PASTED / content.len().max(1)).max(1);
+    content.repeat(count.min(MAX_COUNT).min(fitting))
+}
 
 /// The brackets, then the quotes. `AnyPair` searches all of them.
 const ANY_PAIRS: &[(char, char)] = &[
@@ -226,12 +237,13 @@ impl Editor {
                 SelectionExtent::Span => {
                     let geom = self.caret_geometry();
                     let origin = self.insertion_point();
-                    let selection = resolve_selection(self.get_buffer(), origin, *t, geom);
+                    let buf = self.get_buffer();
+                    // A `Position` target can be inside a char.
+                    let selection = recohere(buf, resolve_selection(buf, origin, *t, geom));
                     let selection =
                         if self.edit_mode.rest_policy().is_block() || selection.is_empty() {
                             selection
                         } else {
-                            let buf = self.get_buffer();
                             if selection.head() >= selection.anchor() {
                                 selection.move_head(prev_grapheme_boundary(buf, selection.head()))
                             } else {
@@ -783,7 +795,11 @@ impl Editor {
     /// every `Move`, and every `Extend` under that extent, funnels here after
     /// its target is resolved via [`resolve_motion`]. [`SelectionExtent::Span`]
     /// extension goes around it through [`Cursor::extend_span`].
+    ///
+    /// `MoveToPosition` brings any offset a host sends, so a `target` past the
+    /// text or inside a char is moved back to the next valid one.
     fn move_head_to(&mut self, target: usize, select: bool) {
+        let target = self.line_buffer.get_buffer().floor_char_boundary(target);
         let next = self.line_buffer.cursor().put_cursor(
             self.line_buffer.get_buffer(),
             target,
@@ -1079,7 +1095,7 @@ impl Editor {
                 &self.line_buffer.get_buffer()[..end_offset],
                 Granularity::LineWise,
             );
-            self.line_buffer.clear_range(..end_offset);
+            self.line_buffer.clear_range(0..end_offset);
             self.line_buffer.move_to_start();
         }
     }
@@ -1264,7 +1280,7 @@ impl Editor {
             }
         };
 
-        let to_paste = content.repeat(count.min(MAX_PASTE_COUNT));
+        let to_paste = copies(&content, count);
         self.line_buffer.set_cursor(Cursor::point(at));
         self.line_buffer.insert_str(&to_paste);
         let pasted = to_paste.len();
@@ -1290,7 +1306,7 @@ impl Editor {
         if content.is_empty() {
             return;
         }
-        let replacement = line::normalize_line_endings(&content).repeat(count.min(MAX_PASTE_COUNT));
+        let replacement = copies(&line::normalize_line_endings(&content), count);
         self.line_buffer.replace_range(start..end, &replacement);
         self.line_buffer
             .set_cursor(Cursor::new(start, start + replacement.len()));
@@ -1350,6 +1366,7 @@ impl Editor {
     /// the terminator it stands for, since the last line of the buffer is cut
     /// without one.
     fn repeat(&mut self, count: usize, command: &EditCommand) -> EditCommandStatus {
+        let count = count.min(MAX_COUNT);
         let mut status = EditCommandStatus::Inapplicable;
         let mut run = |editor: &mut Self| {
             if editor.run_edit_command(command) == EditCommandStatus::Applied {
@@ -1511,7 +1528,8 @@ impl Editor {
         // See `replace_char`: collapse the selection so the deletes start at the
         // caret rather than overshooting from the head.
         self.line_buffer.collapse_to_caret();
-        for _ in 0..n_chars {
+        // No text holds more graphemes than bytes, and a host may ask for any number.
+        for _ in 0..n_chars.min(self.line_buffer.len()) {
             self.line_buffer.delete_right_grapheme();
         }
 
@@ -2449,6 +2467,9 @@ fn insert_clipboard_content_after(line_buffer: &mut LineBuffer, clipboard: &mut 
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) mod fuzz_tests;
 
 #[cfg(test)]
 mod test {

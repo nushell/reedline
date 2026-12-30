@@ -26,9 +26,10 @@ pub(crate) struct Room {
 /// `visible` is cut to the screen, so the scroll never takes the anchor
 /// above row 0 to push blank rows into scrollback.
 pub(crate) fn make_room(anchor: u16, visible: u16, height: u16) -> Room {
-    let scroll = anchor
-        .saturating_add(visible.min(height))
-        .saturating_sub(height);
+    // Wider than `u16`: a sum that saturated would scroll too few rows and
+    // leave the cursor's below the last one. At most `anchor`, so it fits.
+    let below = u32::from(anchor) + u32::from(visible.min(height));
+    let scroll = below.saturating_sub(u32::from(height)) as u16;
     let anchor = anchor - scroll;
     Room { scroll, anchor }
 }

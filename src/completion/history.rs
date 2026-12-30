@@ -43,13 +43,13 @@ impl<'menu> HistoryCompleter<'menu> {
         Self(history)
     }
 
-    /// Assumes `line.len() <= pos` (i.e. `line` is the cursor-prefix slice).
-    /// Update this span calculation before HistoryMenu opts into `InputMode::FullBuffer`,
-    /// where `line` would be the entire buffer and `pos - line.len()` would underflow.
+    /// `line` ends at `pos`, except under `InputMode::FullBuffer`, where it is
+    /// the entire buffer and runs past a cursor inside it.
     fn create_suggestion(&self, line: &str, pos: usize, value: &str) -> Suggestion {
+        let end = pos.max(line.len());
         let span = Span {
-            start: pos - line.len(),
-            end: pos,
+            start: end - line.len(),
+            end,
         };
 
         Suggestion {
@@ -150,6 +150,18 @@ mod tests {
             .map(|suggestion| suggestion.value.clone())
             .collect();
         assert_eq!(actual, expected);
+        Ok(())
+    }
+
+    /// `InputMode::FullBuffer` hands over the text after the cursor too.
+    #[test]
+    fn a_line_past_the_cursor_is_replaced_whole() -> Result<()> {
+        let mut history = FileBackedHistory::new(1)?;
+        history.save(new_history_item("git status"))?;
+
+        let result = HistoryCompleter::new(&history).complete("git", 1);
+
+        assert_eq!(result.suggestions()[0].span, Span::new(0, 3));
         Ok(())
     }
 }

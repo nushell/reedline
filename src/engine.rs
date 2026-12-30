@@ -4047,6 +4047,8 @@ fn closer_offsets_for_hint(
 
 #[cfg(test)]
 mod frame_tests;
+#[cfg(test)]
+mod random_events;
 
 #[cfg(test)]
 mod tests {
@@ -6562,6 +6564,29 @@ mod tests {
             rl.prompt_edit_mode(),
             PromptEditMode::Vi(PromptViMode::Normal)
         );
+    }
+
+    /// Changing the case can change the length: `İ` takes two bytes, its lower
+    /// case three, and `ẞ` goes from three to two. With the cursor behind the
+    /// last word, that word is the one changed.
+    #[rstest]
+    #[case("İ", "i\u{307}")]
+    #[case("ẞ", "ß")]
+    fn alt_l_ends_behind_a_word_that_changed_its_length(
+        #[case] word: &str,
+        #[case] lowered: &str,
+        #[values("", "one ")] before: &str,
+    ) {
+        let mut rl = seam_engine(Box::<crate::Emacs>::default());
+        rl.run_edit_commands(&[EditCommand::InsertString(format!("{before}{word}"))]);
+
+        drive_until_signal(
+            &mut rl,
+            &[KeyEvent::new(KeyCode::Char('l'), KeyModifiers::ALT)],
+        );
+
+        assert_eq!(rl.editor.get_buffer(), format!("{before}{lowered}"));
+        assert_eq!(rl.editor.insertion_point(), before.len() + lowered.len());
     }
 
     /// `D` on a selection deletes its lines whole, as `X` does and as vim
