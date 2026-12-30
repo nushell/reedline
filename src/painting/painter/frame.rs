@@ -43,7 +43,7 @@ use super::*;
 /// paint wrote, so on top of the anchor and the size nothing may have gone
 /// to the terminal since, see [`Painter::frame_is_still_on_screen`].
 pub(super) struct PaintedFrame {
-    frame: Frame,
+    pub(super) frame: Frame,
     /// The frame rows shown, as [`rows_to_show`] chose them. A row the
     /// frame holds and did not show, as a status line without room, is not
     /// on screen to be clicked.

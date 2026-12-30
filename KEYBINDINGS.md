@@ -244,7 +244,7 @@ as the arrow keys do there.
 | `p`, `P` | Paste the cut buffer after or before the cursor |
 | `u` | Undo |
 | `~` | Switch the case of the grapheme under the cursor |
-| `.` | Repeat the last change |
+| `.` | Repeat the last change. A count takes the place of the one it had |
 | `?` | Search the history and switch to insert mode |
 | `Enter` | Submit the input, or insert a newline and switch to insert if it is incomplete |
 
@@ -274,7 +274,7 @@ something else in visual. This table lists the keys that differ.
 | Key | Action |
 | --- | --- |
 | `d`, `x` | Cut the selection and return to normal mode |
-| `X` | Cut the selected lines, staying in visual mode |
+| `D`, `X` | Cut the selected lines and return to normal mode |
 | `c`, `s` | Change the selection and switch to insert mode |
 | `y` | Copy the selection and return to normal mode |
 | `p`, `P` | Replace the selection with the cut buffer, after or before, staying in visual mode. An empty cut buffer leaves the selection as it is |

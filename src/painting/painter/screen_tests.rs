@@ -3700,6 +3700,68 @@ fn a_prompt_drawn_from_the_cursor_is_suspended_with_its_screen_rows() {
     assert_eq!(*state.previous_prompt_rows_range.start(), 1);
 }
 
+/// A host command that scrolled the screen leaves the cursor on column 0 of
+/// the last row. A prompt suspended with its cursor there is not on that row
+/// anymore, and drawn where it was it would cover the output.
+#[rstest::rstest]
+#[case::suspended_on_column_0("a\n", &["p1", "p2", "p3", "p4", "> a", ""])]
+#[case::suspended_behind_text("a\nb", &["p1", "p2", "p3", "p4", "> a", "b"])]
+fn a_suspended_prompt_does_not_cover_output_that_scrolled(
+    #[case] buffer: &str,
+    #[case] rows: &[&str],
+) {
+    let prompt = FixedPrompt::new("> ", "");
+    let mut s = from_the_cursor(20, 6, &["o1", "o2", "o3", "o4"], "");
+    s.paint(&prompt, buffer, "");
+
+    let state = s.painter.state_before_suspension();
+    s.host_output(b"\r\np1\r\np2\r\np3\r\np4\r\n");
+    s.painter
+        .initialize_prompt_position_with_size((20, 6), Some(&state))
+        .expect("initialize_prompt_position failed");
+    s.paint(&prompt, buffer, "");
+
+    assert_eq!(s.screen.rows(), rows);
+}
+
+/// Without an answer the row of a prompt drawn from the cursor is not known.
+/// Rows counted from 0 would claim the top of the screen for it, and the
+/// prompt would be drawn over output that ended there.
+#[test]
+fn a_prompt_suspended_on_an_unknown_row_does_not_cover_output_at_the_top() {
+    let prompt = FixedPrompt::new("> ", "");
+    let mut s = from_the_cursor(20, 10, &["o1", "o2", "o3", "o4"], "");
+    s.paint(&prompt, "a\nb", "");
+    s.painter.query_strikes.unanswered();
+
+    let state = s.painter.state_before_suspension();
+    s.host_output(b"\x1b[2J\x1b[Hx1\r\n");
+    s.painter
+        .initialize_prompt_position_with_size((20, 10), Some(&state))
+        .expect("initialize_prompt_position failed");
+    s.paint(&prompt, "a\nb", "");
+
+    assert_eq!(s.screen.rows()[..4], ["x1", "> a", "b", ""]);
+}
+
+/// Above the last row nothing scrolled, so a prompt with its cursor on
+/// column 0 is drawn again where it was.
+#[test]
+fn a_prompt_suspended_on_column_0_above_the_last_row_is_drawn_in_place() {
+    let prompt = FixedPrompt::new("> ", "");
+    let mut s = from_the_cursor(20, 6, &["o1", "o2", "o3"], "");
+    // The block ends on the last row, the cursor is on the one above.
+    s.paint(&prompt, "a\n", "\nb");
+
+    let state = s.painter.state_before_suspension();
+    s.painter
+        .initialize_prompt_position_with_size((20, 6), Some(&state))
+        .expect("initialize_prompt_position failed");
+    s.paint(&prompt, "a\n", "\nb");
+
+    assert_eq!(s.screen.rows(), ["o1", "o2", "o3", "> a", "", "b"]);
+}
+
 /// On the way out the right prompt is drawn again and the text after the
 /// cursor put back: the screen is the one a prompt with a known row
 /// leaves.
@@ -4432,7 +4494,7 @@ fn an_entry_ends_right_below_the_output(#[case] anchor: PromptAnchor, #[case] ty
 #[case::printed_and_back_on_the_same_cell(
     "a\n",
     "\r\np1\r\np2\r\np3\r\np4\r\n",
-    &["o1", "o2", "o3", "", "> a", "", "p1", "p2", "p3", "> a", ""]
+    &["o1", "o2", "o3", "", "> a", "", "p1", "p2", "p3", "p4", "> a", ""]
 )]
 fn a_host_command_keeps_the_empty_rows_only_if_it_printed_nothing(
     #[case] buffer: &str,

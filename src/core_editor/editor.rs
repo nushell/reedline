@@ -7,7 +7,7 @@ use crate::core_editor::graphemes::{
     ensure_grapheme_boundary_prev, next_grapheme_boundary, prev_grapheme_boundary,
 };
 use crate::core_editor::resolve::resolve_selection;
-use crate::core_editor::{commit, line, operator_span, resolve_motion, RestPolicy};
+use crate::core_editor::{commit, line, operator_span, recohere, resolve_motion, RestPolicy};
 use crate::enums::{
     EditType, TextObject, TextObjectBracket, TextObjectQuote, TextObjectScope, TextObjectType,
     UndoBehavior,
@@ -18,12 +18,23 @@ use crate::{Direction, Granularity, MotionTarget, WordEdge, WordKind};
 use std::cmp::{max, min};
 use std::ops::{DerefMut, Range};
 
-/// The most copies one counted paste places.
+/// The most copies one counted paste places, and the most runs of a repeat.
 ///
 /// The edit modes cap a typed count at the same value. A host can build the
 /// command with any count though, and `str::repeat` panics once the length
 /// overflows.
-const MAX_PASTE_COUNT: usize = u16::MAX as usize;
+const MAX_COUNT: usize = u16::MAX as usize;
+
+/// The most bytes the copies of one counted paste may add up to. A paste
+/// selects what it placed, so copying and pasting that again multiplies, and
+/// the painter takes many times the memory of the text to lay it out.
+const MAX_PASTED: usize = 4 << 20;
+
+/// `count` copies of `content`, or as many as the limits leave.
+fn copies(content: &str, count: usize) -> String {
+    let fitting = (MAX_PASTED / content.len().max(1)).max(1);
+    content.repeat(count.min(MAX_COUNT).min(fitting))
+}
 
 /// The brackets, then the quotes. `AnyPair` searches all of them.
 const ANY_PAIRS: &[(char, char)] = &[
@@ -226,12 +237,13 @@ impl Editor {
                 SelectionExtent::Span => {
                     let geom = self.caret_geometry();
                     let origin = self.insertion_point();
-                    let selection = resolve_selection(self.get_buffer(), origin, *t, geom);
+                    let buf = self.get_buffer();
+                    // A `Position` target can be inside a char.
+                    let selection = recohere(buf, resolve_selection(buf, origin, *t, geom));
                     let selection =
                         if self.edit_mode.rest_policy().is_block() || selection.is_empty() {
                             selection
                         } else {
-                            let buf = self.get_buffer();
                             if selection.head() >= selection.anchor() {
                                 selection.move_head(prev_grapheme_boundary(buf, selection.head()))
                             } else {
@@ -315,9 +327,15 @@ impl Editor {
             EditCommand::CutChar => self.cut_char(),
             EditCommand::CutCharLeft => self.cut_char_left(),
             EditCommand::BackspaceWord => self.line_buffer.delete_word_left(),
-            EditCommand::DeleteWord => self.line_buffer.delete_word_right(),
+            EditCommand::DeleteWord => {
+                self.clear_selection();
+                self.line_buffer.delete_word_right();
+            }
             EditCommand::Clear => self.line_buffer.clear(),
-            EditCommand::ClearToLineEnd => self.line_buffer.clear_to_line_end(),
+            EditCommand::ClearToLineEnd => {
+                self.clear_selection();
+                self.line_buffer.clear_to_line_end();
+            }
             EditCommand::CutCurrentLine => self.cut_current_line(),
             EditCommand::CutFromStart => self.cut_from_start(),
             EditCommand::CutFromStartLinewise { leave_blank_line } => {
@@ -777,7 +795,11 @@ impl Editor {
     /// every `Move`, and every `Extend` under that extent, funnels here after
     /// its target is resolved via [`resolve_motion`]. [`SelectionExtent::Span`]
     /// extension goes around it through [`Cursor::extend_span`].
+    ///
+    /// `MoveToPosition` brings any offset a host sends, so a `target` past the
+    /// text or inside a char is moved back to the next valid one.
     fn move_head_to(&mut self, target: usize, select: bool) {
+        let target = self.line_buffer.get_buffer().floor_char_boundary(target);
         let next = self.line_buffer.cursor().put_cursor(
             self.line_buffer.get_buffer(),
             target,
@@ -1073,12 +1095,13 @@ impl Editor {
                 &self.line_buffer.get_buffer()[..end_offset],
                 Granularity::LineWise,
             );
-            self.line_buffer.clear_range(..end_offset);
+            self.line_buffer.clear_range(0..end_offset);
             self.line_buffer.move_to_start();
         }
     }
 
     fn cut_from_line_start(&mut self) {
+        self.clear_selection();
         let previous_offset = self.line_buffer.insertion_point();
         self.line_buffer.move_to_line_start();
         let deletion_range = self.line_buffer.insertion_point()..previous_offset;
@@ -1097,7 +1120,11 @@ impl Editor {
         self.cut_range(deletion_range);
     }
 
+    /// Collapses a selection to the caret first, as the other cuts from the
+    /// caret do: one that reaches past the caret would point past the end of
+    /// the text once that is gone.
     fn cut_from_end(&mut self) {
+        self.clear_selection();
         let cut_slice = &self.line_buffer.get_buffer()[self.line_buffer.insertion_point()..];
         if !cut_slice.is_empty() {
             self.cut_buffer.set(cut_slice, Granularity::CharWise);
@@ -1106,6 +1133,7 @@ impl Editor {
     }
 
     fn cut_from_end_linewise(&mut self, leave_blank_line: bool) {
+        self.clear_selection();
         let buf = self.line_buffer.get_buffer();
         let len = buf.len();
         let nl = buf[..self.line_buffer.insertion_point()].rfind('\n');
@@ -1136,6 +1164,7 @@ impl Editor {
     }
 
     fn cut_to_line_end(&mut self) {
+        self.clear_selection();
         let cut_slice = &self.line_buffer.get_buffer()
             [self.line_buffer.insertion_point()..self.line_buffer.find_current_line_end()];
         if !cut_slice.is_empty() {
@@ -1145,6 +1174,7 @@ impl Editor {
     }
 
     fn kill_line(&mut self) {
+        self.clear_selection();
         if self.line_buffer.insertion_point() == self.line_buffer.find_current_line_end() {
             self.cut_char()
         } else {
@@ -1250,7 +1280,7 @@ impl Editor {
             }
         };
 
-        let to_paste = content.repeat(count.min(MAX_PASTE_COUNT));
+        let to_paste = copies(&content, count);
         self.line_buffer.set_cursor(Cursor::point(at));
         self.line_buffer.insert_str(&to_paste);
         let pasted = to_paste.len();
@@ -1276,7 +1306,7 @@ impl Editor {
         if content.is_empty() {
             return;
         }
-        let replacement = line::normalize_line_endings(&content).repeat(count.min(MAX_PASTE_COUNT));
+        let replacement = copies(&line::normalize_line_endings(&content), count);
         self.line_buffer.replace_range(start..end, &replacement);
         self.line_buffer
             .set_cursor(Cursor::new(start, start + replacement.len()));
@@ -1336,6 +1366,7 @@ impl Editor {
     /// the terminator it stands for, since the last line of the buffer is cut
     /// without one.
     fn repeat(&mut self, count: usize, command: &EditCommand) -> EditCommandStatus {
+        let count = count.min(MAX_COUNT);
         let mut status = EditCommandStatus::Inapplicable;
         let mut run = |editor: &mut Self| {
             if editor.run_edit_command(command) == EditCommandStatus::Applied {
@@ -1497,7 +1528,8 @@ impl Editor {
         // See `replace_char`: collapse the selection so the deletes start at the
         // caret rather than overshooting from the head.
         self.line_buffer.collapse_to_caret();
-        for _ in 0..n_chars {
+        // No text holds more graphemes than bytes, and a host may ask for any number.
+        for _ in 0..n_chars.min(self.line_buffer.len()) {
             self.line_buffer.delete_right_grapheme();
         }
 
@@ -1560,6 +1592,13 @@ impl Editor {
 
     fn cut_selection_to_cut_buffer(&mut self, granularity: Granularity) {
         if let Some((start, end)) = self.get_selection() {
+            // The end is exclusive, so past a selected line break it is on the
+            // next line already. The last selected character says which line
+            // is the last one to take.
+            let end = match granularity {
+                Granularity::CharWise => end,
+                Granularity::LineWise => prev_grapheme_boundary(self.get_buffer(), end),
+            };
             let sel = Cursor::new(start, end);
             self.operate(sel, OperatorVerb::Cut, granularity);
             self.clear_selection();
@@ -2430,6 +2469,9 @@ fn insert_clipboard_content_after(line_buffer: &mut LineBuffer, clipboard: &mut 
 }
 
 #[cfg(test)]
+pub(crate) mod fuzz_tests;
+
+#[cfg(test)]
 mod test {
     use super::*;
     use crate::prompt::PromptViMode;
@@ -2447,6 +2489,82 @@ mod test {
         let mut editor = editor_with(buffer);
         editor.set_edit_mode(PromptEditMode::Vi(vi_mode));
         editor
+    }
+
+    /// A cut to the end takes the text a selection reaches over, so the
+    /// selection may not outlive it.
+    #[rstest]
+    fn cutting_to_the_end_of_a_selection_leaves_a_cursor_in_the_buffer(
+        #[values(
+            EditCommand::CutToLineEnd,
+            EditCommand::ClearToLineEnd,
+            EditCommand::KillLine,
+            EditCommand::CutToEnd,
+            EditCommand::DeleteWord
+        )]
+        command: EditCommand,
+        #[values(
+            PromptEditMode::Vi(PromptViMode::Visual),
+            PromptEditMode::Helix(crate::PromptHelixMode::Normal),
+            PromptEditMode::Emacs
+        )]
+        mode: PromptEditMode,
+        #[values((4, 7), (7, 4), (5, 7))] (anchor, head): (usize, usize),
+    ) {
+        let mut editor = editor_with("one two");
+        editor.set_edit_mode(mode);
+        editor.line_buffer.set_cursor(Cursor::new(anchor, head));
+        // Where the cursor shows, which under a block is on the last grapheme.
+        let caret = editor.insertion_point();
+
+        editor.run_edit_command(&command);
+
+        assert_eq!(editor.get_buffer(), &"one two"[..caret]);
+        assert!(editor.line_buffer.cursor().end() <= editor.get_buffer().len());
+    }
+
+    /// The end of a selection is exclusive: one that takes a line break along
+    /// ends where the next line starts, without selecting any of that line.
+    #[rstest]
+    #[case::line_break("ab\ncd\nef", (0, 3), "cd\nef", "ab\n")]
+    #[case::crlf("ab\r\ncd", (0, 4), "cd", "ab\r\n")]
+    #[case::empty_line("a\n\nb\nc", (0, 3), "b\nc", "a\n\n")]
+    #[case::into_the_next_line("ab\ncd\nef", (0, 4), "ef", "ab\ncd\n")]
+    fn a_linewise_cut_leaves_the_line_after_the_selection(
+        #[case] buffer: &str,
+        #[case] (anchor, head): (usize, usize),
+        #[case] left_over: &str,
+        #[case] register: &str,
+    ) {
+        let mut editor = vi_editor(buffer, PromptViMode::Visual);
+        editor.line_buffer.set_cursor(Cursor::new(anchor, head));
+
+        editor.run_edit_command(&EditCommand::CutSelection {
+            granularity: Granularity::LineWise,
+        });
+
+        assert_eq!(editor.get_buffer(), left_over);
+        assert_eq!(editor.cut_buffer.get().0, register);
+    }
+
+    /// The two cuts the test above leaves out, since they take more or other
+    /// text than what follows the caret.
+    #[rstest]
+    #[case::linewise("ab\ncd", (3, 5), EditCommand::CutToEndLinewise { leave_blank_line: false }, "ab")]
+    #[case::from_the_line_start("é b\nün", (0, 8), EditCommand::CutFromLineStart, "é b\nn")]
+    fn cutting_lines_under_a_selection_leaves_a_cursor_in_the_buffer(
+        #[case] buffer: &str,
+        #[case] (anchor, head): (usize, usize),
+        #[case] command: EditCommand,
+        #[case] left_over: &str,
+    ) {
+        let mut editor = vi_editor(buffer, PromptViMode::Visual);
+        editor.line_buffer.set_cursor(Cursor::new(anchor, head));
+
+        editor.run_edit_command(&command);
+
+        assert_eq!(editor.get_buffer(), left_over);
+        assert!(editor.line_buffer.cursor().end() <= left_over.len());
     }
 
     /// Put a local clipboard holding `content` where the OS one sits, so a
@@ -5186,6 +5304,7 @@ mod test {
     #[case("  ", 1, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word, ..Default::default() }, "", 0, "  ")] // only whitespace at end
     #[case("hello  ", 5, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word, ..Default::default() }, "hello", 5, "  ")] // trailing whitespace at string end
     #[case("  hello", 0, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word, ..Default::default() }, "hello", 0, "  ")] // leading whitespace at string start
+    #[case("é  world", 3, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word, ..Default::default() }, "éworld", 2, "  ")] // whitespace after a multi-byte char
     fn test_text_object_in_whitespace(
         #[case] input: &str,
         #[case] cursor_pos: usize,

@@ -108,9 +108,11 @@ impl HistoryTimestamp {
 // Times before the epoch come out as negative rather than clamped
 impl From<SystemTime> for HistoryTimestamp {
     fn from(value: SystemTime) -> Self {
+        // `SystemTime` reaches past what 64 bits of milliseconds can count.
+        let saturated = |d: Duration| i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
         let millis = match value.duration_since(UNIX_EPOCH) {
-            Ok(d) => d.as_millis() as i64,
-            Err(e) => -(e.duration().as_millis() as i64),
+            Ok(d) => saturated(d),
+            Err(e) => -saturated(e.duration()),
         };
 
         Self(millis)
@@ -268,5 +270,13 @@ mod tests {
     #[case::before(UNIX_EPOCH - Duration::from_millis(1500), -1500)]
     fn test_timestamp_from_system_time(#[case] time: SystemTime, #[case] millis: i64) {
         assert_eq!(HistoryTimestamp::from(time).to_millis(), millis);
+    }
+
+    /// Windows has no time that far back.
+    #[cfg(unix)]
+    #[test]
+    fn a_time_out_of_range_saturates() {
+        let time = UNIX_EPOCH - Duration::from_millis(1 << 63);
+        assert_eq!(HistoryTimestamp::from(time).to_millis(), -i64::MAX);
     }
 }

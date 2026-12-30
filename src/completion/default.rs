@@ -73,7 +73,12 @@ impl Completer for DefaultCompleter {
         let mut completions = vec![];
         // Trimming in case someone passes in text containing stuff after the cursor, if
         // `only_buffer_difference` is false
-        let line = if line.len() > pos { &line[..pos] } else { line };
+        let (line, pos) = if line.len() > pos {
+            let pos = line.floor_char_boundary(pos);
+            (&line[..pos], pos)
+        } else {
+            (line, pos)
+        };
         if !line.is_empty() {
             // When editing a multiline buffer, there can be new line characters in it.
             // Also, by replacing the new line character with a space, the insert
@@ -140,7 +145,8 @@ impl DefaultCompleter {
         dc
     }
 
-    /// Insert `external_commands` list in the object root
+    /// Insert `external_commands` list in the object root. Words longer than
+    /// 1024 characters are ignored.
     ///
     /// # Arguments
     ///
@@ -161,7 +167,7 @@ impl DefaultCompleter {
     /// ```
     pub fn insert(&mut self, words: Vec<String>) {
         for word in words {
-            if word.len() >= self.min_word_len {
+            if word.len() >= self.min_word_len && word.chars().count() <= MAX_WORD_CHARS {
                 self.root.insert(word.chars());
             }
         }
@@ -278,6 +284,10 @@ impl DefaultCompleter {
         self
     }
 }
+
+/// The tree has one level per character and is walked, cloned and dropped by
+/// recursion, so a longer word could overflow the stack.
+const MAX_WORD_CHARS: usize = 1024;
 
 #[derive(Debug, Clone)]
 struct CompletionNode {
@@ -460,5 +470,31 @@ mod tests {
             ["t", "this is t"],
             [&buffer[ranges[0].clone()], &buffer[ranges[1].clone()]]
         );
+    }
+
+    #[test]
+    fn a_position_inside_a_character_is_moved_before_it() {
+        let mut completions = DefaultCompleter::new(vec!["able".into()]);
+
+        let result = completions.complete("abé", 3);
+
+        assert_eq!(result.suggestions()[0].span, Span::new(0, 2));
+    }
+
+    #[test]
+    fn a_word_too_long_for_the_stack_is_ignored() {
+        let long = "a".repeat(1_000_000);
+        let mut completions = DefaultCompleter::new(vec![long, "able".into()]);
+
+        assert_eq!(completions.word_count(), 1);
+        assert_eq!(completions.complete("a", 1).suggestions().len(), 1);
+    }
+
+    #[test]
+    fn the_longest_word_kept_fits_the_stack() {
+        let mut completions = DefaultCompleter::new(vec!["a".repeat(MAX_WORD_CHARS)]);
+
+        assert_eq!(completions.complete("a", 1).suggestions().len(), 1);
+        assert_eq!(completions.clone().size() as usize, MAX_WORD_CHARS + 1);
     }
 }

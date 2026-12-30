@@ -664,27 +664,30 @@ impl Frame {
 
     /// The right prompt, when the layout found room for it.
     pub(crate) fn right_prompt(&self) -> Option<RightPrompt> {
-        self.rows.iter().zip(0u16..).find_map(|(row, number)| {
-            let aside = row.asides.iter().find(|aside| {
-                aside
-                    .cells
-                    .iter()
-                    .any(|cell| cell.source == Source::RightPrompt)
-            })?;
-            Some(RightPrompt {
-                at: Position {
-                    row: number,
-                    col: aside.column,
-                },
-                width: aside.width(),
-                text: text_of(
+        self.rows
+            .iter()
+            .zip(0..=u16::MAX)
+            .find_map(|(row, number)| {
+                let aside = row.asides.iter().find(|aside| {
                     aside
                         .cells
                         .iter()
-                        .filter(|cell| cell.source != Source::Mark),
-                ),
+                        .any(|cell| cell.source == Source::RightPrompt)
+                })?;
+                Some(RightPrompt {
+                    at: Position {
+                        row: number,
+                        col: aside.column,
+                    },
+                    width: aside.width(),
+                    text: text_of(
+                        aside
+                            .cells
+                            .iter()
+                            .filter(|cell| cell.source != Source::Mark),
+                    ),
+                })
             })
-        })
     }
 
     /// The semantic mark the terminal was last sent when row `row` starts,

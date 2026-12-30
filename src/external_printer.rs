@@ -13,6 +13,9 @@ use std::{
 
 pub(crate) const EXTERNAL_PRINTER_DEFAULT_CAPACITY: usize = 20;
 
+/// The most lines a printer holds: the channel allocates all its slots at once.
+const EXTERNAL_PRINTER_MAX_CAPACITY: usize = 1 << 20;
+
 /// An ExternalPrinter allows to print messages of text while editing a line.
 /// The message is printed as a new line, the line-edit will continue below the
 /// output.
@@ -29,9 +32,10 @@ impl<T> ExternalPrinter<T>
 where
     T: Display,
 {
-    /// Creates an ExternalPrinter to store lines with a max_cap
+    /// Creates an ExternalPrinter to store lines with a max_cap, which is
+    /// clamped to about a million
     pub fn new(max_cap: usize) -> Self {
-        let (sender, receiver) = sync_channel::<T>(max_cap);
+        let (sender, receiver) = sync_channel::<T>(max_cap.min(EXTERNAL_PRINTER_MAX_CAPACITY));
         Self { sender, receiver }
     }
     /// Gets a `SyncSender` to use the printer externally by sending lines to it
@@ -120,6 +124,13 @@ mod tests {
             .unwrap();
         assert_eq!(printer.get_line().as_deref(), Some("hello"));
         assert_eq!(printer.get_line(), None);
+    }
+
+    #[test]
+    fn a_capacity_past_memory_is_clamped() {
+        let printer = ExternalPrinter::<String>::new(usize::MAX);
+        printer.print("hello".to_string()).unwrap();
+        assert_eq!(printer.get_line().as_deref(), Some("hello"));
     }
 
     #[test]

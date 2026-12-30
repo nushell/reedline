@@ -209,22 +209,20 @@ impl Command {
             Self::PasteBefore => vec![ReedlineOption::Edit(EditCommand::PasteCutBufferBefore)],
             Self::Undo => vec![ReedlineOption::Edit(EditCommand::Undo)],
             Self::ChangeToLineEnd => vec![ReedlineOption::Edit(EditCommand::ClearToLineEnd)],
+            // Visual `D` and `X` both delete the selected lines (vim).
+            Self::DeleteToEnd | Self::DeleteCharBackward if vi_state.mode == ViMode::Visual => {
+                vec![ReedlineOption::Edit(EditCommand::CutSelection {
+                    granularity: Granularity::LineWise,
+                })]
+            }
             Self::DeleteToEnd => vec![ReedlineOption::Edit(EditCommand::CutToLineEnd)],
+            Self::DeleteCharBackward => vec![ReedlineOption::Edit(EditCommand::CutCharLeft)],
             Self::AppendToEnd => vec![ReedlineOption::Edit(EditCommand::MoveToLineEnd {
                 select: false,
             })],
             Self::PrependToStart => vec![ReedlineOption::Edit(EditCommand::MoveToLineStart {
                 select: false,
             })],
-            Self::DeleteCharBackward => {
-                if vi_state.mode == ViMode::Visual {
-                    vec![ReedlineOption::Edit(EditCommand::CutSelection {
-                        granularity: Granularity::LineWise,
-                    })]
-                } else {
-                    vec![ReedlineOption::Edit(EditCommand::CutCharLeft)]
-                }
-            }
             // `S` ≡ `cc` (vim): change the whole line, keeping the blank line
             // for insert mode and filling the register linewise.
             Self::RewriteCurrentLine => vec![ReedlineOption::Edit(EditCommand::Change {
@@ -272,10 +270,8 @@ impl Command {
             })],
             Self::Yank => vec![ReedlineOption::Edit(EditCommand::CopySelection)],
             Self::Incomplete => vec![ReedlineOption::Incomplete],
-            Self::RepeatLastAction => match &vi_state.previous {
-                Some(event) => vec![ReedlineOption::Event(event.clone())],
-                None => vec![],
-            },
+            // Runs the recorded change with its count, see `repeat_change`.
+            Self::RepeatLastAction => vec![],
             Self::ChangeTextObject { text_object } => {
                 vec![ReedlineOption::Edit(EditCommand::CutTextObject {
                     text_object: *text_object,

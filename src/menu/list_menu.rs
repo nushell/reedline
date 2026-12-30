@@ -1,5 +1,6 @@
 use {
-    super::{menu_functions::parse_selection_char, Menu, MenuBuilder, MenuEvent, MenuSettings},
+    super::{Menu, MenuBuilder, MenuEvent, MenuSettings},
+    crate::utils::selection::{parse_selection_char, Place, Selection},
     crate::{
         core_editor::Editor,
         menu_functions::{
@@ -44,7 +45,7 @@ impl<'a> Sum<&'a Page> for Page {
                 full: false,
             },
             |acc, menu| Page {
-                size: acc.size + menu.size,
+                size: acc.size.saturating_add(menu.size),
                 full: acc.full || menu.full,
             },
         )
@@ -62,6 +63,9 @@ pub struct ListMenu {
     active: bool,
     /// Whether this activation has received its first final answer.
     phase: CompletionPhase,
+    /// Whether the rows shown still are those of the line before the last edit
+    /// or activation, whose own answer is not in yet.
+    rows_outdated: bool,
     /// Cached values collected when querying the completer.
     /// When collecting chronological values, the menu only caches at least
     /// page_size records.
@@ -98,6 +102,7 @@ impl Default for ListMenu {
             page_size: 10,
             active: false,
             phase: CompletionPhase::default(),
+            rows_outdated: false,
             values: Suggestions::default(),
             row_position: 0,
             page: 0,
@@ -162,6 +167,12 @@ impl ListMenu {
         number_of_lines(entry, self.max_lines as usize, terminal_columns)
     }
 
+    /// Columns left for an entry after the index and the indicator, e.g. `0: XXXX`
+    fn entry_columns(&self, index: usize, terminal_columns: u16) -> u16 {
+        let prefix = self.indicator().width() + usize::from(count_digits(index));
+        usize::from(terminal_columns).saturating_sub(prefix) as u16
+    }
+
     fn total_values(&self) -> usize {
         self.query_size.unwrap_or(self.values.len())
     }
@@ -198,18 +209,14 @@ impl ListMenu {
             self.get_values()
                 .iter()
                 .fold(
-                    (0, Some(0)),
+                    (0, Some(0u16)),
                     |(lines, total_lines), suggestion| match total_lines {
                         None => (lines, None),
                         Some(total_lines) => {
-                            let new_total_lines = total_lines
-                                + self.number_of_lines(
-                                    suggestion.display_value(),
-                                    //  to account for the index and the indicator e.g. 0: XXXX
-                                    painter.screen_width().saturating_sub(
-                                        self.indicator().width() as u16 + count_digits(lines),
-                                    ),
-                                );
+                            let new_total_lines = total_lines.saturating_add(self.number_of_lines(
+                                suggestion.display_value(),
+                                self.entry_columns(lines, painter.screen_width()),
+                            ));
 
                             if new_total_lines < available_lines {
                                 (lines + 1, Some(new_total_lines))
@@ -339,6 +346,15 @@ impl ListMenu {
     }
 }
 
+/// The row a marker picks by its number. The `-` of `!-2` says nothing here: the list has the
+/// newest entry first. A marker without a place (`!!`, `!$`, `!git`) picks none.
+fn picked_row(parsed: &Selection) -> Option<usize> {
+    let (_, pick) = parsed.marked?;
+    pick.place().map(|place| match place {
+        Place::Numbered(row) | Place::FromLast(row) => row,
+    })
+}
+
 impl Menu for ListMenu {
     /// Menu settings
     fn settings(&self) -> &MenuSettings {
@@ -411,11 +427,11 @@ impl Menu for ListMenu {
     fn update_values(&mut self, editor: &mut Editor, completer: &mut dyn Completer) {
         let (input, pos) = resolve_completer_input(editor, &mut self.input, &self.settings);
         let parsed = parse_selection_char(&input, SELECTION_CHAR);
-        self.update_row_pos(parsed.index);
+        self.update_row_pos(picked_row(&parsed));
 
         // If there are no row selector and the menu has an Edit event, this clears
         // the position together with the pages vector
-        if parsed.index.is_none() && matches!(self.event, Some(MenuEvent::Edit(_))) {
+        if parsed.marked.is_none() && matches!(self.event, Some(MenuEvent::Edit(_))) {
             self.reset_position();
         }
 
@@ -423,12 +439,7 @@ impl Menu for ListMenu {
         // use that shortcut after a fresh result has established the first page.
         if parsed.remainder.is_empty() && !self.results_are_provisional() {
             if let Some(page) = self.pages.get(self.page) {
-                let skip = self
-                    .pages
-                    .iter()
-                    .take(self.page)
-                    .map(|page| page.size)
-                    .sum();
+                let skip = self.pages.iter().take(self.page).sum::<Page>().size;
                 let (total, rows) = completer.paged_completions(&input, pos, skip, page.size);
                 self.query_size = Some(total);
                 self.values = escape_suggestions(rows);
@@ -438,12 +449,24 @@ impl Menu for ListMenu {
 
         let result = completer.complete(&input, pos);
         self.phase.note(&result);
+        // Turning a page asks for the same line again, and outdates no rows.
+        let new_line = matches!(
+            self.event,
+            Some(MenuEvent::Activate(_) | MenuEvent::Edit(_))
+        );
+        let answered = !self.results_are_provisional();
+        let replaces_outdated = answered && self.rows_outdated;
+        self.rows_outdated = !answered && (self.rows_outdated || new_line);
         // A stale answer belongs to another line. Only an already open menu can reuse it.
         if self.is_awaiting_first_answer() {
             return;
         }
         // A pending answer leaves the current suggestions in place.
         if let Some(mut values) = result.into_shared() {
+            // The pages and the selection were made for the rows these replace.
+            if replaces_outdated {
+                self.reset_position();
+            }
             self.query_size = None;
             // Keep only the first page of an unfiltered list, even for a long history.
             if parsed.remainder.is_empty() && values.len() > self.page_size {
@@ -479,7 +502,7 @@ impl Menu for ListMenu {
             let start = self.pages.iter().take(self.page).sum::<Page>().size;
 
             let end: usize = if self.page >= self.pages.len() {
-                self.page_size + start
+                self.page_size.saturating_add(start)
             } else {
                 self.pages.iter().take(self.page + 1).sum::<Page>().size
             };
@@ -501,19 +524,21 @@ impl Menu for ListMenu {
         }
 
         let page = self.pages.get(self.page)?;
-        let entries_before_page: usize = self.pages.iter().take(self.page).map(|i| i.size).sum();
-        let mut entry_row = 0;
+        let entries_before_page = self.pages.iter().take(self.page).sum::<Page>().size;
+        let mut entry_row = 0u16;
 
         for (index, suggestion) in self.get_values().iter().take(page.size).enumerate() {
-            let prefix_width = count_digits(entries_before_page + index) + 2;
+            let prefix_width = count_digits(entries_before_page.saturating_add(index)) + 2;
             let width = terminal_columns.saturating_sub(prefix_width);
             let height = self.number_of_lines(suggestion.display_value(), width);
 
-            if menu_row >= entry_row && menu_row < entry_row + height {
+            let next_row = entry_row.saturating_add(height);
+
+            if menu_row >= entry_row && menu_row < next_row {
                 return Some(index);
             }
 
-            entry_row += height;
+            entry_row = next_row;
         }
 
         None
@@ -545,10 +570,10 @@ impl Menu for ListMenu {
                     self.update_values(editor, completer);
                 }
                 MenuEvent::NextElement | MenuEvent::MoveDown | MenuEvent::MoveRight => {
-                    let new_pos = self.row_position + 1;
+                    let new_pos = self.row_position.saturating_add(1);
 
                     if let Some(page) = self.pages.get(self.page) {
-                        if new_pos >= page.size as u16 {
+                        if usize::from(new_pos) >= page.size {
                             let page_before = self.page;
                             self.event = Some(MenuEvent::NextPage);
                             self.update_working_details(editor, completer, painter);
@@ -601,7 +626,7 @@ impl Menu for ListMenu {
                                     });
                                 }
                             } else {
-                                page.size += self.page_size;
+                                page.size = page.size.saturating_add(self.page_size);
                             }
                         }
 
@@ -643,6 +668,9 @@ impl Menu for ListMenu {
             let size = self.printable_entries(painter);
             if size > 0 {
                 self.pages.push(Page { size, full: false });
+                // A row picked with `!n` before there was a page to find it on.
+                let (input, _) = resolve_completer_input(editor, &mut self.input, &self.settings);
+                self.update_row_pos(picked_row(&parse_selection_char(&input, SELECTION_CHAR)));
             }
         }
     }
@@ -650,19 +678,15 @@ impl Menu for ListMenu {
     /// Calculates the real required lines for the menu considering how many lines
     /// wrap the terminal and if an entry is larger than the remaining lines
     fn menu_required_lines(&self, terminal_columns: u16) -> u16 {
-        let mut entry_index = 0;
-        self.get_values().iter().fold(0, |total_lines, suggestion| {
-            //  to account for the the index and the indicator e.g. 0: XXXX
-            let ret = total_lines
-                + self.number_of_lines(
+        self.get_values()
+            .iter()
+            .enumerate()
+            .fold(1, |total_lines: u16, (index, suggestion)| {
+                total_lines.saturating_add(self.number_of_lines(
                     suggestion.display_value(),
-                    terminal_columns.saturating_sub(
-                        self.indicator().width() as u16 + count_digits(entry_index),
-                    ),
-                );
-            entry_index += 1;
-            ret
-        }) + 1
+                    self.entry_columns(index, terminal_columns),
+                ))
+            })
     }
 
     /// Creates the menu representation as a string which will be painted by the painter
@@ -693,7 +717,7 @@ impl Menu for ListMenu {
                             line.replace('\n', &format!("\n{}", self.multiline_marker))
                         };
 
-                        let row_number = format!("{}: ", index + values_before_page);
+                        let row_number = format!("{}: ", values_before_page.saturating_add(index));
 
                         self.create_string(
                             &line,
@@ -719,12 +743,12 @@ impl Menu for ListMenu {
 
     /// Minimum rows that should be displayed by the menu
     fn min_rows(&self) -> u16 {
-        self.max_lines + 1
+        self.max_lines.saturating_add(1)
     }
 }
 
 fn number_of_lines(entry: &str, max_lines: usize, terminal_columns: u16) -> u16 {
-    let lines = if entry.contains('\n') {
+    let lines: usize = if entry.contains('\n') {
         let total_lines = entry.lines().count();
         let printable_lines = if total_lines > max_lines {
             // The extra one is there because when printing a large entry and extra line
@@ -738,12 +762,12 @@ fn number_of_lines(entry: &str, max_lines: usize, terminal_columns: u16) -> u16 
             acc + estimate_single_line_wraps(line, terminal_columns)
         });
 
-        (printable_lines + wrap_lines) as u16
+        printable_lines + wrap_lines
     } else {
-        1 + estimate_single_line_wraps(entry, terminal_columns) as u16
+        1 + estimate_single_line_wraps(entry, terminal_columns)
     };
 
-    lines
+    lines.min(u16::MAX.into()) as u16
 }
 
 fn count_digits(mut n: usize) -> u16 {
@@ -788,6 +812,34 @@ mod tests {
         painter.reserve_status_rows(1, 1);
 
         assert_eq!(menu.printable_entries(&painter), without - 1);
+    }
+
+    // A marker names a row by its number alone, whether or not it has a `-`, and
+    // one the page does not have, or that says no number, leaves the row.
+    #[rstest]
+    #[case::a_number("!2", 2)]
+    #[case::with_a_dash("!-2", 2)]
+    #[case::past_the_page("!9", 1)]
+    #[case::past_any_number("!99999999999999999999999", 1)]
+    #[cfg_attr(feature = "bashisms", case::no_number("!!", 1))]
+    fn a_marker_picks_the_row_it_numbers(#[case] line: &str, #[case] row: u16) {
+        let mut menu = ListMenu {
+            pages: vec![Page {
+                size: 4,
+                full: true,
+            }],
+            row_position: 1,
+            // Opened on an empty line.
+            input: Some(String::new()),
+            ..ListMenu::default()
+        };
+        let mut editor = Editor::default();
+        editor.set_buffer(line.into(), UndoBehavior::CreateUndoPoint);
+        let mut completer = crate::DefaultCompleter::new(vec![]);
+
+        menu.update_values(&mut editor, &mut completer);
+
+        assert_eq!(menu.row_position, row);
     }
 
     #[test]

@@ -483,6 +483,56 @@ mod tests {
         assert_eq!(decode_entry(on_disk), entry);
     }
 
+    /// Ids, limits and capacities from the host may be anything, and so may
+    /// what another program left in the file.
+    #[test]
+    fn no_query_and_no_file_panics() {
+        const ANY: [Option<i64>; 8] = [
+            None,
+            Some(i64::MIN),
+            Some(-1),
+            Some(0),
+            Some(1),
+            Some(2),
+            Some(i64::MAX - 1),
+            Some(i64::MAX),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("history.txt");
+        for contents in [
+            &b""[..],
+            b"a\nb\r\nc",
+            b"\n\n",
+            b"a\n\xff\n",
+            b"\0<\\\\n>\r",
+        ] {
+            for capacity in [0, 1, 2, usize::MAX - 1] {
+                std::fs::write(&file, contents).unwrap();
+                let _ = FileBackedHistory::with_file_read_only(capacity, file.clone());
+                let Ok(mut history) = FileBackedHistory::with_file(capacity, file.clone()) else {
+                    continue;
+                };
+                for entry in ["x", "y", "y", "z"] {
+                    history.save(HistoryItem::from_command_line(entry)).unwrap();
+                }
+                std::fs::write(&file, contents).unwrap();
+                history.sync().unwrap();
+                for (start, end) in ANY.iter().flat_map(|a| ANY.iter().map(move |b| (a, b))) {
+                    let _ = history.load(HistoryItemId::new(start.unwrap_or(0)));
+                    for limit in ANY {
+                        for direction in [SearchDirection::Forward, SearchDirection::Backward] {
+                            let mut query = SearchQuery::everything(direction, None);
+                            query.start_id = start.map(HistoryItemId::new);
+                            query.end_id = end.map(HistoryItemId::new);
+                            query.limit = limit;
+                            history.search(query).unwrap();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Lines from before literal markers were escaped decode as they did.
     #[rstest]
     #[case(r"ls<\n>| length", "ls\n| length")]
