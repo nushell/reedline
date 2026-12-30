@@ -135,9 +135,9 @@ pub struct SearchQuery {
     pub start_time: Option<HistoryTimestamp>,
     /// if given, only get results after/before this time (depending on direction)
     pub end_time: Option<HistoryTimestamp>,
-    /// if given, only get results after/before this id (depending on direction)
+    /// if given, only get results after/before this id, without the id itself (depending on direction)
     pub start_id: Option<HistoryItemId>,
-    /// if given, only get results after/before this id (depending on direction)
+    /// if given, only get results before/after this id, without the id itself (depending on direction)
     pub end_id: Option<HistoryItemId>,
     /// How many results to get
     pub limit: Option<i64>,
