@@ -719,7 +719,8 @@ impl Painter {
                 // It is fed past those, down to the last row and from there
                 // by what the screen has to scroll.
                 Some(painted) if placement.is_some() && room.scroll > 0 => {
-                    let last = height.saturating_sub(painted.anchor) + room.scroll - 1;
+                    let below = height.saturating_sub(painted.anchor);
+                    let last = below.saturating_add(room.scroll - 1);
                     Some(self.feed_down_to(painted.cursor().row, last)?)
                 }
                 Some(painted) if rows > painted.room => {
