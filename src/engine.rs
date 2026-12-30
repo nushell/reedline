@@ -195,6 +195,9 @@ pub struct Reedline {
 
     // Edit Mode: Vi, Emacs
     edit_mode: Box<dyn EditMode>,
+    /// The mode the event being handled was typed in, while a batch runs.
+    /// `edit_mode` has read the whole batch by then and may be further on.
+    batch_mode: Option<PromptEditMode>,
     /// Standbys: machines a [`ReedlineEvent::SwitchMode`] can swap into
     /// `edit_mode`, offered a target in registration order.
     standby_edit_modes: Vec<Box<dyn EditMode>>,
@@ -628,6 +631,7 @@ impl Reedline {
             painter,
             transient_prompt: None,
             edit_mode,
+            batch_mode: None,
             standby_edit_modes: Vec::new(),
             completer,
             quick_completions: false,
@@ -1843,6 +1847,9 @@ impl Reedline {
         // the last: events after it see the screen as resized, and none is judged by a layout
         // that is gone.
         let mut reedline_events: Vec<ReedlineEvent> = vec![];
+        let mode_before = self.edit_mode.edit_mode();
+        // Where in `reedline_events` the batch switches the mode, and to which.
+        let mut mode_switches: Vec<(usize, PromptEditMode)> = vec![];
         // A detected paste burst is handled as ONE unit, bypassing the per-event
         // parse below. Routing each pasted char through `parse_event` is fragile:
         // any event that maps to a non-`Edit` reedline event (a `/` slash-menu
@@ -1932,8 +1939,18 @@ impl Reedline {
                     }
                 }
                 if let Ok(event) = ReedlineRawEvent::try_from(event) {
-                    match self.edit_mode.parse_event(event) {
-                        ReedlineEvent::Edit(edit) => edits.extend(edit),
+                    let mode = self.edit_mode.edit_mode();
+                    let event = self.edit_mode.parse_event(event);
+                    let switched = self.edit_mode.edit_mode() != mode;
+                    if switched {
+                        // What was typed so far belongs to the mode being left.
+                        if !edits.is_empty() {
+                            reedline_events.push(ReedlineEvent::Edit(std::mem::take(&mut edits)));
+                        }
+                        mode_switches.push((reedline_events.len(), self.edit_mode.edit_mode()));
+                    }
+                    match event {
+                        ReedlineEvent::Edit(edit) if !switched => edits.extend(edit),
                         ReedlineEvent::Resize(x, y) => match resize_at {
                             // Later sizes replace the first, which keeps its place.
                             Some(at) => reedline_events[at] = ReedlineEvent::Resize(x, y),
@@ -1972,18 +1989,35 @@ impl Reedline {
             reedline_events.push(ReedlineEvent::Submit);
         }
 
-        // The mode machine has parsed this batch, so the rest policy it
-        // declares is now final. Relay it to the editor before running the
-        // emitted commands so a command a mode transition issued (e.g. the
-        // Esc→normal grapheme step-back) resolves under the new policy. This
+        // The mode machine has parsed the whole batch. Each event runs under
+        // the rest policy of the mode it was typed in: text typed before an
+        // `Esc` must not have its caret pulled back by vi normal mode. The key
+        // that switches already runs under the new policy, so a command it
+        // issued (e.g. the Esc→normal grapheme step-back) resolves there. This
         // does not commit the cursor — the commands settle it, and the
         // pre-paint `set_edit_mode` below still clamps no-command switches.
-        self.editor.sync_edit_mode(self.edit_mode.edit_mode());
+        let mode_after = self.edit_mode.edit_mode();
+        let mut mode = mode_before;
+        let mut mode_switches = mode_switches.into_iter().peekable();
+        self.editor.sync_edit_mode(mode.clone());
 
         // Handle reedline events.
         let mut need_repaint = false;
-        for event in reedline_events {
-            match self.handle_event(prompt, event)? {
+        for (index, event) in reedline_events.into_iter().enumerate() {
+            // Once an event has switched the mode itself, that one counts.
+            if self.edit_mode.edit_mode() == mode_after {
+                // Settle the cursor after what ran so far, as the repaint
+                // between two batches would.
+                self.editor.set_edit_mode(mode.clone());
+                while let Some((_, next)) = mode_switches.next_if(|&(at, _)| at <= index) {
+                    self.editor.sync_edit_mode(next.clone());
+                    mode = next;
+                }
+                self.batch_mode = Some(mode.clone());
+            }
+            let status = self.handle_event(prompt, event);
+            self.batch_mode = None;
+            match status? {
                 EventStatus::Exits(signal) => {
                     // Check if we are merely suspended (to process an ExecuteHostCommand event)
                     // or if we're about to quit the editor.
@@ -2006,6 +2040,7 @@ impl Reedline {
                 }
             }
         }
+        self.editor.sync_edit_mode(self.edit_mode.edit_mode());
         // A command-less mode transition adopts a new rest policy via
         // `sync_edit_mode` but emits nothing to commit the cursor. Force the
         // settle (and a repaint) so it doesn't stay unsettled until the next
@@ -2947,6 +2982,15 @@ impl Reedline {
         status
     }
 
+    /// Relay the mode the running event was typed in to the editor.
+    fn sync_editor_to_running_mode(&mut self) {
+        let mode = match &self.batch_mode {
+            Some(mode) => mode.clone(),
+            None => self.edit_mode.edit_mode(),
+        };
+        self.editor.sync_edit_mode(mode);
+    }
+
     /// [`run_edit_commands`](Self::run_edit_commands) without ending history
     /// traversal, for the engine's own line moves inside a recalled entry.
     fn apply_edit_commands(&mut self, commands: &[EditCommand]) -> EditCommandStatus {
@@ -2957,7 +3001,7 @@ impl Reedline {
         // the commands run, double-stepping a mode-transition backstep like the
         // vi `Esc`→normal `MoveLeft`. The commands settle the cursor themselves,
         // and the pre-paint `set_edit_mode` makes the final commit.
-        self.editor.sync_edit_mode(self.edit_mode.edit_mode());
+        self.sync_editor_to_running_mode();
 
         // Run every command, but report the edit as applied if any command applied.
         // This mirrors `Multiple`, where any handled event wins.
@@ -3181,7 +3225,7 @@ impl Reedline {
                 .char_indices()
                 .nth(closed)
                 .map_or("", |(index, _)| &closers[index..]);
-            self.editor.sync_edit_mode(self.edit_mode.edit_mode());
+            self.sync_editor_to_running_mode();
             self.editor.replace_to_line_end(&accepted, left_over);
             return EventStatus::Handled;
         }
@@ -7761,6 +7805,39 @@ mod tests {
             ControlFlow::Break(Signal::Success(buf)) => assert_eq!(buf, "git commit"),
             other => panic!("expected submit, got {other:?}"),
         }
+    }
+
+    /// Keys that arrive together do what they do one at a time, also when one
+    /// of them switches the mode.
+    #[rstest]
+    #[case::esc_after_text(Box::<crate::Vi>::default(), "ab\u{1b}", "ab", 1)]
+    #[case::change(Box::<crate::Vi>::default(), "one two\u{1b}cwx\u{1b}", "one twx", 6)]
+    #[case::visual(Box::<crate::Vi>::default(), "abcd\u{1b}hvhdix", "axd", 2)]
+    #[case::helix_cut(Box::<crate::Helix>::default(), "ab\u{1b}d", "a", 0)]
+    fn a_batch_may_switch_the_mode(
+        #[case] edit_mode: Box<dyn EditMode>,
+        #[case] keys: &str,
+        #[case] buffer: &str,
+        #[case] cursor: usize,
+        #[values(1, 100)] batch: usize,
+    ) {
+        let mut rl = seam_engine(edit_mode);
+        let events: Vec<Event> = keys
+            .chars()
+            .map(|c| match c {
+                '\u{1b}' => Event::Key(key(KeyCode::Esc)),
+                c => Event::Key(ch(c)),
+            })
+            .collect();
+
+        for events in events.chunks(batch) {
+            rl.process_input_batch(&DefaultPrompt::default(), events.to_vec())
+                .map(|flow| assert!(matches!(flow, ControlFlow::Continue(()))))
+                .unwrap();
+        }
+
+        assert_eq!(rl.current_buffer_contents(), buffer);
+        assert_eq!(rl.current_insertion_point(), cursor);
     }
 
     #[test]
