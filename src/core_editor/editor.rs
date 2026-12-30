@@ -4781,7 +4781,8 @@ mod test {
             assert_eq!(editor.get_buffer(), rest);
         }
 
-        /// Results of vim, all from the cursor on byte `at`. A command run
+        /// Results of vim from the cursor on byte `at`, but for the two cases on
+        /// an empty line, where vim does nothing. A command run
         /// once per count got these wrong: the caret steps back at the line
         /// end, so the next run took text in front of it, and a yank took the
         /// same text again.
@@ -4800,6 +4801,11 @@ mod test {
         #[case::to_a_line_end("ab\ncd\nef", 1, "d2$", "b\ncd", "a\nef")]
         #[case::rest_of_the_line("ab cd", 4, "2D", "d", "ab c")]
         #[case::till_the_second("1a2a3", 0, "d2ta", "1a2", "a3")]
+        #[case::to_a_line_number("a\nb\nc\nd", 0, "d3gg", "a\nb\nc\n", "d")]
+        #[case::back_to_a_line_number("ab\ncd\nef", 6, "2dG", "cd\nef", "ab")]
+        #[case::left_from_an_empty_line("a\n\nb", 2, "2dh", "reg", "a\nb")]
+        #[case::chars_on_an_empty_line("\nabc", 0, "3x", "\n", "abc")]
+        #[case::found_on_another_line("foo bar\n  baz", 12, "2dTa", "reg", "foo bar\n  baz")]
         #[case::too_few_to_find("1a23", 0, "d2fa", "reg", "1a23")]
         fn a_count_goes_into_the_motion(
             #[case] buffer: &str,
