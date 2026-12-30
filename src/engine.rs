@@ -33,7 +33,7 @@ use {
             continue_hint_lines, escape_control, escape_control_keep_sgr, FrameClick, Painter,
             PainterSuspendedState, PromptLines, TerminalTakenSignal, W,
         },
-        prompt::{PromptEditMode, PromptHistorySearchStatus},
+        prompt::{PromptEditMode, PromptHistorySearchStatus, PromptViMode},
         result::{ReedlineError, ReedlineErrorVariants},
         terminal_extensions::{
             bracketed_paste::BracketedPasteGuard,
@@ -43,9 +43,10 @@ use {
             semantic_prompt::{Osc133ClickEventsMarkers, SemanticPromptMarkers},
         },
         utils::text_manipulation,
-        AbbrExpandContext, AutoPairAction, AutoPairContext, AutoPairs, EditCommand,
-        ExampleHighlighter, Highlighter, Menu, MenuEvent, MouseButton, Prompt, PromptHistorySearch,
-        ReedlineMenu, Signal, StatusLine, UndoBehavior, ValidationResult, Validator,
+        AbbrExpandContext, AutoPairAction, AutoPairContext, AutoPairs, Direction, EditCommand,
+        ExampleHighlighter, Highlighter, Menu, MenuEvent, MotionTarget, MouseButton, Prompt,
+        PromptHistorySearch, ReedlineMenu, Signal, StatusLine, UndoBehavior, ValidationResult,
+        Validator,
     },
     crossterm::{
         cursor::SetCursorStyle,
@@ -1839,10 +1840,30 @@ impl Reedline {
         spliced
     }
 
+    /// Translate and run a batch of input.
+    ///
+    /// A [`ReedlineEvent::SwitchMode`] moves the mode only when it runs, so the
+    /// keys after one wait until then and are read in the mode it lands in.
     fn process_input_batch(
         &mut self,
         prompt: &dyn Prompt,
         events: Vec<Event>,
+    ) -> Result<ControlFlow<Signal>> {
+        let mut events = events.into_iter();
+        loop {
+            let flow = self.process_input_until_switch(prompt, &mut events)?;
+            if flow.is_break() || events.len() == 0 {
+                return Ok(flow);
+            }
+        }
+    }
+
+    /// Translate and run `events` up to and including the first key bound to a
+    /// [`ReedlineEvent::SwitchMode`], leaving the rest in the iterator.
+    fn process_input_until_switch(
+        &mut self,
+        prompt: &dyn Prompt,
+        events: &mut std::vec::IntoIter<Event>,
     ) -> Result<ControlFlow<Signal>> {
         // Convert `Event` into `ReedlineEvent`. Also, fuse consecutive
         // `ReedlineEvent::EditCommand` into one. Also, if there're multiple
@@ -1887,12 +1908,12 @@ impl Reedline {
             // window: the drain loop has already stopped and `settle` has
             // already run by the time it is read, so it starts the *next*
             // batch instead, where it is handled as an ordinary submit.
-            for event in &events {
-                if let Some(c) = burst_char(event) {
+            for event in events.by_ref() {
+                if let Some(c) = burst_char(&event) {
                     coalesced.push(c);
                     continue;
                 }
-                if is_pasted_newline(event) {
+                if is_pasted_newline(&event) {
                     coalesced.push('\n');
                     continue;
                 }
@@ -1907,7 +1928,7 @@ impl Reedline {
                     }) => {
                         coalesced.push('\t');
                     }
-                    Event::Resize(x, y) => resize = Some((*x, *y)),
+                    Event::Resize(x, y) => resize = Some((x, y)),
                     // Release events and any other keys are paste artifacts here.
                     _ => {}
                 }
@@ -1926,7 +1947,7 @@ impl Reedline {
             self.edit_mode.set_menu_open(menu_open);
             // Where the batch's resize is among `reedline_events`, once there is one.
             let mut resize_at: Option<usize> = None;
-            for event in events {
+            for event in events.by_ref() {
                 // Reclassify a newline key (bare `Enter`, or `Ctrl-J` for a raw
                 // LF) that the oracle judges paste-embedded into a newline even
                 // when a full burst was NOT detected (a short fast paste, e.g.
@@ -1944,6 +1965,7 @@ impl Reedline {
                 if let Ok(event) = ReedlineRawEvent::try_from(event) {
                     let mode = self.edit_mode.edit_mode();
                     let event = self.edit_mode.parse_event(event);
+                    let switches_when_run = event.contains_switch_mode();
                     let switched = self.edit_mode.edit_mode() != mode;
                     if switched {
                         // What was typed so far belongs to the mode being left.
@@ -1989,6 +2011,9 @@ impl Reedline {
                             }
                             reedline_events.push(event);
                         }
+                    }
+                    if switches_when_run {
+                        break;
                     }
                 }
             }
@@ -2694,6 +2719,7 @@ impl Reedline {
             }
         }
 
+        let before = self.edit_mode.edit_mode();
         let mut status = self.edit_mode.handle_mode_specific_event(event.clone());
         if matches!(status, EventStatus::Inapplicable) {
             // Offering is not a query: the standby that accepts has already
@@ -2715,7 +2741,20 @@ impl Reedline {
             // afterwards leaves the settle to the pre-paint commit; a commit
             // under the block policy being left would re-widen the point.
             self.editor.clear_selection();
-            self.editor.sync_edit_mode(after);
+            self.editor.sync_edit_mode(after.clone());
+        }
+        if matches!(status, EventStatus::Handled) {
+            // What runs after the switch, in the same event too, belongs to
+            // the new mode.
+            self.batch_mode = None;
+            // Leaving vi insert steps the caret back, as `Esc` does.
+            if before == PromptEditMode::Vi(PromptViMode::Insert)
+                && after == PromptEditMode::Vi(PromptViMode::Normal)
+            {
+                self.run_edit_commands(&[EditCommand::Move(MotionTarget::Grapheme(
+                    Direction::Backward,
+                ))]);
+            }
         }
         status
     }
@@ -4122,7 +4161,7 @@ mod tests {
     use crate::terminal_extensions::semantic_prompt::PromptKind;
     use crate::{
         ColumnarMenu, CompletionOrigin, CompletionResult, DefaultPrompt, Direction, FindStop,
-        ListMenu, MenuBuilder, MotionTarget, PromptHelixMode, PromptViMode, Span, Suggestion,
+        ListMenu, MenuBuilder, PromptHelixMode, Span, Suggestion,
     };
     use rstest::rstest;
     use std::borrow::Cow;
@@ -7854,6 +7893,43 @@ mod tests {
         }
     }
 
+    fn vi_switching_on_alt_q() -> Box<dyn EditMode> {
+        machine_switching_on_alt(false, 'q', PromptEditMode::Vi(PromptViMode::Normal))
+    }
+
+    fn helix_switching_on_alt_q() -> Box<dyn EditMode> {
+        machine_switching_on_alt(true, 'q', PromptEditMode::Helix(PromptHelixMode::Normal))
+    }
+
+    /// The rest of a binding that switches runs in the mode it switched to,
+    /// where the caret cannot pass the last grapheme.
+    #[test]
+    fn an_edit_after_a_switch_in_one_binding_runs_in_the_new_mode() {
+        let mut insert = crate::default_vi_insert_keybindings();
+        insert.add_binding(
+            KeyModifiers::ALT,
+            KeyCode::Char('q'),
+            ReedlineEvent::Multiple(vec![
+                ReedlineEvent::SwitchMode(PromptEditMode::Vi(PromptViMode::Normal)),
+                ReedlineEvent::Edit(vec![EditCommand::MoveRight { select: false }]),
+                ReedlineEvent::Edit(vec![EditCommand::InsertChar('x')]),
+            ]),
+        );
+        let mut rl = seam_engine(Box::new(crate::Vi::new(
+            insert,
+            crate::default_vi_normal_keybindings(),
+            crate::default_vi_visual_keybindings(),
+        )));
+
+        type_each(&mut rl, &[ch('a'), ch('b')]);
+        drive(
+            &mut rl,
+            &[KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT)],
+        );
+
+        assert_eq!(rl.current_buffer_contents(), "axb");
+    }
+
     /// Keys that arrive together do what they do one at a time, also when one
     /// of them switches the mode.
     #[rstest]
@@ -7861,6 +7937,8 @@ mod tests {
     #[case::change(Box::<crate::Vi>::default(), "one two\u{1b}cwx\u{1b}", "one twx", 6)]
     #[case::visual(Box::<crate::Vi>::default(), "abcd\u{1b}hvhdix", "axd", 2)]
     #[case::helix_cut(Box::<crate::Helix>::default(), "ab\u{1b}d", "a", 0)]
+    #[case::bound_switch(vi_switching_on_alt_q(), "abcd\u{1b}hix\u{11}x", "abcd", 2)]
+    #[case::helix_bound_switch(helix_switching_on_alt_q(), "ab\u{11}d", "a", 0)]
     fn a_batch_may_switch_the_mode(
         #[case] edit_mode: Box<dyn EditMode>,
         #[case] keys: &str,
@@ -7873,6 +7951,7 @@ mod tests {
             .chars()
             .map(|c| match c {
                 '\u{1b}' => Event::Key(key(KeyCode::Esc)),
+                '\u{11}' => Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT)),
                 c => Event::Key(ch(c)),
             })
             .collect();

@@ -1413,7 +1413,23 @@ pub enum ReedlineEvent {
     /// the next event in the list instead. A target naming the mode already
     /// active is declined the same way, so a binding built as
     /// `UntilFound([SwitchMode(A), SwitchMode(B)])` toggles between the two.
+    ///
+    /// Going from vi insert to vi normal steps the cursor back one grapheme,
+    /// as `Esc` does.
     SwitchMode(PromptEditMode),
+}
+
+impl ReedlineEvent {
+    /// Whether the event is or holds a [`SwitchMode`](ReedlineEvent::SwitchMode).
+    pub(crate) fn contains_switch_mode(&self) -> bool {
+        match self {
+            ReedlineEvent::SwitchMode(_) => true,
+            ReedlineEvent::Multiple(events) | ReedlineEvent::UntilFound(events) => {
+                events.iter().any(Self::contains_switch_mode)
+            }
+            _ => false,
+        }
+    }
 }
 
 /// What handling a [`ReedlineEvent`] came to.
