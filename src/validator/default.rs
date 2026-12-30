@@ -16,20 +16,12 @@ impl Validator for DefaultValidator {
 fn incomplete(line: &str) -> bool {
     let mut balance: Vec<char> = Vec::new();
     let mut in_quotes = false;
-    let mut escaped = false;
 
     for c in line.chars() {
         if in_quotes {
-            // Brackets inside a quoted string are text, not syntax, and an
-            // escaped quote does not end the string: `echo "("` and
-            // `echo "a \" ("` are both complete lines
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_quotes = false;
-            }
+            // Brackets inside a quoted string are text, not syntax. A
+            // backslash is text as well, or `cd "C:\Users\"` would never end.
+            in_quotes = c != '"';
         } else if c == '"' {
             in_quotes = true;
         } else if c == '{' {
@@ -53,7 +45,6 @@ fn incomplete(line: &str) -> bool {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::ValidationResult;
     use rstest::rstest;
 
     #[rstest]
@@ -61,27 +52,13 @@ mod test {
     #[case("(([[]]", true)]
     #[case("{[}]", true)]
     #[case("{[]}{()}", false)]
-    fn test_incomplete_brackets(#[case] input: &str, #[case] expected: bool) {
+    #[case(r#"echo "(""#, false)]
+    #[case(r#"echo "(" ("#, true)]
+    #[case(r#"echo "abc"#, true)]
+    #[case(r#"cd "C:\Users\""#, false)]
+    fn test_incomplete(#[case] input: &str, #[case] expected: bool) {
         let result = incomplete(input);
 
         assert_eq!(result, expected);
-    }
-
-    #[rstest]
-    #[case("echo \"(\"", ValidationResult::Complete)]
-    #[case("echo \")\"", ValidationResult::Complete)]
-    #[case("echo \"a \\\" (\"", ValidationResult::Complete)]
-    #[case("echo \"(\" (", ValidationResult::Incomplete)]
-    #[case("echo \"abc", ValidationResult::Incomplete)]
-    #[case("echo (", ValidationResult::Incomplete)]
-    fn test_validate_ignores_brackets_in_quotes(
-        #[case] input: &str,
-        #[case] expected: ValidationResult,
-    ) {
-        assert!(matches!(
-            (DefaultValidator.validate(input), expected),
-            (ValidationResult::Complete, ValidationResult::Complete)
-                | (ValidationResult::Incomplete, ValidationResult::Incomplete)
-        ));
     }
 }
