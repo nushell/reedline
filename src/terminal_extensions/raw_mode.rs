@@ -16,7 +16,8 @@
 //! still set leaves it set for the editor and for every later process in
 //! that console. crossterm's raw mode leaves the flag alone, yet its event
 //! reader expects key events, not VT sequences, so entering raw mode clears
-//! it.
+//! it. A program can also set it while the editor already waits, so
+//! `input` clears it again after each event and each poll without one.
 
 use std::io;
 
@@ -34,18 +35,28 @@ pub(crate) fn enable() -> io::Result<()> {
         let _ = keep_output_processing(&tty);
     }
     #[cfg(windows)]
+    clear_virtual_terminal_input();
+    Ok(())
+}
+
+/// Turns virtual terminal input off if a program in the console turned it on
+#[cfg(windows)]
+pub(super) fn clear_virtual_terminal_input() {
     if let Some(console) = super::tty_mode::console() {
         // Failing here leaves the console as it was: no worse than before.
         let _ = disable_virtual_terminal_input(&console);
     }
-    Ok(())
 }
 
 /// Clears `ENABLE_VIRTUAL_TERMINAL_INPUT` on `console`, so keys arrive as
 /// key events crossterm can decode
 #[cfg(windows)]
 fn disable_virtual_terminal_input(console: &crossterm_winapi::ConsoleMode) -> io::Result<()> {
-    console.set_mode(console.mode()? & !ENABLE_VIRTUAL_TERMINAL_INPUT)
+    let mode = console.mode()?;
+    if mode & ENABLE_VIRTUAL_TERMINAL_INPUT != 0 {
+        console.set_mode(mode & !ENABLE_VIRTUAL_TERMINAL_INPUT)?;
+    }
+    Ok(())
 }
 
 /// Turns output processing back on for `tty`, with `\n` written as `\r\n`
@@ -119,7 +130,7 @@ mod tests {
 
 #[cfg(all(test, windows))]
 mod windows_tests {
-    use super::{enable, ENABLE_VIRTUAL_TERMINAL_INPUT};
+    use super::{clear_virtual_terminal_input, enable, ENABLE_VIRTUAL_TERMINAL_INPUT};
     use crate::terminal_extensions::tty_mode::{console, TtyModeGuard};
 
     // One test only: the console mode belongs to the whole process, so a
@@ -142,10 +153,18 @@ mod windows_tests {
 
         enable().unwrap();
         let in_raw_mode = console.mode().unwrap();
+        // A background program turns it on while the editor waits
+        console
+            .set_mode(in_raw_mode | ENABLE_VIRTUAL_TERMINAL_INPUT)
+            .unwrap();
+        clear_virtual_terminal_input();
+        let after_clearing = console.mode().unwrap();
         crossterm::terminal::disable_raw_mode().unwrap();
         let after_raw_mode = console.mode().unwrap();
 
         assert_eq!(in_raw_mode & ENABLE_VIRTUAL_TERMINAL_INPUT, 0);
+        // Only that flag changes, raw mode stays on.
+        assert_eq!(after_clearing, in_raw_mode);
         // Later processes in the console get it back healthy too.
         assert_eq!(after_raw_mode & ENABLE_VIRTUAL_TERMINAL_INPUT, 0);
     }
