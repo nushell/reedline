@@ -438,8 +438,15 @@ impl Editor {
             #[cfg(feature = "system_clipboard")]
             EditCommand::OnSystemClipboard(_) => (),
             EditCommand::Repeat { .. } => (),
-            EditCommand::CutTextObject { text_object } => self.cut_text_object(*text_object),
-            EditCommand::CopyTextObject { text_object } => self.copy_text_object(*text_object),
+            EditCommand::CutTextObject { text_object } => {
+                self.operate_on_text_object(*text_object, OperatorVerb::Cut, count)
+            }
+            EditCommand::ChangeTextObject { text_object } => {
+                self.operate_on_text_object(*text_object, OperatorVerb::Change, count)
+            }
+            EditCommand::CopyTextObject { text_object } => {
+                self.operate_on_text_object(*text_object, OperatorVerb::Copy, count)
+            }
             EditCommand::AddTextObject { text_object } => self.add_text_object(*text_object),
             EditCommand::RemoveTextObject { text_object } => self.remove_text_object(*text_object),
             EditCommand::ReplaceTextObject { old, new } => self.replace_text_object(*old, *new),
@@ -470,6 +477,7 @@ impl Editor {
                     | EditCommand::AddTextObject { .. }
                     | EditCommand::RemoveTextObject { .. }
                     | EditCommand::CutTextObject { .. }
+                    | EditCommand::ChangeTextObject { .. }
                     | EditCommand::CopyTextObject { .. }
             );
         if !leaves_selection {
@@ -2075,11 +2083,67 @@ impl Editor {
         self.matching_pair_group_text_object_range(text_object_scope, pairs, check_next)
     }
 
+    /// The lines of the paragraph under the cursor, from the start of the first
+    /// one to a position on the last one, or `None` if there are fewer than `count`.
+    ///
+    /// A run of blank lines counts as an object of its own, as in vim. Around
+    /// takes a paragraph with the blank lines after it, or the ones before it if
+    /// there are none after it. From a blank line it takes the blank lines and
+    /// the paragraph after them. `count` takes that many objects in a row.
+    fn paragraph_lines(&self, scope: TextObjectScope, count: usize) -> Option<Range<usize>> {
+        let buf = self.get_buffer();
+        let is_blank = |pos| line::first_non_blank(buf, pos).is_none();
+        let run_start = |pos| {
+            let mut start = line::start_of_line(buf, pos);
+            let blank = is_blank(start);
+            while start > 0 && is_blank(start - 1) == blank {
+                start = line::start_of_line(buf, start - 1);
+            }
+            start
+        };
+
+        let mut start = run_start(self.insertion_point());
+        let on_blank = is_blank(start);
+        let runs = match scope {
+            TextObjectScope::Inner => count,
+            TextObjectScope::Around => count.saturating_mul(2),
+        };
+
+        let mut taken = 0;
+        let mut last = start;
+        let mut next = Some(start);
+        while let Some(run) = next.filter(|_| taken < runs) {
+            let blank = is_blank(run);
+            while let Some(pos) = next.filter(|pos| is_blank(*pos) == blank) {
+                last = pos;
+                next = line::start_of_next_line(buf, pos);
+            }
+            taken += 1;
+        }
+
+        if taken < runs {
+            // Around a paragraph at the end of the buffer only the blank lines
+            // after it are missing.
+            if scope == TextObjectScope::Inner || on_blank || taken + 1 < runs {
+                return None;
+            }
+            if start > 0 {
+                start = run_start(start - 1);
+            }
+        }
+        Some(start..last)
+    }
+
     /// Get the bounds for a text object operation
     fn text_object_range(&self, text_object: TextObject) -> Option<Range<usize>> {
         match text_object.object_type {
             TextObjectType::Word => Some(self.word_text_object_range(text_object.scope)),
             TextObjectType::BigWord => Some(self.big_word_text_object_range(text_object.scope)),
+            TextObjectType::Paragraph => {
+                let lines = self.paragraph_lines(text_object.scope, 1)?;
+                let buf = self.get_buffer();
+                Some(lines.start..line::start_of_next_line(buf, lines.end).unwrap_or(buf.len()))
+            }
             TextObjectType::Brackets(brackets_type) => self.bracket_text_object_range(
                 text_object.scope,
                 brackets_type,
@@ -2102,9 +2166,9 @@ impl Editor {
     }
 
     /// The range inside the pair around the cursor and the byte lengths of its
-    /// two delimiters, or `None` for a word. The lengths come from the buffer,
-    /// since `AnyPair` and the `All` groups only know which pair they matched
-    /// once it is found.
+    /// two delimiters, or `None` for a word or paragraph. The lengths come from
+    /// the buffer, since `AnyPair` and the `All` groups only know which pair they
+    /// matched once it is found.
     fn surrounding_pair(
         &self,
         text_object: TextObjectType,
@@ -2122,15 +2186,23 @@ impl Editor {
         Some((inner, left_len, right_len))
     }
 
-    fn cut_text_object(&mut self, text_object: TextObject) {
-        if let Some(range) = self.text_object_range(text_object) {
-            self.cut_range(range);
-        }
-    }
-
-    fn copy_text_object(&mut self, text_object: TextObject) {
-        if let Some(range) = self.text_object_range(text_object) {
-            self.copy_range(range);
+    /// Run `verb` on a text object: on whole lines for a paragraph, which is
+    /// also the only one to use `count`, and on the exact range for the others.
+    fn operate_on_text_object(
+        &mut self,
+        text_object: TextObject,
+        verb: OperatorVerb,
+        count: usize,
+    ) {
+        let (range, granularity) = match text_object.object_type {
+            TextObjectType::Paragraph => (
+                self.paragraph_lines(text_object.scope, count),
+                Granularity::LineWise,
+            ),
+            _ => (self.text_object_range(text_object), Granularity::CharWise),
+        };
+        if let Some(range) = range {
+            self.operate(Cursor::new(range.start, range.end), verb, granularity);
         }
     }
 
@@ -2475,6 +2547,16 @@ mod test {
     use crate::{Direction, FindStop, WordEdge, WordKind};
     use pretty_assertions::assert_eq;
     use rstest::rstest;
+
+    impl Editor {
+        fn cut_text_object(&mut self, text_object: TextObject) {
+            self.operate_on_text_object(text_object, OperatorVerb::Cut, 1);
+        }
+
+        fn copy_text_object(&mut self, text_object: TextObject) {
+            self.operate_on_text_object(text_object, OperatorVerb::Copy, 1);
+        }
+    }
 
     fn editor_with(buffer: &str) -> Editor {
         let mut editor = Editor::default();
@@ -5057,6 +5139,55 @@ mod test {
             assert_eq!(h.editor.insertion_point(), at);
             assert_eq!(h.editor.cut_buffer.get().0, expected_reg);
             assert_eq!(h.vi.edit_mode(), PromptEditMode::Vi(PromptViMode::Normal));
+        }
+
+        #[rstest]
+        // Inside: the lines up to a blank one, from any of them.
+        #[case::dip("x\n\na\nb\n\nc", 5, "dip", "x\n\n\nc", "a\nb\n")]
+        #[case::dip_only_paragraph("a\nb", 0, "dip", "", "a\nb")]
+        #[case::dip_last("x\n\na\nb", 3, "dip", "x\n", "a\nb")]
+        #[case::dip_on_blank_lines("a\n\n \t\nb", 2, "dip", "a\nb", "\n \t\n")]
+        #[case::dip_whitespace_line_separates("a\n  \nb", 0, "dip", "  \nb", "a\n")]
+        #[case::dip_crlf("a\r\nb\r\n\r\nc", 0, "dip", "\r\nc", "a\r\nb\r\n")]
+        // Around: the blank lines after it too, or before it if none follow.
+        #[case::dap("x\n\na\nb\n\nc", 3, "dap", "x\n\nc", "a\nb\n\n")]
+        #[case::dap_last("x\n\na\nb", 3, "dap", "x", "\na\nb")]
+        #[case::dap_only_paragraph("a\nb", 0, "dap", "", "a\nb")]
+        #[case::dap_on_blank_line("x\n\na\nb\n\nc", 2, "dap", "x\n\nc", "\na\nb\n")]
+        #[case::dap_on_blank_lines_at_the_end("a\n\n\n", 3, "dap", "a\n\n\n", "reg")]
+        // A run of blank lines counts as one object inside.
+        #[case::counted_dip("a\n\nb\n\nc", 0, "2dip", "b\n\nc", "a\n\n")]
+        #[case::counted_dap("a\n\nb\n\nc", 0, "2dap", "c", "a\n\nb\n\n")]
+        #[case::counted_dap_to_the_end("x\n\na\n\nb", 3, "2dap", "x", "\na\n\nb")]
+        #[case::dip_count_past_the_end("x\n\na\n\nb", 3, "4dip", "x\n\na\n\nb", "reg")]
+        #[case::dap_count_past_the_end("x\n\na\n\nb", 3, "3dap", "x\n\na\n\nb", "reg")]
+        // Change keeps a line to type on.
+        #[case::cip("x\n\na\nb\n\nc", 5, "cipZ", "x\n\nZ\n\nc", "a\nb")]
+        #[case::cap("x\n\na\nb\n\nc", 3, "capZ", "x\n\nZ\nc", "a\nb\n")]
+        #[case::counted_cap("a\n\nb\n\nc", 0, "2capZ", "Z\nc", "a\n\nb\n")]
+        #[case::yip("x\n\na\nb\n\nc", 3, "yip", "x\n\na\nb\n\nc", "a\nb\n")]
+        #[case::counted_yap("a\n\nb\n\nc", 0, "2yap", "a\n\nb\n\nc", "a\n\nb\n\n")]
+        #[case::repeat("a\n\nb\n\nc", 0, "dap.", "c", "b\n\n")]
+        fn paragraph_text_objects(
+            #[case] buf: &str,
+            #[case] at: usize,
+            #[case] keys: &str,
+            #[case] expected_buf: &str,
+            #[case] expected_reg: &str,
+        ) {
+            let mut h = Harness::new(buf, at);
+
+            h.keys(keys);
+
+            assert_eq!(h.editor.get_buffer(), expected_buf);
+            assert_eq!(h.editor.cut_buffer.get().0, expected_reg);
+        }
+
+        #[test]
+        fn a_cut_paragraph_is_pasted_as_lines() {
+            let mut h = Harness::new("a\nb\n\nc", 0);
+            h.keys("dapp");
+            assert_eq!(h.editor.get_buffer(), "c\na\nb\n");
         }
 
         #[test]

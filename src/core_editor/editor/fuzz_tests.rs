@@ -98,7 +98,7 @@ fn offset(rng: &mut Rng) -> usize {
 }
 
 fn object_type(rng: &mut Rng) -> TextObjectType {
-    match rng.below(6) {
+    match rng.below(7) {
         0 => TextObjectType::Word,
         1 => TextObjectType::BigWord,
         2 => TextObjectType::Brackets(rng.pick(&[
@@ -115,6 +115,7 @@ fn object_type(rng: &mut Rng) -> TextObjectType {
             TextObjectQuote::All,
         ])),
         4 => TextObjectType::AnyPair,
+        5 => TextObjectType::Paragraph,
         _ => TextObjectType::Pair {
             left: a_char(rng),
             right: a_char(rng),
@@ -339,6 +340,9 @@ pub(crate) fn command(rng: &mut Rng, depth: usize) -> EditCommand {
             command: Box::new(command(rng, depth - 1)),
         },
         Kind::CutTextObject => EditCommand::CutTextObject {
+            text_object: text_object(rng),
+        },
+        Kind::ChangeTextObject => EditCommand::ChangeTextObject {
             text_object: text_object(rng),
         },
         Kind::CopyTextObject => EditCommand::CopyTextObject {

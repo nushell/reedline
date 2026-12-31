@@ -263,6 +263,7 @@ An operator can take a text object instead, `i` for inside and `a` for around:
 | Object | Selects |
 | --- | --- |
 | `w`, `W` | A word or WORD |
+| `p` | A paragraph, the lines up to a blank one. `ap` takes the blank lines after it too |
 | `b` | The enclosing brackets |
 | `q` | The enclosing quotes |
 
