@@ -229,6 +229,7 @@ impl Vi {
                     self.cache.clear();
                     event
                 } else {
+                    self.cache.clear();
                     ReedlineEvent::None
                 }
             }
@@ -1607,5 +1608,25 @@ mod test {
             ReedlineEvent::CtrlC
         );
         assert!(vi.cache.is_empty());
+    }
+
+    #[test]
+    fn an_unbound_chord_abandons_a_pending_sequence() {
+        let mut vi = Vi {
+            mode: ViMode::Normal,
+            ..Default::default()
+        };
+        let _ = vi.parse_event(key(KeyCode::Char('d'), KeyModifiers::NONE));
+        let _ = vi.parse_event(key(KeyCode::Char('x'), KeyModifiers::CONTROL));
+
+        // `w` is a motion again, not the target of `d`.
+        assert_eq!(
+            vi.parse_event(key(KeyCode::Char('w'), KeyModifiers::NONE)),
+            Vi {
+                mode: ViMode::Normal,
+                ..Default::default()
+            }
+            .parse_event(key(KeyCode::Char('w'), KeyModifiers::NONE))
+        );
     }
 }
