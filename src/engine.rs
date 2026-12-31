@@ -3717,7 +3717,10 @@ impl Reedline {
             }
         }
 
-        let (before_cursor, after_cursor) = styled_text.render_around_insertion_point(
+        // The frame layout draws from `bare_buffer` spans and never reads
+        // `before_cursor`; only the text after the cursor is still needed for
+        // `Painter::move_cursor_to_end` on exit.
+        let after_cursor = styled_text.render_after_insertion_point(
             cursor_position_in_buffer,
             prompt,
             use_ansi_coloring,
@@ -3781,21 +3784,14 @@ impl Reedline {
         let lines = if hint_replaces_closers {
             // The exit path reprints what follows the cursor, which is still
             // the closers, not the hint drawn over them.
-            PromptLines::new(
-                prompt,
-                self.prompt_edit_mode(),
-                None,
-                &before_cursor,
-                "",
-                &hint,
-            )
-            .with_exit_after_cursor(&after_cursor)
+            PromptLines::new(prompt, self.prompt_edit_mode(), None, "", "", &hint)
+                .with_exit_after_cursor(&after_cursor)
         } else {
             PromptLines::new(
                 prompt,
                 self.prompt_edit_mode(),
                 None,
-                &before_cursor,
+                "",
                 &after_cursor,
                 &hint,
             )
@@ -12713,5 +12709,58 @@ mod tests {
         if let Some((width, _)) = before.iter().chain(after).next_back() {
             assert_eq!(rl.painter.screen_width(), *width);
         }
+    }
+
+    #[test]
+    fn buffer_paint_skips_before_cursor_render_and_keeps_exit_reprint() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingMultilinePrompt(AtomicUsize);
+        impl Prompt for CountingMultilinePrompt {
+            fn render_prompt_left(&self) -> Cow<'_, str> {
+                "p".into()
+            }
+            fn render_prompt_right(&self) -> Cow<'_, str> {
+                "".into()
+            }
+            fn render_prompt_indicator(&self, _: PromptEditMode) -> Cow<'_, str> {
+                "> ".into()
+            }
+            fn render_prompt_multiline_indicator(&self) -> Cow<'_, str> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                "::: ".into()
+            }
+            fn render_prompt_history_search_indicator(
+                &self,
+                _: PromptHistorySearch,
+            ) -> Cow<'_, str> {
+                "? ".into()
+            }
+        }
+
+        let prompt = CountingMultilinePrompt(AtomicUsize::new(0));
+        let mut rl = Reedline::create().with_ansi_colors(false);
+        rl.painter = Painter::new(W::screen(40, 10));
+        rl.painter.handle_resize(40, 10);
+        rl.painter.force_prompt_anchored_for_test(0);
+        rl.run_edit_commands(&[EditCommand::InsertString("ab\ncd".into())]);
+
+        // Cursor at end: only `PromptLines::new` reads the multiline indicator,
+        // not a legacy `render_around_insertion_point` pass over the prefix.
+        rl.repaint(&prompt).unwrap();
+        assert_eq!(prompt.0.load(Ordering::Relaxed), 1);
+        assert_eq!(rl.painter.exit_after_cursor_for_test(), None);
+        let rows = rl.painter.screen_rows_for_test();
+        assert_eq!(rows[..2], ["p> ab", "::: cd"]);
+
+        // Cursor in the middle: the suffix is still captured for the exit path.
+        for _ in 0..4 {
+            rl.run_edit_commands(&[EditCommand::MoveLeft { select: false }]);
+        }
+        rl.repaint(&prompt).unwrap();
+        assert_eq!(rl.painter.exit_after_cursor_for_test(), Some("b\n::: cd"));
+        rl.painter.move_cursor_to_end().unwrap();
+        let rows = rl.painter.screen_rows_for_test();
+        assert_eq!(rows[..2], ["p> ab", "::: cd"]);
     }
 }
