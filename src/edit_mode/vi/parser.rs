@@ -1,6 +1,10 @@
 use super::command::{parse_command, Command};
 use super::motion::{parse_motion, Motion};
-use crate::{edit_mode::vi::ViMode, EditCommand, ReedlineEvent, Vi};
+use crate::{
+    core_editor::MAX_COUNT,
+    edit_mode::{push_count_digit, vi::ViMode},
+    EditCommand, ReedlineEvent, Vi,
+};
 use std::iter::Peekable;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,7 +106,7 @@ impl ParsedViSequence {
         self.multiplier
             .unwrap_or(1)
             .saturating_mul(self.count.unwrap_or(1))
-            .min(u16::MAX as usize)
+            .min(MAX_COUNT)
     }
 
     /// Whether the sequence named a register reedline does not have, and is
@@ -235,8 +239,8 @@ impl ParsedViSequence {
 
 /// `raw_events` run `count` times over.
 fn repeat_events(raw_events: Vec<ReedlineOption>, count: usize) -> ReedlineEvent {
-    let events = std::iter::repeat_n(raw_events, count)
-        .flatten()
+    let events = raw_events
+        .into_iter()
         .filter_map(ReedlineOption::into_reedline_event)
         .collect::<Vec<ReedlineEvent>>();
 
@@ -244,7 +248,7 @@ fn repeat_events(raw_events: Vec<ReedlineOption>, count: usize) -> ReedlineEvent
         // TODO: Clarify if the `contains(ReedlineEvent::None)` path is relevant
         ReedlineEvent::None
     } else {
-        ReedlineEvent::Multiple(events)
+        ReedlineEvent::Multiple(events).repeated(count)
     }
 }
 
@@ -300,26 +304,23 @@ impl Change {
     }
 }
 
-fn parse_number<'iter, I>(input: &mut Peekable<I>) -> Option<usize>
+pub(super) fn parse_number<'iter, I>(input: &mut Peekable<I>) -> Option<usize>
 where
     I: Iterator<Item = &'iter char>,
 {
     match input.peek() {
         Some('0') => None,
         Some(x) if x.is_ascii_digit() => {
-            let mut count: usize = 0;
+            let mut count = None;
             while let Some(&c) = input.peek() {
                 if let Some(d) = c.to_digit(10) {
                     let _ = input.next();
-                    count = count
-                        .saturating_mul(10)
-                        .saturating_add(d as usize)
-                        .min(u16::MAX as usize);
+                    count = Some(push_count_digit(count, d));
                 } else {
-                    return Some(count);
+                    break;
                 }
             }
-            Some(count)
+            count
         }
         _ => None,
     }
@@ -446,6 +447,14 @@ mod tests {
             count,
             command: Box::new(command),
         }])
+    }
+
+    /// The event a motion or command with a count of 2 comes out as.
+    fn twice(event: ReedlineEvent) -> ReedlineEvent {
+        ReedlineEvent::Repeat {
+            count: 2,
+            event: Box::new(ReedlineEvent::Multiple(vec![event])),
+        }
     }
 
     /// The text object a `<verb>i<char>` / `<verb>a<char>` sequence builds.
@@ -828,13 +837,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case(&['2', 'k'], ReedlineEvent::Multiple(vec![ReedlineEvent::UntilFound(vec![
-                ReedlineEvent::MenuUp,
-                ReedlineEvent::Up,
-            ]), ReedlineEvent::UntilFound(vec![
-                ReedlineEvent::MenuUp,
-                ReedlineEvent::Up,
-            ])]))]
+    #[case(&['2', 'k'], twice(ReedlineEvent::UntilFound(vec![ ReedlineEvent::MenuUp, ReedlineEvent::Up, ])))]
     #[case(&['k'], ReedlineEvent::Multiple(vec![ReedlineEvent::UntilFound(vec![
                 ReedlineEvent::MenuUp,
                 ReedlineEvent::Up,
@@ -843,16 +846,7 @@ mod tests {
         ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Move(MotionTarget::Word { kind: WordKind::Word, edge: WordEdge::Start, direction: Direction::Forward })])]))]
     #[case(&['W'],
         ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Move(MotionTarget::Word { kind: WordKind::LongWord, edge: WordEdge::Start, direction: Direction::Forward })])]))]
-    #[case(&['2', 'l'], ReedlineEvent::Multiple(vec![
-        ReedlineEvent::UntilFound(vec![
-                ReedlineEvent::HistoryHintComplete,
-                ReedlineEvent::MenuRight,
-                ReedlineEvent::Edit(vec![EditCommand::MoveRight{select:false}]),
-            ]),ReedlineEvent::UntilFound(vec![
-                ReedlineEvent::HistoryHintComplete,
-                ReedlineEvent::MenuRight,
-                ReedlineEvent::Edit(vec![EditCommand::MoveRight{select:false}]),
-            ]) ]))]
+    #[case(&['2', 'l'], twice(ReedlineEvent::UntilFound(vec![ ReedlineEvent::HistoryHintComplete, ReedlineEvent::MenuRight, ReedlineEvent::Edit(vec![EditCommand::MoveRight{select:false}]), ])))]
     #[case(&['l'], ReedlineEvent::Multiple(vec![ReedlineEvent::UntilFound(vec![
                 ReedlineEvent::HistoryHintComplete,
                 ReedlineEvent::MenuRight,
@@ -863,25 +857,16 @@ mod tests {
     #[case(&['g', 'g'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Move(MotionTarget::BufferEdge(Direction::Backward))])]))]
     #[case(&['g', 'e'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Move(word(WordKind::Word, WordEdge::End, Direction::Backward))])]))]
     #[case(&['g', 'E'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Move(word(WordKind::LongWord, WordEdge::End, Direction::Backward))])]))]
-    #[case(&['2', 'g', 'e'], ReedlineEvent::Multiple(vec![
-        ReedlineEvent::Edit(vec![EditCommand::Move(word(WordKind::Word, WordEdge::End, Direction::Backward))]),
-        ReedlineEvent::Edit(vec![EditCommand::Move(word(WordKind::Word, WordEdge::End, Direction::Backward))]),
-    ]))]
+    #[case(&['2', 'g', 'e'], twice(ReedlineEvent::Edit(vec![EditCommand::Move(word(WordKind::Word, WordEdge::End, Direction::Backward))])))]
     #[case(&['G'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Move(MotionTarget::BufferEdge(Direction::Forward))])]))]
     #[case(&['i'], ReedlineEvent::Multiple(vec![ReedlineEvent::Repaint]))]
     #[case(&['a'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::MoveRight{select:false}])]))]
     #[case(&['A'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::MoveToLineEnd{select:false}])]))]
     #[case(&['I'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::MoveToLineStart{select:false}])]))]
     #[case(&['p'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::PasteCutBufferAfter])]))]
-    #[case(&['2', 'p'], ReedlineEvent::Multiple(vec![
-        ReedlineEvent::Edit(vec![EditCommand::PasteCutBufferAfter]),
-        ReedlineEvent::Edit(vec![EditCommand::PasteCutBufferAfter])
-        ]))]
+    #[case(&['2', 'p'], twice(ReedlineEvent::Edit(vec![EditCommand::PasteCutBufferAfter])))]
     #[case(&['u'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Undo])]))]
-    #[case(&['2', 'u'], ReedlineEvent::Multiple(vec![
-        ReedlineEvent::Edit(vec![EditCommand::Undo]),
-        ReedlineEvent::Edit(vec![EditCommand::Undo])
-        ]))]
+    #[case(&['2', 'u'], twice(ReedlineEvent::Edit(vec![EditCommand::Undo])))]
     #[case(&['d', 'd'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Cut { target: MotionTarget::LineEdge(Direction::Forward), granularity: Granularity::LineWise }])]))]
     #[case(&['d', 'w'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Cut { target: word(WordKind::Word, WordEdge::Start, Direction::Forward), granularity: Granularity::CharWise }])]))]
     #[case(&['d', 'W'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Cut { target: word(WordKind::LongWord, WordEdge::Start, Direction::Forward), granularity: Granularity::CharWise }])]))]
@@ -1074,11 +1059,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case(&['2', 'k'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![
-                EditCommand::MoveLineUp { select: true },
-            ]), ReedlineEvent::Edit(vec![
-                EditCommand::MoveLineUp { select: true },
-            ])]))]
+    #[case(&['2', 'k'], twice(ReedlineEvent::Edit(vec![ EditCommand::MoveLineUp { select: true }, ])))]
     #[case(&['k'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::MoveLineUp { select: true }])]))]
     #[case(&['w'],
         ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Extend(MotionTarget::Word { kind: WordKind::Word, edge: WordEdge::Start, direction: Direction::Forward })])]))]
@@ -1086,10 +1067,7 @@ mod tests {
         ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Extend(MotionTarget::Word { kind: WordKind::LongWord, edge: WordEdge::Start, direction: Direction::Forward })])]))]
     // `h`/`l` only extend in visual, like `j`/`k`: accepting a hint would
     // insert text under a held selection, and a menu has no claim on them.
-    #[case(&['2', 'l'], ReedlineEvent::Multiple(vec![
-        ReedlineEvent::Edit(vec![EditCommand::MoveRight{select:true}]),
-        ReedlineEvent::Edit(vec![EditCommand::MoveRight{select:true}]),
-    ]))]
+    #[case(&['2', 'l'], twice(ReedlineEvent::Edit(vec![EditCommand::MoveRight{select:true}])))]
     #[case(&['l'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::MoveRight{select:true}])]))]
     #[case(&['h'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::MoveLeft{select:true}])]))]
     #[case(&['0'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Extend(MotionTarget::LineEdge(Direction::Backward))])]))]
@@ -1100,15 +1078,9 @@ mod tests {
     #[case(&['G'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Extend(MotionTarget::BufferEdge(Direction::Forward))])]))]
     #[case(&['i'], ReedlineEvent::Multiple(vec![ReedlineEvent::Repaint]))]
     #[case(&['p'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::PasteCutBufferAfter])]))]
-    #[case(&['2', 'p'], ReedlineEvent::Multiple(vec![
-        ReedlineEvent::Edit(vec![EditCommand::PasteCutBufferAfter]),
-        ReedlineEvent::Edit(vec![EditCommand::PasteCutBufferAfter])
-        ]))]
+    #[case(&['2', 'p'], twice(ReedlineEvent::Edit(vec![EditCommand::PasteCutBufferAfter])))]
     #[case(&['u'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Undo])]))]
-    #[case(&['2', 'u'], ReedlineEvent::Multiple(vec![
-        ReedlineEvent::Edit(vec![EditCommand::Undo]),
-        ReedlineEvent::Edit(vec![EditCommand::Undo])
-        ]))]
+    #[case(&['2', 'u'], twice(ReedlineEvent::Edit(vec![EditCommand::Undo])))]
     #[case(&['d'], ReedlineEvent::Multiple(vec![
         ReedlineEvent::Edit(vec![EditCommand::CutSelection { granularity: Granularity::CharWise }]),]))]
     fn test_reedline_move_in_visual_mode(#[case] input: &[char], #[case] expected: ReedlineEvent) {

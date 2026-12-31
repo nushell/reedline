@@ -15,8 +15,8 @@ pub(crate) use clip_buffer::{get_local_clipboard, Clipboard};
 pub(crate) use cursor::{CaretGeometry, Cursor, Movement, SelectionExtent};
 #[cfg(test)]
 pub(crate) use editor::fuzz_tests;
-pub(crate) use editor::EditCommandStatus;
 pub use editor::Editor;
+pub(crate) use editor::{EditCommandStatus, MAX_COUNT};
 pub(crate) use graphemes::{ensure_grapheme_boundary_next, ensure_grapheme_boundary_prev};
 pub(crate) use line::normalize_line_endings;
 pub(crate) use line_buffer::LineBuffer;
