@@ -141,16 +141,7 @@ impl EditMode for Vi {
     }
 
     fn sequence_bindings(&self, first: &KeyEvent) -> Option<&Keybindings> {
-        // The rule `dispatch_key` has for a single bound key: a half-typed
-        // command takes any text, a count alone only a further digit.
-        let claimed = match first.code {
-            KeyCode::Char(c) if self.mode != ViMode::Insert => match self.bare_count() {
-                Some(_) => c.is_ascii_digit() && first.modifiers == KeyModifiers::NONE,
-                None => !self.cache.is_empty() && is_text_char(first.modifiers),
-            },
-            _ => false,
-        };
-        (!claimed).then(|| self.keybindings())
+        (!self.claims(first.modifiers, first.code)).then(|| self.keybindings())
     }
 
     fn take_count(&mut self) -> usize {
@@ -202,20 +193,11 @@ impl Vi {
 
                 let binding = self.keybindings().find_binding(modifiers, KeyCode::Char(c));
                 let is_typeable = is_plain_char(modifier);
-                let count = self.bare_count();
 
-                // A pending multi-key motion (e.g. `f<char>`) must be completed
-                // before a custom keybinding can claim the next key; otherwise a
-                // binding on that second key would hijack the sequence. Only
-                // text characters can continue a sequence; control chords like
-                // `Ctrl-C` still reach the keybinding table and abandon it. A
-                // count alone waits for no argument, so it goes to the binding,
-                // and only a further digit is still its own.
-                let is_next_digit =
-                    count.is_some() && modifier == KeyModifiers::NONE && c.is_ascii_digit();
                 let mid_sequence = !self.cache.is_empty() && is_text_char(modifier);
-                let claimed = is_next_digit || (mid_sequence && count.is_none());
-                if claimed || (binding.is_none() && (is_typeable || mid_sequence)) {
+                if self.claims(modifier, code)
+                    || (binding.is_none() && (is_typeable || mid_sequence))
+                {
                     self.cache.push(if modifier == KeyModifiers::SHIFT {
                         c.to_ascii_uppercase()
                     } else {
@@ -337,6 +319,22 @@ impl Vi {
                         ReedlineEvent::None
                     }
                 }),
+        }
+    }
+
+    /// Whether a half-typed command takes the key before the table is asked.
+    ///
+    /// A pending motion such as `f` takes any text as its argument, so a
+    /// binding cannot steal it. A count alone waits for no argument: only a
+    /// further digit is its own, and anything else may be bound. Chords like
+    /// `Ctrl-C` always reach the table and abandon what is half typed.
+    fn claims(&self, modifiers: KeyModifiers, code: KeyCode) -> bool {
+        match code {
+            KeyCode::Char(c) if self.mode != ViMode::Insert => match self.bare_count() {
+                Some(_) => c.is_ascii_digit() && modifiers == KeyModifiers::NONE,
+                None => !self.cache.is_empty() && is_text_char(modifiers),
+            },
+            _ => false,
         }
     }
 

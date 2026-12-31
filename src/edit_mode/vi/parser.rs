@@ -351,13 +351,7 @@ where
 
 /// Whether a count on `command` makes it one longer command, and not several.
 fn carries_count(command: &EditCommand) -> bool {
-    command.takes_count()
-        || matches!(
-            command,
-            EditCommand::CutFromLineNonBlankStart
-                | EditCommand::CutSelection { .. }
-                | EditCommand::CutTextObject { .. }
-        )
+    command.takes_count() || command.cuts()
 }
 
 /// Wrap every edit command in `event` in [`EditCommand::OnSystemClipboard`].
