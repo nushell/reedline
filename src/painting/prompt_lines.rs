@@ -9,6 +9,9 @@ pub(crate) struct PromptLines<'prompt> {
     pub(crate) prompt_str_left: Cow<'prompt, str>,
     pub(crate) prompt_str_right: Cow<'prompt, str>,
     pub(crate) prompt_indicator: Cow<'prompt, str>,
+    /// Rendered text before the cursor. May be left empty when
+    /// [`Self::bare_buffer`] is set (as in `Reedline::buffer_paint`), since
+    /// the frame painter renders directly from `bare_buffer` spans.
     pub(crate) before_cursor: &'prompt str,
     pub(crate) after_cursor: &'prompt str,
     pub(crate) hint: &'prompt str,
@@ -32,7 +35,10 @@ pub(crate) struct PromptLines<'prompt> {
     /// The buffer around the cursor as the editor holds it, in styled runs,
     /// for the frame layout: `before_cursor` and `after_cursor` have the
     /// continuation drawn into them and their control characters escaped,
-    /// so their graphemes are not the buffer's. See [`Self::frame_buffer`].
+    /// so their graphemes are not the buffer's. When set (as in
+    /// `Reedline::buffer_paint`), `before_cursor` may be left empty because
+    /// the frame painter renders directly from these spans. See
+    /// [`Self::frame_buffer`].
     pub(crate) bare_buffer: Option<(&'prompt [Span], &'prompt [Span])>,
 }
 

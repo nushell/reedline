@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use nu_ansi_term::Style;
 
 use crate::core_editor::{ensure_grapheme_boundary_next, ensure_grapheme_boundary_prev};
@@ -67,6 +69,40 @@ impl StyledText {
         self.buffer = rebuilt;
     }
 
+    /// Partition `self.buffer` at `insertion_point`, snapping any mid-pair
+    /// byte offset to the start of the containing grapheme.
+    fn split_at_insertion_point(&self, insertion_point: usize) -> BufferSplit<'_> {
+        let mut current_idx = 0;
+        for (idx, (style, text)) in self.buffer.iter().enumerate() {
+            let end = current_idx + text.len();
+            if current_idx >= insertion_point {
+                return BufferSplit {
+                    before: &self.buffer[..idx],
+                    split: None,
+                    after: &self.buffer[idx..],
+                };
+            }
+            if end > insertion_point {
+                // `insertion_point` is a public byte offset and can land inside
+                // a multi-byte character or a combining sequence. Snap it to
+                // the start of the containing grapheme, as `style_range` does.
+                let offset = ensure_grapheme_boundary_prev(text, insertion_point - current_idx);
+                let (left, right) = text.split_at(offset);
+                return BufferSplit {
+                    before: &self.buffer[..idx],
+                    split: Some((style, left, right)),
+                    after: &self.buffer[idx + 1..],
+                };
+            }
+            current_idx = end;
+        }
+        BufferSplit {
+            before: &self.buffer,
+            split: None,
+            after: &[],
+        }
+    }
+
     /// Render the styled string. We use the insertion point to render around so that
     /// we can properly write out the styled string to the screen and find the correct
     /// place to put the cursor. This assumes a logic that prints the first part of the
@@ -81,58 +117,59 @@ impl StyledText {
         use_ansi_coloring: bool,
         semantic_markers: Option<&dyn SemanticPromptMarkers>,
     ) -> (String, String) {
-        let mut current_idx = 0;
-        let mut left_string = String::new();
-        let mut right_string = String::new();
+        let split = self.split_at_insertion_point(insertion_point);
+        let multiline_prompt = prompt.render_prompt_multiline_indicator();
+        let prompt_style = Style::new().fg(prompt.get_prompt_multiline_color());
+        let formatted_multiline_prompt =
+            format_continuation(&multiline_prompt, semantic_markers, false);
+
+        let left_string = render_runs(
+            split.before_runs(),
+            &prompt_style,
+            &formatted_multiline_prompt,
+            use_ansi_coloring,
+        );
+        let right_string = render_runs(
+            split.after_runs(),
+            &prompt_style,
+            &formatted_multiline_prompt,
+            use_ansi_coloring,
+        );
+        (left_string, right_string)
+    }
+
+    /// Render only the portion of the styled string after `insertion_point`,
+    /// matching the second element of [`Self::render_around_insertion_point`].
+    ///
+    /// The frame layout draws from [`Self::render_buffer_around`] spans and
+    /// never reads `before_cursor`; only the after-cursor text is still needed
+    /// for `Painter::move_cursor_to_end` on exit. Skipping the before-cursor
+    /// side avoids rendering and allocating a full ANSI string for the prefix
+    /// on every paint, and does no formatting work at all when the cursor is at
+    /// the end of the buffer.
+    pub(crate) fn render_after_insertion_point(
+        &self,
+        insertion_point: usize,
+        prompt: &dyn Prompt,
+        use_ansi_coloring: bool,
+        semantic_markers: Option<&dyn SemanticPromptMarkers>,
+    ) -> String {
+        let split = self.split_at_insertion_point(insertion_point);
+        if split.is_after_empty() {
+            return String::new();
+        }
 
         let multiline_prompt = prompt.render_prompt_multiline_indicator();
         let prompt_style = Style::new().fg(prompt.get_prompt_multiline_color());
+        let formatted_multiline_prompt =
+            format_continuation(&multiline_prompt, semantic_markers, false);
 
-        for pair in &self.buffer {
-            if current_idx >= insertion_point {
-                right_string.push_str(&render_as_string(
-                    pair,
-                    &prompt_style,
-                    &multiline_prompt,
-                    semantic_markers,
-                ));
-            } else if pair.1.len() + current_idx <= insertion_point {
-                left_string.push_str(&render_as_string(
-                    pair,
-                    &prompt_style,
-                    &multiline_prompt,
-                    semantic_markers,
-                ));
-            } else if pair.1.len() + current_idx > insertion_point {
-                // `insertion_point` is a public byte offset and can land inside
-                // a multi-byte character or a combining sequence. Snap it to
-                // the start of the containing grapheme, as `style_range` does.
-                let offset = ensure_grapheme_boundary_prev(&pair.1, insertion_point - current_idx);
-
-                let left_side = pair.1[..offset].to_string();
-                let right_side = pair.1[offset..].to_string();
-
-                left_string.push_str(&render_as_string(
-                    &(pair.0, left_side),
-                    &prompt_style,
-                    &multiline_prompt,
-                    semantic_markers,
-                ));
-                right_string.push_str(&render_as_string(
-                    &(pair.0, right_side),
-                    &prompt_style,
-                    &multiline_prompt,
-                    semantic_markers,
-                ));
-            }
-            current_idx += pair.1.len();
-        }
-
-        if use_ansi_coloring {
-            (left_string, right_string)
-        } else {
-            (strip_ansi(&left_string), strip_ansi(&right_string))
-        }
+        render_runs(
+            split.after_runs(),
+            &prompt_style,
+            &formatted_multiline_prompt,
+            use_ansi_coloring,
+        )
     }
 
     /// The buffer around `insertion_point` as styled runs of its own text,
@@ -153,7 +190,7 @@ impl StyledText {
         insertion_point: usize,
         use_ansi_coloring: bool,
     ) -> (Vec<Span>, Vec<Span>) {
-        let span = |style: &Style, text: &str| {
+        let span = |(style, text): (&Style, &str)| {
             let (prefix, suffix) = if use_ansi_coloring {
                 (style.prefix().to_string(), style.suffix().to_string())
             } else {
@@ -166,23 +203,9 @@ impl StyledText {
                 newline_shows: shows_on_a_blank_cell(style),
             }
         };
-        let (mut before, mut after) = (Vec::new(), Vec::new());
-        let mut start = 0;
-        for (style, text) in &self.buffer {
-            let end = start + text.len();
-            if start >= insertion_point {
-                after.push(span(style, text));
-            } else if end <= insertion_point {
-                before.push(span(style, text));
-            } else {
-                // Split where `render_around_insertion_point` splits it.
-                let offset = ensure_grapheme_boundary_prev(text, insertion_point - start);
-                let (left, right) = text.split_at(offset);
-                before.push(span(style, left));
-                after.push(span(style, right));
-            }
-            start = end;
-        }
+        let split = self.split_at_insertion_point(insertion_point);
+        let before = split.before_runs().map(span).collect();
+        let after = split.after_runs().map(span).collect();
         (before, after)
     }
 
@@ -197,6 +220,37 @@ impl StyledText {
     /// Get the unformatted text as a single continuous string.
     pub fn raw_string(&self) -> String {
         self.buffer.iter().map(|(_, str)| str.as_str()).collect()
+    }
+}
+
+/// `StyledText::buffer` partitioned around an insertion point.
+struct BufferSplit<'a> {
+    before: &'a [(Style, String)],
+    split: Option<(&'a Style, &'a str, &'a str)>,
+    after: &'a [(Style, String)],
+}
+
+impl<'a> BufferSplit<'a> {
+    fn is_after_empty(&self) -> bool {
+        self.split.is_none() && self.after.is_empty()
+    }
+
+    fn before_runs(&self) -> impl Iterator<Item = (&'a Style, &'a str)> {
+        self.before
+            .iter()
+            .map(|(style, text)| (style, text.as_str()))
+            .chain(self.split.map(|(style, left, _)| (style, left)))
+    }
+
+    fn after_runs(&self) -> impl Iterator<Item = (&'a Style, &'a str)> {
+        self.split
+            .map(|(style, _, right)| (style, right))
+            .into_iter()
+            .chain(
+                self.after
+                    .iter()
+                    .map(|(style, text)| (style, text.as_str())),
+            )
     }
 }
 
@@ -277,6 +331,7 @@ pub(crate) fn continue_hint_lines(
     hint.replace('\n', &continuation)
 }
 
+#[cfg(test)]
 fn render_as_string(
     renderable: &(Style, String),
     prompt_style: &Style,
@@ -285,7 +340,46 @@ fn render_as_string(
 ) -> String {
     let mut rendered = String::new();
     let formatted_multiline_prompt = format_continuation(multiline_prompt, semantic_markers, false);
+    push_rendered_text(
+        &mut rendered,
+        &renderable.0,
+        &renderable.1,
+        prompt_style,
+        &formatted_multiline_prompt,
+    );
+    rendered
+}
 
+fn render_runs<'a>(
+    runs: impl IntoIterator<Item = (&'a Style, &'a str)>,
+    prompt_style: &Style,
+    formatted_multiline_prompt: &str,
+    use_ansi_coloring: bool,
+) -> String {
+    let mut rendered = String::new();
+    for (style, text) in runs {
+        push_rendered_text(
+            &mut rendered,
+            style,
+            text,
+            prompt_style,
+            formatted_multiline_prompt,
+        );
+    }
+    if use_ansi_coloring {
+        rendered
+    } else {
+        strip_ansi(&rendered)
+    }
+}
+
+fn push_rendered_text(
+    rendered: &mut String,
+    style: &Style,
+    text: &str,
+    prompt_style: &Style,
+    formatted_multiline_prompt: &str,
+) {
     // `split` consumes the `\n`, so a terminator has no glyph left to carry the
     // style and a selection covering it paints nothing. Every piece but the last
     // had one consumed after it: give those a cell, and the `\n` itself comes
@@ -299,7 +393,7 @@ fn render_as_string(
     //
     // The cell is a real column, so `required_lines` and `cursor_pos` count it.
     // That shows up only on a selected line which exactly fills the terminal.
-    let mut lines = renderable.1.split('\n').peekable();
+    let mut lines = text.split('\n').peekable();
     while let Some(line) = lines.next() {
         let terminated = lines.peek().is_some();
         let line = if terminated {
@@ -311,17 +405,20 @@ fn render_as_string(
 
         // One `paint` for line and cell together: two would wrap each in its own
         // escape pair, and the rendered string is asserted verbatim.
-        if terminated && shows_on_a_blank_cell(&renderable.0) {
-            rendered.push_str(&renderable.0.paint(format!("{line} ")).to_string());
+        if terminated && shows_on_a_blank_cell(style) {
+            let _ = write!(rendered, "{}", style.paint(format!("{line} ")));
         } else {
-            rendered.push_str(&renderable.0.paint(line).to_string());
+            let _ = write!(rendered, "{}", style.paint(line));
         }
 
         if terminated {
-            rendered.push_str(&prompt_style.paint(&formatted_multiline_prompt).to_string());
+            let _ = write!(
+                rendered,
+                "{}",
+                prompt_style.paint(formatted_multiline_prompt)
+            );
         }
     }
-    rendered
 }
 
 #[cfg(test)]
@@ -465,32 +562,37 @@ mod test {
     }
 
     /// `insertion_point` is a byte offset from a caller of the public API; one
-    /// derived from chars or graphemes can land inside a multi-byte character.
-    /// Both paint paths must split without panicking or losing text.
+    /// derived from chars or graphemes can land inside a multi-byte character
+    /// or combining/ZWJ grapheme cluster. All paint paths must snap to a
+    /// grapheme boundary without panicking or losing text.
     #[rstest]
-    #[case::inside_a_char("é", 1)]
-    #[case::inside_a_combining_sequence("e\u{301}x", 1)]
-    fn insertion_point_inside_a_multibyte_char_does_not_panic(
+    #[case::inside_a_char("é", 1, "", "é")]
+    #[case::inside_a_combining_sequence("e\u{301}x", 1, "", "e\u{301}x")]
+    #[case::inside_a_zwj_grapheme("👨\u{200d}👩x", 4, "", "👨\u{200d}👩x")]
+    #[case::after_combining_sequence("e\u{301}x", 3, "e\u{301}", "x")]
+    fn insertion_point_snaps_to_a_grapheme_boundary(
         #[case] text: &str,
         #[case] insertion_point: usize,
+        #[case] expected_left: &str,
+        #[case] expected_right: &str,
     ) {
         let mut styled = StyledText::new();
         styled.push((Style::new(), text.into()));
-        let (left, right) = styled.render_around_insertion_point(
-            insertion_point,
-            &crate::DefaultPrompt::default(),
-            false,
-            None,
-        );
-        assert_eq!(format!("{}{}", strip_ansi(&left), strip_ansi(&right)), text);
+        let prompt = crate::DefaultPrompt::default();
+
+        let (left, right) =
+            styled.render_around_insertion_point(insertion_point, &prompt, false, None);
+        assert_eq!(strip_ansi(&left), expected_left);
+        assert_eq!(strip_ansi(&right), expected_right);
+
+        let after_only = styled.render_after_insertion_point(insertion_point, &prompt, false, None);
+        assert_eq!(strip_ansi(&after_only), expected_right);
 
         let (before, after) = styled.render_buffer_around(insertion_point, false);
-        let joined: String = before
-            .iter()
-            .chain(&after)
-            .map(|span| span.text.as_str())
-            .collect();
-        assert_eq!(joined, text);
+        let before_joined: String = before.iter().map(|span| span.text.as_str()).collect();
+        let after_joined: String = after.iter().map(|span| span.text.as_str()).collect();
+        assert_eq!(before_joined, expected_left);
+        assert_eq!(after_joined, expected_right);
     }
 
     #[test]
@@ -794,6 +896,111 @@ mod test {
             .map(|p| super::render_as_string(p, &Style::new(), "> ", None))
             .collect();
         assert_eq!(strip_ansi(&rendered), "ab \n> cd");
+    }
+
+    #[test]
+    fn render_after_insertion_point_matches_render_around_insertion_point() {
+        use crate::terminal_extensions::semantic_prompt::{Osc133Markers, SemanticPromptMarkers};
+
+        let prompt = crate::DefaultPrompt::default();
+        let markers = Osc133Markers;
+
+        let mut complex = StyledText {
+            buffer: vec![
+                (Style::new().fg(Color::Green), "ab\ncd\r\n".into()),
+                (Style::new().on(Color::Red), "e\u{0301}日本\x01\n".into()),
+                (Style::new().reverse(), "xy\r".into()),
+                (Style::new().fg(Color::Yellow), String::new()),
+            ],
+        };
+        complex.style_range(2, 3, Style::new().reverse());
+
+        let cases = [StyledText::new(), complex];
+
+        for styled in &cases {
+            let len = styled.raw_string().len();
+            for insertion_point in 0..=len + 2 {
+                for use_ansi_coloring in [false, true] {
+                    for semantic_markers in [None, Some(&markers as &dyn SemanticPromptMarkers)] {
+                        let (_, expected) = styled.render_around_insertion_point(
+                            insertion_point,
+                            &prompt,
+                            use_ansi_coloring,
+                            semantic_markers,
+                        );
+                        let actual = styled.render_after_insertion_point(
+                            insertion_point,
+                            &prompt,
+                            use_ansi_coloring,
+                            semantic_markers,
+                        );
+                        assert_eq!(
+                            actual, expected,
+                            "mismatch at insertion_point={insertion_point}, ansi={use_ansi_coloring}, markers={}",
+                            semantic_markers.is_some()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn render_after_insertion_point_skips_prompt_when_nothing_follows_cursor() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingPrompt(AtomicUsize);
+        impl crate::Prompt for CountingPrompt {
+            fn render_prompt_left(&self) -> std::borrow::Cow<'_, str> {
+                "".into()
+            }
+            fn render_prompt_right(&self) -> std::borrow::Cow<'_, str> {
+                "".into()
+            }
+            fn render_prompt_indicator(
+                &self,
+                _: crate::PromptEditMode,
+            ) -> std::borrow::Cow<'_, str> {
+                "".into()
+            }
+            fn render_prompt_multiline_indicator(&self) -> std::borrow::Cow<'_, str> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                "::: ".into()
+            }
+            fn render_prompt_history_search_indicator(
+                &self,
+                _: crate::PromptHistorySearch,
+            ) -> std::borrow::Cow<'_, str> {
+                "".into()
+            }
+        }
+
+        let styled = StyledText {
+            buffer: vec![
+                (Style::new().fg(Color::Green), "echo ".into()),
+                (Style::new(), "hello\nworld".into()),
+            ],
+        };
+        let len = styled.raw_string().len();
+        let prompt = CountingPrompt(AtomicUsize::new(0));
+
+        assert_eq!(
+            styled.render_after_insertion_point(len, &prompt, true, None),
+            ""
+        );
+        assert_eq!(
+            styled.render_after_insertion_point(len + 5, &prompt, false, None),
+            ""
+        );
+        assert_eq!(
+            StyledText::new().render_after_insertion_point(0, &prompt, true, None),
+            ""
+        );
+        assert_eq!(prompt.0.load(Ordering::Relaxed), 0);
+
+        let tail = styled.render_after_insertion_point(5, &prompt, false, None);
+        assert_eq!(tail, "hello\n::: world");
+        assert_eq!(prompt.0.load(Ordering::Relaxed), 1);
     }
 
     mod continue_hint_lines {
