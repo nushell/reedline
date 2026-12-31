@@ -10,7 +10,10 @@ pub use vi_keybindings::{
 
 use super::{is_meta_char, is_plain_char, is_text_char, parse_non_key_event, EditMode};
 use crate::{
-    edit_mode::{keybindings::Keybindings, vi::parser::parse},
+    edit_mode::{
+        keybindings::Keybindings,
+        vi::parser::{parse, parse_number},
+    },
     enums::{EditCommand, EventStatus, ReedlineEvent, ReedlineRawEvent},
     Direction, MotionTarget, PromptEditMode, PromptViMode,
 };
@@ -136,6 +139,16 @@ impl EditMode for Vi {
     fn set_menu_open(&mut self, open: bool) {
         self.menu_open = open;
     }
+
+    fn sequence_bindings(&self, first: &KeyEvent) -> Option<&Keybindings> {
+        (!self.claims(first.modifiers, first.code)).then(|| self.keybindings())
+    }
+
+    fn take_count(&mut self) -> usize {
+        let count = self.bare_count().unwrap_or(1);
+        self.cache.clear();
+        count
+    }
 }
 
 /// Append `ReedlineEvent::Repaint` unless the event already ends with one,
@@ -181,13 +194,9 @@ impl Vi {
                 let binding = self.keybindings().find_binding(modifiers, KeyCode::Char(c));
                 let is_typeable = is_plain_char(modifier);
 
-                // A pending multi-key motion (e.g. `f<char>`) must be completed
-                // before a custom keybinding can claim the next key; otherwise a
-                // binding on that second key would hijack the sequence. Only
-                // text characters can continue a sequence; control chords like
-                // `Ctrl-C` still reach the keybinding table and abandon it.
-                if (!self.cache.is_empty() && is_text_char(modifier))
-                    || (binding.is_none() && is_typeable)
+                let mid_sequence = !self.cache.is_empty() && is_text_char(modifier);
+                if self.claims(modifier, code)
+                    || (binding.is_none() && (is_typeable || mid_sequence))
                 {
                     self.cache.push(if modifier == KeyModifiers::SHIFT {
                         c.to_ascii_uppercase()
@@ -226,8 +235,7 @@ impl Vi {
                         ReedlineEvent::None
                     }
                 } else if let Some(event) = binding {
-                    self.cache.clear();
-                    event
+                    event.repeated(self.take_count())
                 } else {
                     self.cache.clear();
                     ReedlineEvent::None
@@ -277,10 +285,8 @@ impl Vi {
                     // A key the sequence has no use for: the binding fires and
                     // abandons what was half typed, as a `SwitchMode` does, so
                     // the next character is not read as a stale argument.
-                    Some(event) => {
-                        self.cache.clear();
-                        event
-                    }
+                    // A count alone is not abandoned, the binding takes it.
+                    Some(event) => event.repeated(self.take_count()),
                     None => {
                         // Default Enter behavior when no custom binding
                         if modifiers == KeyModifiers::NONE && code == KeyCode::Enter {
@@ -314,6 +320,28 @@ impl Vi {
                     }
                 }),
         }
+    }
+
+    /// Whether a half-typed command takes the key before the table is asked.
+    ///
+    /// A pending motion such as `f` takes any text as its argument, so a
+    /// binding cannot steal it. A count alone waits for no argument: only a
+    /// further digit is its own, and anything else may be bound. Chords like
+    /// `Ctrl-C` always reach the table and abandon what is half typed.
+    fn claims(&self, modifiers: KeyModifiers, code: KeyCode) -> bool {
+        match code {
+            KeyCode::Char(c) if self.mode != ViMode::Insert => match self.bare_count() {
+                Some(_) => c.is_ascii_digit() && modifiers == KeyModifiers::NONE,
+                None => !self.cache.is_empty() && is_text_char(modifiers),
+            },
+            _ => false,
+        }
+    }
+
+    /// The count typed so far, when nothing else is.
+    fn bare_count(&self) -> Option<usize> {
+        let mut input = self.cache.iter().peekable();
+        parse_number(&mut input).filter(|_| input.peek().is_none())
     }
 
     /// Leave for normal mode the way `Esc` does: drop any pending sequence,
@@ -1302,7 +1330,10 @@ mod test {
         })]);
         assert_eq!(
             result,
-            ReedlineEvent::Multiple(vec![mv.clone(), mv.clone(), mv]),
+            ReedlineEvent::Repeat {
+                count: 3,
+                event: Box::new(ReedlineEvent::Multiple(vec![mv])),
+            },
         );
         assert!(vi.cache.is_empty());
     }

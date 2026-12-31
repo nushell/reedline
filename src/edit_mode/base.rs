@@ -1,6 +1,8 @@
+use crossterm::event::KeyEvent;
+
 use crate::{
     enums::{EventStatus, ReedlineEvent, ReedlineRawEvent},
-    PromptEditMode,
+    Keybindings, PromptEditMode,
 };
 
 /// Define the style of parsing for the edit events
@@ -54,4 +56,36 @@ pub trait EditMode: Send {
     ///
     /// The default ignores it.
     fn set_menu_open(&mut self, _open: bool) {}
+
+    /// The table with the sequences that may start with `first`, or `None`
+    /// when the mode wants that key for itself, such as the character after a
+    /// vi `f`.
+    ///
+    /// The engine follows [sequences](Keybindings::add_sequence) in front of
+    /// the mode. It asks before each key while no sequence is pending, and
+    /// [`parse_event`](Self::parse_event) sees only the keys no sequence took.
+    /// Single keys stay with the mode, which has to look them up itself.
+    ///
+    /// The default has no sequences.
+    fn sequence_bindings(&self, _first: &KeyEvent) -> Option<&Keybindings> {
+        None
+    }
+
+    /// Hand over the count typed before a sequence that is about to run, and
+    /// drop whatever else is half typed. The engine repeats the sequence's
+    /// event that often.
+    ///
+    /// The default is for a mode without counts.
+    fn take_count(&mut self) -> usize {
+        1
+    }
+
+    /// The count typed so far, for the engine to show in place of the prompt
+    /// indicator, through
+    /// [`render_prompt_count_indicator`](crate::Prompt::render_prompt_count_indicator).
+    ///
+    /// The default shows none, and neither do vi and helix.
+    fn pending_count(&self) -> Option<usize> {
+        None
+    }
 }

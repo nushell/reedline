@@ -3,6 +3,7 @@ mod cursors;
 mod emacs;
 mod helix;
 mod keybindings;
+mod sequence;
 mod vi;
 
 pub use base::EditMode;
@@ -12,14 +13,15 @@ pub use helix::{
     default_helix_insert_keybindings, default_helix_normal_keybindings,
     default_helix_select_keybindings, Helix,
 };
-pub use keybindings::Keybindings;
+pub use keybindings::{KeyCombination, Keybindings};
+pub(crate) use sequence::{Input, PendingKeys};
 pub use vi::{
     default_vi_insert_keybindings, default_vi_normal_keybindings, default_vi_visual_keybindings, Vi,
 };
 
 use crossterm::event::{Event, KeyModifiers, MouseEvent, MouseEventKind};
 
-use crate::{EditCommand, ReedlineEvent};
+use crate::{core_editor::MAX_COUNT, EditCommand, ReedlineEvent};
 
 /// Lower the non-key terminal events every edit mode treats identically:
 /// primary-button clicks, resize, focus, and bracketed paste with its
@@ -46,6 +48,18 @@ fn parse_non_key_event(event: Event) -> ReedlineEvent {
             crate::core_editor::normalize_line_endings(&body),
         )]),
     }
+}
+
+/// Append a typed digit to a count.
+///
+/// Capped, since a count is work done on one keystroke and an absurd one must
+/// not freeze the prompt.
+fn push_count_digit(count: Option<usize>, digit: u32) -> usize {
+    count
+        .unwrap_or(0)
+        .saturating_mul(10)
+        .saturating_add(digit as usize)
+        .min(MAX_COUNT)
 }
 
 /// A bare or shifted keypress — the chords that act as editing commands in a

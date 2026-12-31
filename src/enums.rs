@@ -967,6 +967,39 @@ impl EditCommand {
         }
     }
 
+    /// Whether the command cuts into the cut buffer, where several cuts in a
+    /// row belong into one piece.
+    pub(crate) fn cuts(&self) -> bool {
+        matches!(
+            self,
+            EditCommand::Cut { .. }
+                | EditCommand::Change { .. }
+                | EditCommand::CutChar
+                | EditCommand::CutCharLeft
+                | EditCommand::CutCurrentLine
+                | EditCommand::CutFromStart
+                | EditCommand::CutFromStartLinewise { .. }
+                | EditCommand::CutFromLineStart
+                | EditCommand::CutFromLineNonBlankStart
+                | EditCommand::CutToEnd
+                | EditCommand::CutToEndLinewise { .. }
+                | EditCommand::CutToLineEnd
+                | EditCommand::KillLine
+                | EditCommand::CutWordLeft
+                | EditCommand::CutBigWordLeft
+                | EditCommand::CutWordRight
+                | EditCommand::CutBigWordRight
+                | EditCommand::CutWordRightToNext
+                | EditCommand::CutBigWordRightToNext
+                | EditCommand::CutRightUntil(_)
+                | EditCommand::CutRightBefore(_)
+                | EditCommand::CutLeftUntil(_)
+                | EditCommand::CutLeftBefore(_)
+                | EditCommand::CutSelection { .. }
+                | EditCommand::CutTextObject { .. }
+        )
+    }
+
     /// Whether the command cuts text that lies before the cursor.
     ///
     /// Each run of such a command under [`Repeat`](EditCommand::Repeat)
@@ -1318,6 +1351,23 @@ pub enum ReedlineEvent {
     /// Test
     UntilFound(Vec<ReedlineEvent>),
 
+    /// Run the event `count` times, as for a vi or helix count typed before a
+    /// bound key.
+    ///
+    /// Edits, movement, and steps through the history or a menu repeat, and so
+    /// does a list made of nothing else. Any other event runs once: a count
+    /// before a key that submits the line or opens an editor does not ask for
+    /// it several times. A run that changes nothing ends the repeat.
+    ///
+    /// A single edit command that cuts is repeated as [`EditCommand::Repeat`],
+    /// thus the cut buffer holds the text of every run.
+    Repeat {
+        /// How often to run the event
+        count: usize,
+        /// The event to run
+        event: Box<ReedlineEvent>,
+    },
+
     /// Trigger a menu event. It activates a menu with the event name
     Menu(String),
 
@@ -1415,7 +1465,92 @@ pub enum ReedlineEvent {
     /// the next event in the list instead. A target naming the mode already
     /// active is declined the same way, so a binding built as
     /// `UntilFound([SwitchMode(A), SwitchMode(B)])` toggles between the two.
+    ///
+    /// Going from vi insert to vi normal steps the cursor back one grapheme,
+    /// as `Esc` does.
     SwitchMode(PromptEditMode),
+}
+
+impl ReedlineEvent {
+    /// Whether the event is or holds a [`SwitchMode`](ReedlineEvent::SwitchMode).
+    pub(crate) fn contains_switch_mode(&self) -> bool {
+        match self {
+            ReedlineEvent::SwitchMode(_) => true,
+            ReedlineEvent::Multiple(events) | ReedlineEvent::UntilFound(events) => {
+                events.iter().any(Self::contains_switch_mode)
+            }
+            ReedlineEvent::Repeat { event, .. } => event.contains_switch_mode(),
+            _ => false,
+        }
+    }
+
+    /// The event with a count applied, which leaves one that does not
+    /// [repeat](ReedlineEvent::repeats) as it is.
+    pub(crate) fn repeated(self, count: usize) -> Self {
+        if count == 1 || !self.repeats() {
+            return self;
+        }
+        ReedlineEvent::Repeat {
+            count,
+            event: Box::new(self),
+        }
+    }
+
+    /// Whether a count applies to the event, or it runs once whatever the count.
+    ///
+    /// Spelled out for every event, so that a new one has to choose.
+    pub(crate) fn repeats(&self) -> bool {
+        match self {
+            ReedlineEvent::None
+            | ReedlineEvent::Repaint
+            | ReedlineEvent::HistoryHintComplete
+            | ReedlineEvent::HistoryHintWordComplete
+            | ReedlineEvent::Up
+            | ReedlineEvent::Down
+            | ReedlineEvent::Right
+            | ReedlineEvent::Left
+            | ReedlineEvent::ToStart
+            | ReedlineEvent::ToEnd
+            | ReedlineEvent::PreviousHistory
+            | ReedlineEvent::NextHistory
+            | ReedlineEvent::FirstHistory
+            | ReedlineEvent::LeaveHistory
+            | ReedlineEvent::MenuNext
+            | ReedlineEvent::MenuPrevious
+            | ReedlineEvent::MenuUp
+            | ReedlineEvent::MenuDown
+            | ReedlineEvent::MenuLeft
+            | ReedlineEvent::MenuRight
+            | ReedlineEvent::MenuPageNext
+            | ReedlineEvent::MenuPagePrevious => true,
+            ReedlineEvent::CtrlD
+            | ReedlineEvent::CtrlC
+            | ReedlineEvent::ClearScreen
+            | ReedlineEvent::ClearScrollback
+            | ReedlineEvent::Enter
+            | ReedlineEvent::Submit
+            | ReedlineEvent::SubmitOrNewline
+            | ReedlineEvent::Esc
+            | ReedlineEvent::Mouse { .. }
+            | ReedlineEvent::Resize(..)
+            | ReedlineEvent::SearchHistory
+            | ReedlineEvent::Menu(_)
+            | ReedlineEvent::MenuAccept
+            | ReedlineEvent::MenuCancel
+            | ReedlineEvent::ExecuteHostCommand(_)
+            | ReedlineEvent::OpenEditor
+            | ReedlineEvent::SwitchMode(_)
+            // A count it carries already is the one that counts: two of them
+            // multiplied could keep the editor busy for minutes.
+            | ReedlineEvent::Repeat { .. } => false,
+            ReedlineEvent::Edit(commands) => !commands
+                .iter()
+                .any(|command| matches!(command, EditCommand::Repeat { .. })),
+            ReedlineEvent::Multiple(events) | ReedlineEvent::UntilFound(events) => {
+                events.iter().all(Self::repeats)
+            }
+        }
+    }
 }
 
 /// What handling a [`ReedlineEvent`] came to.
