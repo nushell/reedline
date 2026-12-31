@@ -5,31 +5,142 @@ use {
     std::collections::HashMap,
 };
 
+/// One key press as a binding names it: a key and the modifiers held with it.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Hash, Debug)]
 pub struct KeyCombination {
+    /// The modifiers held with the key
     pub modifier: KeyModifiers,
+    /// The key itself
     pub key_code: KeyCode,
 }
 
-/// Main definition of editor keybindings
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct Keybindings {
-    /// Defines a keybinding for a reedline event
-    pub bindings: HashMap<KeyCombination, ReedlineEvent>,
+impl KeyCombination {
+    /// The key without Shift, which stands in for a shifted key that is
+    /// unbound. A character is typed differently with Shift, so it has none.
+    fn unshifted(&self) -> Option<Self> {
+        let shifted = self.modifier.contains(KeyModifiers::SHIFT);
+        (shifted && !matches!(self.key_code, KeyCode::Char(_))).then(|| Self {
+            modifier: self.modifier - KeyModifiers::SHIFT,
+            key_code: self.key_code,
+        })
+    }
 }
 
-impl Default for Keybindings {
-    fn default() -> Self {
-        Self::new()
+impl From<(KeyModifiers, KeyCode)> for KeyCombination {
+    fn from((modifier, key_code): (KeyModifiers, KeyCode)) -> Self {
+        Self { modifier, key_code }
+    }
+}
+
+/// Main definition of editor keybindings
+///
+/// A binding is a single key or a sequence of keys. A key may be both, bound
+/// itself and the start of a longer sequence.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(from = "StoredKeybindings", into = "StoredKeybindings")]
+pub struct Keybindings {
+    root: Node,
+}
+
+/// What the keys typed so far lead to.
+#[derive(Clone, Debug, Default)]
+struct Node {
+    /// The event bound to exactly these keys.
+    event: Option<ReedlineEvent>,
+    /// Where each further key leads. No node is left without an event below it.
+    next: HashMap<KeyCombination, Node>,
+}
+
+impl Node {
+    /// The first thing `pick` finds at a node that `keys` lead to.
+    ///
+    /// A shifted key can lead to two nodes, its own and that of the unshifted
+    /// key. Its own is asked first, and the other still counts when that has
+    /// nothing: a sequence starting with `Shift-Left` must not take the
+    /// binding of `Left` away from it.
+    fn find<'a, T>(
+        &'a self,
+        keys: &[KeyCombination],
+        pick: &impl Fn(&'a Node) -> Option<T>,
+    ) -> Option<T> {
+        let Some((key, rest)) = keys.split_first() else {
+            return pick(self);
+        };
+        let through = |key: &KeyCombination| self.next.get(key)?.find(rest, pick);
+        through(key).or_else(|| through(&key.unshifted()?))
+    }
+
+    fn remove(&mut self, keys: &[KeyCombination]) -> Option<ReedlineEvent> {
+        let Some((key, rest)) = keys.split_first() else {
+            return self.event.take();
+        };
+        let node = self.next.get_mut(key)?;
+        let event = node.remove(rest);
+        if node.event.is_none() && node.next.is_empty() {
+            self.next.remove(key);
+        }
+        event
+    }
+
+    fn collect<'a>(
+        &'a self,
+        keys: &mut Vec<KeyCombination>,
+        found: &mut Vec<(Vec<KeyCombination>, &'a ReedlineEvent)>,
+    ) {
+        found.extend(self.event.iter().map(|event| (keys.clone(), event)));
+        for (key, node) in &self.next {
+            keys.push(key.clone());
+            node.collect(keys, found);
+            keys.pop();
+        }
+    }
+}
+
+/// The serialized form, which keeps single keys where they were before there
+/// were sequences.
+#[derive(Serialize, Deserialize)]
+#[serde(rename = "Keybindings")]
+struct StoredKeybindings {
+    bindings: HashMap<KeyCombination, ReedlineEvent>,
+    #[serde(default)]
+    sequences: Vec<(Vec<KeyCombination>, ReedlineEvent)>,
+}
+
+impl From<StoredKeybindings> for Keybindings {
+    fn from(stored: StoredKeybindings) -> Self {
+        let mut keybindings = Self::new();
+        for (key, event) in stored.bindings {
+            keybindings.add_sequence([key], event);
+        }
+        for (keys, event) in stored.sequences {
+            keybindings.add_sequence(keys, event);
+        }
+        keybindings
+    }
+}
+
+impl From<Keybindings> for StoredKeybindings {
+    fn from(keybindings: Keybindings) -> Self {
+        let mut stored = Self {
+            bindings: HashMap::new(),
+            sequences: vec![],
+        };
+        for (keys, event) in keybindings.iter() {
+            match keys.as_slice() {
+                [key] => {
+                    stored.bindings.insert(key.clone(), event.clone());
+                }
+                _ => stored.sequences.push((keys, event.clone())),
+            }
+        }
+        stored
     }
 }
 
 impl Keybindings {
     /// New keybining
     pub fn new() -> Self {
-        Self {
-            bindings: HashMap::new(),
-        }
+        Self::default()
     }
 
     /// Defines an empty keybinding object
@@ -47,43 +158,91 @@ impl Keybindings {
         key_code: KeyCode,
         command: ReedlineEvent,
     ) {
-        let key_combo = KeyCombination { modifier, key_code };
-        self.bindings.insert(key_combo, command);
+        self.add_sequence([(modifier, key_code)], command);
+    }
+
+    /// Adds a binding for keys pressed one after the other
+    ///
+    /// Bindings for the first keys of the sequence, or for longer ones that
+    /// start with it, stay as they are. A sequence without keys is ignored.
+    ///
+    /// The edit modes do not follow sequences yet, only single keys.
+    ///
+    /// ```
+    /// use reedline::{KeyCode, KeyModifiers, Keybindings, ReedlineEvent};
+    ///
+    /// let mut keybindings = Keybindings::new();
+    /// keybindings.add_sequence(
+    ///     [
+    ///         (KeyModifiers::CONTROL, KeyCode::Char('x')),
+    ///         (KeyModifiers::CONTROL, KeyCode::Char('e')),
+    ///     ],
+    ///     ReedlineEvent::OpenEditor,
+    /// );
+    ///
+    /// let ctrl_x = (KeyModifiers::CONTROL, KeyCode::Char('x')).into();
+    /// assert!(keybindings.is_prefix(&[ctrl_x]));
+    /// ```
+    pub fn add_sequence<K: Into<KeyCombination>>(
+        &mut self,
+        keys: impl IntoIterator<Item = K>,
+        command: ReedlineEvent,
+    ) {
+        let mut keys = keys.into_iter().map(Into::into).peekable();
+        if keys.peek().is_none() {
+            return;
+        }
+        let node = keys.fold(&mut self.root, |node, key| {
+            node.next.entry(key).or_default()
+        });
+        node.event = Some(command);
     }
 
     /// Find a keybinding based on the modifier and keycode.
     ///
     /// If a shifted non-character key is unbound, try again without Shift.
     pub fn find_binding(&self, modifier: KeyModifiers, key_code: KeyCode) -> Option<ReedlineEvent> {
-        let mut key_combo = KeyCombination { modifier, key_code };
-        self.bindings
-            .get(&key_combo)
-            .or_else(|| {
-                if modifier.contains(KeyModifiers::SHIFT) && !matches!(key_code, KeyCode::Char(_)) {
-                    key_combo.modifier.remove(KeyModifiers::SHIFT);
-                    self.bindings.get(&key_combo)
-                } else {
-                    None
-                }
-            })
-            .cloned()
+        self.find_sequence(&[KeyCombination { modifier, key_code }])
+    }
+
+    /// Find the event bound to exactly these keys, one after the other
+    ///
+    /// Shift is ignored where [`find_binding`](Self::find_binding) ignores it.
+    pub fn find_sequence(&self, keys: &[KeyCombination]) -> Option<ReedlineEvent> {
+        self.root.find(keys, &|node| node.event.clone())
+    }
+
+    /// Whether a longer sequence starts with these keys
+    pub fn is_prefix(&self, keys: &[KeyCombination]) -> bool {
+        self.root
+            .find(keys, &|node| (!node.next.is_empty()).then_some(()))
+            .is_some()
     }
 
     /// Remove a keybinding
     ///
-    /// Returns `Some(ReedlineEvent)` if the key combination was previously bound to a particular [`ReedlineEvent`]
+    /// Returns `Some(ReedlineEvent)` if the key combination was previously bound to a particular [`ReedlineEvent`].
+    /// Longer sequences that start with the key stay bound.
     pub fn remove_binding(
         &mut self,
         modifier: KeyModifiers,
         key_code: KeyCode,
     ) -> Option<ReedlineEvent> {
-        let key_combo = KeyCombination { modifier, key_code };
-        self.bindings.remove(&key_combo)
+        self.remove_sequence(&[KeyCombination { modifier, key_code }])
     }
 
-    /// Get assigned keybindings
-    pub fn get_keybindings(&self) -> &HashMap<KeyCombination, ReedlineEvent> {
-        &self.bindings
+    /// Remove the binding of exactly these keys, and return its event
+    ///
+    /// Longer sequences that start with them stay bound.
+    pub fn remove_sequence(&mut self, keys: &[KeyCombination]) -> Option<ReedlineEvent> {
+        self.root.remove(keys)
+    }
+
+    /// All bindings with the keys they are bound to, in no particular order
+    pub fn iter(&self) -> impl Iterator<Item = (Vec<KeyCombination>, &ReedlineEvent)> {
+        let mut found = vec![];
+        self.root.collect(&mut vec![], &mut found);
+        found.into_iter()
     }
 }
 
@@ -482,7 +641,7 @@ mod test {
             kb.find_binding(KeyModifiers::CONTROL, KeyCode::Char('r')),
             Some(ReedlineEvent::ClearScreen)
         );
-        assert_eq!(kb.get_keybindings().len(), 1);
+        assert_eq!(kb.iter().count(), 1);
     }
 
     #[test]
@@ -499,5 +658,89 @@ mod test {
         );
         assert_eq!(kb.find_binding(KeyModifiers::NONE, KeyCode::Tab), None);
         assert_eq!(kb.remove_binding(KeyModifiers::NONE, KeyCode::Tab), None);
+    }
+
+    fn keys(codes: &[KeyCode]) -> Vec<KeyCombination> {
+        let plain = |&code| (KeyModifiers::NONE, code).into();
+        codes.iter().map(plain).collect()
+    }
+
+    #[test]
+    fn a_key_can_be_bound_and_start_a_sequence() {
+        let (j, jk) = (
+            keys(&[KeyCode::Char('j')]),
+            keys(&[KeyCode::Char('j'), KeyCode::Char('k')]),
+        );
+        let both = || {
+            let mut kb = Keybindings::new();
+            kb.add_sequence(jk.clone(), ReedlineEvent::Esc);
+            kb.add_sequence(j.clone(), ReedlineEvent::Down);
+            kb
+        };
+
+        let kb = both();
+        assert_eq!(kb.find_sequence(&j), Some(ReedlineEvent::Down));
+        assert_eq!(kb.find_sequence(&jk), Some(ReedlineEvent::Esc));
+        assert!(kb.is_prefix(&j));
+        assert!(!kb.is_prefix(&jk));
+
+        // Without its own binding `j` still starts the sequence.
+        let mut kb = both();
+        assert_eq!(kb.remove_sequence(&j), Some(ReedlineEvent::Down));
+        assert_eq!(kb.find_sequence(&j), None);
+        assert_eq!(kb.find_sequence(&jk), Some(ReedlineEvent::Esc));
+
+        // Without the sequence there is nothing left to wait for after `j`.
+        let mut kb = both();
+        assert_eq!(kb.remove_sequence(&jk), Some(ReedlineEvent::Esc));
+        assert_eq!(kb.find_sequence(&j), Some(ReedlineEvent::Down));
+        assert!(!kb.is_prefix(&j));
+    }
+
+    #[test]
+    fn shift_fallback_works_along_a_sequence() {
+        let shifted = |code| KeyCombination::from((KeyModifiers::SHIFT, code));
+        let shift_left = [shifted(KeyCode::Left)];
+        let shift_left_up = [shifted(KeyCode::Left), shifted(KeyCode::Up)];
+        let mut kb = Keybindings::new();
+        kb.add_sequence(keys(&[KeyCode::Left]), ReedlineEvent::Left);
+        kb.add_sequence(keys(&[KeyCode::Left, KeyCode::Up]), ReedlineEvent::Up);
+        assert!(kb.is_prefix(&shift_left));
+        assert_eq!(kb.find_sequence(&shift_left_up), Some(ReedlineEvent::Up));
+
+        // A sequence of its own hides neither of the two from `Shift-Left`.
+        kb.add_sequence(
+            [shifted(KeyCode::Left), shifted(KeyCode::Down)],
+            ReedlineEvent::Down,
+        );
+        assert_eq!(kb.find_sequence(&shift_left), Some(ReedlineEvent::Left));
+        assert_eq!(kb.find_sequence(&shift_left_up), Some(ReedlineEvent::Up));
+    }
+
+    #[test]
+    fn a_sequence_without_keys_is_ignored() {
+        let mut kb = Keybindings::new();
+        kb.add_sequence(keys(&[]), ReedlineEvent::Esc);
+        assert_eq!(kb.iter().count(), 0);
+    }
+
+    #[test]
+    fn the_serialized_form_keeps_single_keys_and_sequences() {
+        let mut kb = Keybindings::new();
+        kb.add_sequence(keys(&[KeyCode::Tab]), ReedlineEvent::MenuNext);
+        kb.add_sequence(keys(&[KeyCode::Tab, KeyCode::Tab]), ReedlineEvent::Esc);
+
+        let stored = StoredKeybindings::from(kb);
+        assert_eq!(stored.bindings.len(), 1);
+        let kb = Keybindings::from(stored);
+
+        assert_eq!(
+            kb.find_sequence(&keys(&[KeyCode::Tab])),
+            Some(ReedlineEvent::MenuNext)
+        );
+        assert_eq!(
+            kb.find_sequence(&keys(&[KeyCode::Tab, KeyCode::Tab])),
+            Some(ReedlineEvent::Esc)
+        );
     }
 }

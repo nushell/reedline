@@ -1,6 +1,6 @@
 use crate::{
     default_emacs_keybindings, default_vi_insert_keybindings, default_vi_normal_keybindings,
-    Keybindings,
+    KeyCombination, Keybindings,
 };
 use crossterm::event::KeyCode;
 use std::fmt::{Display, Formatter};
@@ -124,13 +124,15 @@ fn get_keybinding_strings(
     keybindings: &Keybindings,
 ) -> Vec<(String, String, String, String)> {
     let mut data: Vec<(String, String, String, String)> = keybindings
-        .get_keybindings()
         .iter()
-        .map(|(combination, event)| {
+        .map(|(keys, event)| {
+            let joined = |name: fn(&KeyCombination) -> String| {
+                keys.iter().map(name).collect::<Vec<_>>().join(" ")
+            };
             (
                 mode.to_string(),
-                format!("{:?}", combination.modifier),
-                format!("{:?}", combination.key_code),
+                joined(|key| format!("{:?}", key.modifier)),
+                joined(|key| format!("{:?}", key.key_code)),
                 format!("{event:?}"),
             )
         })
