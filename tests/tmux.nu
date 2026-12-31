@@ -10,9 +10,9 @@ def --wrapped mux [dir: path, ...args: string] {
 }
 
 # Start `program` in `cwd`, in a pane `width` columns wide.
-def start [dir: path, cwd: path, program: path, width: int] {
+def start [dir: path, cwd: path, program: path, width: int, --editor: string = vi] {
     # Bound the server lifetime even if Nu is killed before finally runs.
-    mux $dir new-session -d -x $"($width)" -y $"($HEIGHT)" -c $cwd env $program ';' run-shell -b -d 30 -C kill-server
+    mux $dir new-session -d -x $"($width)" -y $"($HEIGHT)" -c $cwd env $"VISUAL=($editor)" $program ';' run-shell -b -d 30 -C kill-server
     mux $dir set-option -gw scroll-on-clear on
 }
 
@@ -104,6 +104,33 @@ def "test resize" [dir: path, examples: path, widths: list<int>, --click] {
     wait-for $dir '! text'
 }
 
+# An editor that sets a mode of its own and leaves it behind, reads the terminal
+# and is stopped with Ctrl+Z. It has to carry on, and the prompt to work after.
+def "test editor" [dir: path, examples: path] {
+    let editor = $dir | path join editor
+    "stty sane -echo
+    echo editor is open
+    read -r typed
+    printf %s \"$typed\" > \"$1\"
+    " | save $editor
+    start $dir $dir ($examples | path join demo) 90 --editor $"sh ($editor)"
+    let prompt = $"reedline ($dir) >"
+    wait-for $dir $prompt
+
+    mux $dir send-keys -l before
+    wait-for $dir $"($prompt) before"
+    mux $dir send-keys C-o
+    wait-for $dir "editor is open"
+    mux $dir send-keys C-z
+    mux $dir send-keys -l after
+    mux $dir send-keys Enter
+    wait-for $dir $"($prompt) after"
+
+    mux $dir send-keys -l " it"
+    mux $dir send-keys Enter
+    wait-for $dir "! after it"
+}
+
 # Run `test` with a directory of its own, and stop its tmux server after.
 def run-test [name: string, test: closure] {
     # Not the default directory: on macOS its path is too long for a socket.
@@ -126,4 +153,5 @@ def main [examples: path] {
     run-test 'a window resized after a click leaves no rows behind' {|dir|
         test resize $dir $examples [70 90 70 90] --click
     }
+    run-test 'the prompt is back after a buffer editor that was stopped' {|dir| test editor $dir $examples }
 }
