@@ -20,7 +20,7 @@ use crate::{
 use {
     crate::{
         completion::{Completer, CompletionOrigin, CompletionStatus, DefaultCompleter},
-        core_editor::{EditCommandStatus, Editor},
+        core_editor::{EditCommandStatus, Editor, MAX_COUNT},
         edit_mode::{EditMode, Emacs},
         enums::{EventStatus, ReedlineEvent},
         highlighter::SimpleMatchHighlighter,
@@ -2119,6 +2119,7 @@ impl Reedline {
         event: ReedlineEvent,
     ) -> io::Result<EventStatus> {
         match event {
+            ReedlineEvent::Repeat { count, event } => self.repeat_event(prompt, count, *event),
             ReedlineEvent::Multiple(events) => {
                 // vi and helix send `Esc` as a list. Each event goes to
                 // whoever takes input by the time it is its turn: once one
@@ -2266,6 +2267,44 @@ impl Reedline {
             | ReedlineEvent::MenuPagePrevious
             | ReedlineEvent::SwitchMode(_) => Ok(EventStatus::Inapplicable),
         }
+    }
+
+    /// Run `event` `count` times for [`ReedlineEvent::Repeat`], whose docs
+    /// carry the rules.
+    fn repeat_event(
+        &mut self,
+        prompt: &dyn Prompt,
+        count: usize,
+        event: ReedlineEvent,
+    ) -> io::Result<EventStatus> {
+        if !event.repeats() {
+            return self.handle_event(prompt, event);
+        }
+        let searching = self.input_mode == InputMode::HistorySearch;
+        let (count, event) = match event {
+            ReedlineEvent::Edit(mut commands)
+                if !searching && matches!(commands.as_slice(), [command] if command.cuts()) =>
+            {
+                let command = Box::new(commands.remove(0));
+                let repeat = EditCommand::Repeat { count, command };
+                (1, ReedlineEvent::Edit(vec![repeat]))
+            }
+            event => (count.min(MAX_COUNT), event),
+        };
+
+        let mut status = EventStatus::Inapplicable;
+        for _ in 0..count {
+            match self.handle_event(prompt, event.clone())? {
+                EventStatus::Handled => status = EventStatus::Handled,
+                EventStatus::Inapplicable => break,
+                exits => return Ok(exits),
+            }
+            // The rest was meant for the search this run has left.
+            if searching && self.input_mode != InputMode::HistorySearch {
+                break;
+            }
+        }
+        Ok(status)
     }
 
     /// Run what is left of a `Multiple` once one of its events has ended the
@@ -2639,6 +2678,7 @@ impl Reedline {
                 self.enter_history_search();
                 Ok(EventStatus::Handled)
             }
+            ReedlineEvent::Repeat { count, event } => self.repeat_event(prompt, count, *event),
             ReedlineEvent::Multiple(events) => {
                 let mut latest_signal = EventStatus::Inapplicable;
                 let mut events = events.into_iter();
@@ -7912,6 +7952,71 @@ mod tests {
             ControlFlow::Break(Signal::Success(buf)) => assert_eq!(buf, "git commit"),
             other => panic!("expected submit, got {other:?}"),
         }
+    }
+
+    /// A count goes to the binding typed after it, in vi and helix alike.
+    ///
+    /// `<` stands for the left arrow, `^` for `Home`, and `q` is bound to
+    /// `event`.
+    #[rstest]
+    #[case::an_arrow(ReedlineEvent::None, "abcdef\u{1b}3<", "abcdef", 2)]
+    #[case::two_digits(ReedlineEvent::None, "abcdefghijklm\u{1b}10<", "abcdefghijklm", 2)]
+    #[case::the_next_key_has_none(ReedlineEvent::None, "abcdef\u{1b}3<<", "abcdef", 1)]
+    #[case::not_what_an_argument_left_over(ReedlineEvent::None, "abcdef\u{1b}3f<", "abcdef", 4)]
+    #[case::a_letter(
+        ReedlineEvent::Edit(vec![EditCommand::MoveLeft { select: false }]),
+        "abcdef\u{1b}3q", "abcdef", 2
+    )]
+    #[case::cuts_stay_together(
+        ReedlineEvent::Edit(vec![EditCommand::CutWordLeft]),
+        "a b cd\u{1b}2qP^", "a b cd", 0
+    )]
+    #[case::once_with_more_than_edits(
+        ReedlineEvent::Multiple(vec![
+            ReedlineEvent::Edit(vec![EditCommand::MoveLeft { select: false }]),
+            ReedlineEvent::SearchHistory,
+            ReedlineEvent::Esc,
+        ]),
+        "abcdef\u{1b}3q", "abcdef", 4
+    )]
+    fn a_count_goes_to_a_binding(
+        #[case] event: ReedlineEvent,
+        #[case] keys: &str,
+        #[case] buffer: &str,
+        #[case] cursor: usize,
+        #[values(false, true)] helix: bool,
+    ) {
+        let bind = |mut table: crate::Keybindings| {
+            table.add_binding(KeyModifiers::NONE, KeyCode::Char('q'), event.clone());
+            table
+        };
+        let mut rl = seam_engine(if helix {
+            Box::new(
+                crate::Helix::default()
+                    .with_normal_keybindings(bind(crate::default_helix_normal_keybindings())),
+            )
+        } else {
+            Box::new(crate::Vi::new(
+                crate::default_vi_insert_keybindings(),
+                bind(crate::default_vi_normal_keybindings()),
+                crate::default_vi_visual_keybindings(),
+            ))
+        });
+
+        let keys: Vec<KeyEvent> = keys
+            .chars()
+            .map(|c| match c {
+                '\u{1b}' => key(KeyCode::Esc),
+                '<' => key(KeyCode::Left),
+                '^' => key(KeyCode::Home),
+                c if c.is_uppercase() => KeyEvent::new(KeyCode::Char(c), KeyModifiers::SHIFT),
+                c => ch(c),
+            })
+            .collect();
+        type_each(&mut rl, &keys);
+
+        assert_eq!(rl.current_buffer_contents(), buffer);
+        assert_eq!(rl.current_insertion_point(), cursor);
     }
 
     fn vi_switching_on_alt_q() -> Box<dyn EditMode> {

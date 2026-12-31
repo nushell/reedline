@@ -10,7 +10,10 @@ pub use vi_keybindings::{
 
 use super::{is_meta_char, is_plain_char, is_text_char, parse_non_key_event, EditMode};
 use crate::{
-    edit_mode::{keybindings::Keybindings, vi::parser::parse},
+    edit_mode::{
+        keybindings::Keybindings,
+        vi::parser::{parse, parse_number},
+    },
     enums::{EditCommand, EventStatus, ReedlineEvent, ReedlineRawEvent},
     Direction, MotionTarget, PromptEditMode, PromptViMode,
 };
@@ -180,15 +183,20 @@ impl Vi {
 
                 let binding = self.keybindings().find_binding(modifiers, KeyCode::Char(c));
                 let is_typeable = is_plain_char(modifier);
+                let count = self.bare_count();
 
                 // A pending multi-key motion (e.g. `f<char>`) must be completed
                 // before a custom keybinding can claim the next key; otherwise a
                 // binding on that second key would hijack the sequence. Only
                 // text characters can continue a sequence; control chords like
-                // `Ctrl-C` still reach the keybinding table and abandon it.
-                if (!self.cache.is_empty() && is_text_char(modifier))
-                    || (binding.is_none() && is_typeable)
-                {
+                // `Ctrl-C` still reach the keybinding table and abandon it. A
+                // count alone waits for no argument, so it goes to the binding,
+                // and only a further digit is still its own.
+                let is_next_digit =
+                    count.is_some() && modifier == KeyModifiers::NONE && c.is_ascii_digit();
+                let mid_sequence = !self.cache.is_empty() && is_text_char(modifier);
+                let claimed = is_next_digit || (mid_sequence && count.is_none());
+                if claimed || (binding.is_none() && (is_typeable || mid_sequence)) {
                     self.cache.push(if modifier == KeyModifiers::SHIFT {
                         c.to_ascii_uppercase()
                     } else {
@@ -227,7 +235,7 @@ impl Vi {
                     }
                 } else if let Some(event) = binding {
                     self.cache.clear();
-                    event
+                    event.repeated(count.unwrap_or(1))
                 } else {
                     self.cache.clear();
                     ReedlineEvent::None
@@ -277,9 +285,11 @@ impl Vi {
                     // A key the sequence has no use for: the binding fires and
                     // abandons what was half typed, as a `SwitchMode` does, so
                     // the next character is not read as a stale argument.
+                    // A count alone is not abandoned, the binding takes it.
                     Some(event) => {
+                        let count = self.bare_count().unwrap_or(1);
                         self.cache.clear();
-                        event
+                        event.repeated(count)
                     }
                     None => {
                         // Default Enter behavior when no custom binding
@@ -314,6 +324,12 @@ impl Vi {
                     }
                 }),
         }
+    }
+
+    /// The count typed so far, when nothing else is.
+    fn bare_count(&self) -> Option<usize> {
+        let mut input = self.cache.iter().peekable();
+        parse_number(&mut input).filter(|_| input.peek().is_none())
     }
 
     /// Leave for normal mode the way `Esc` does: drop any pending sequence,
@@ -1302,7 +1318,10 @@ mod test {
         })]);
         assert_eq!(
             result,
-            ReedlineEvent::Multiple(vec![mv.clone(), mv.clone(), mv]),
+            ReedlineEvent::Repeat {
+                count: 3,
+                event: Box::new(ReedlineEvent::Multiple(vec![mv])),
+            },
         );
         assert!(vi.cache.is_empty());
     }

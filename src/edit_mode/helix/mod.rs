@@ -6,7 +6,7 @@ pub use helix_keybindings::{
     default_helix_select_keybindings,
 };
 
-use super::{is_plain_char, is_text_char, parse_non_key_event};
+use super::{is_plain_char, is_text_char, parse_non_key_event, push_count_digit};
 
 use crate::{
     enums::EventStatus, Direction, EditCommand, EditMode, FindStop, Granularity, Keybindings,
@@ -152,13 +152,13 @@ struct Action {
 }
 
 impl Action {
-    /// Emit `cmd` once per count.
+    /// `cmd` with the count applied to it.
     ///
     /// Valid only when repeating the event composes, i.e. the op re-reads
     /// the cursor each time. Motions and undo qualify; paste won't, since
     /// it writes a cursor derived from what it just inserted.
     fn repeated(self, cmd: EditCommand) -> ReedlineEvent {
-        ReedlineEvent::Edit(vec![cmd; self.count])
+        ReedlineEvent::Edit(vec![cmd]).repeated(self.count)
     }
 }
 
@@ -289,23 +289,27 @@ impl Helix {
         // The table comes first, except for a key the machine claims:
         // - `Esc` always reaches it, otherwise modes get stranded;
         // - a plain `1`-`9` starts or continues a count;
-        // - a half-typed sequence takes any character, which is its next count
-        //   digit or its pending argument, so a binding cannot steal it.
-        // Anything else mid-sequence would only be rejected, so a chord bound
-        // in the table fires instead of being eaten and abandons the sequence,
-        // which is how vi treats its own `cache`.
-        let mid_sequence = self.pending.is_some() || self.count.is_some();
+        // - the digits after it go on with that count;
+        // - a pending key takes any character as its argument, so a binding
+        //   cannot steal it.
+        // Anything else would only be rejected by a pending key, so a chord
+        // bound in the table fires instead of being eaten and abandons the
+        // sequence, which is how vi treats its own `cache`. A count without a
+        // pending key goes to the binding.
         let claimed = match key.code {
             KeyCode::Esc => true,
             KeyCode::Char('1'..='9') if key.modifiers == KeyModifiers::NONE => true,
-            KeyCode::Char(_) => mid_sequence && is_text_char(key.modifiers),
+            KeyCode::Char('0') if key.modifiers == KeyModifiers::NONE => {
+                self.pending.is_some() || self.count.is_some()
+            }
+            KeyCode::Char(_) => self.pending.is_some() && is_text_char(key.modifiers),
             _ => false,
         };
         if !claimed {
             if let Some(event) = self.keybindings().find_binding(key.modifiers, key.code) {
-                self.pending = None;
-                self.count = None;
-                return event;
+                let abandoned = self.pending.take().is_some();
+                let count = self.count.take().filter(|_| !abandoned).unwrap_or(1);
+                return event.repeated(count);
             }
         }
 
@@ -316,15 +320,7 @@ impl Helix {
             (None, KeyCode::Char(c @ '0'..='9'))
                 if key.modifiers == KeyModifiers::NONE && (c != '0' || self.count.is_some()) =>
             {
-                // Cap the count: every consumer repeats O(count) work on one
-                // keystroke, so an absurd prefix must not freeze the REPL.
-                self.count = Some(
-                    self.count
-                        .unwrap_or(0)
-                        .saturating_mul(10)
-                        .saturating_add(c.to_digit(10).unwrap_or(0) as usize)
-                        .min(u16::MAX as usize),
-                );
+                self.count = Some(push_count_digit(self.count, c.to_digit(10).unwrap_or(0)));
                 return ReedlineEvent::None;
             }
             // Unbound or claimed, so the helix machine reads it.
@@ -786,8 +782,7 @@ fn lower(action: Action, mode: HelixMode) -> ReedlineEvent {
         // `j` would move the caret out from under an open one.
         //
         // Select mode extends by line instead and never reaches history, which
-        // would replace the buffer the selection is anchored in. `Multiple`
-        // carries the count, since `repeated` only multiplies `EditCommand`s.
+        // would replace the buffer the selection is anchored in.
         Verb::LineOrHistory(direction) => {
             let event = match mode {
                 // `MoveLine*`, not `Extend(MotionTarget::Line)`: the target lands
@@ -802,7 +797,7 @@ fn lower(action: Action, mode: HelixMode) -> ReedlineEvent {
                     Direction::Backward => vec![ReedlineEvent::MenuUp, ReedlineEvent::Up],
                 }),
             };
-            ReedlineEvent::Multiple(vec![event; action.count])
+            event.repeated(action.count)
         }
         // As `j`/`k`, and as vi's `h`/`l` and the arrow keys: an open menu takes
         // the key first, and `l` takes a history hint before that (#1185). Select
@@ -821,7 +816,7 @@ fn lower(action: Action, mode: HelixMode) -> ReedlineEvent {
                     ],
                     Direction::Backward => vec![ReedlineEvent::MenuLeft, motion],
                 });
-                ReedlineEvent::Multiple(vec![step; action.count])
+                step.repeated(action.count)
             }
         }
         // Collapse forward first, as `a` does. The resting selection outlives the
@@ -1021,6 +1016,13 @@ mod test {
         );
     }
 
+    fn times(count: usize, event: ReedlineEvent) -> ReedlineEvent {
+        ReedlineEvent::Repeat {
+            count,
+            event: Box::new(event),
+        }
+    }
+
     /// What normal-mode `l` emits per count step: take a history hint, else
     /// step an open menu, else move.
     fn l_step() -> ReedlineEvent {
@@ -1046,14 +1048,8 @@ mod test {
     #[test]
     fn h_and_l_fall_back_in_normal_extend_in_select() {
         let mut helix = normal();
-        assert_eq!(
-            helix.parse_event(chr('h')),
-            ReedlineEvent::Multiple(vec![h_step()])
-        );
-        assert_eq!(
-            helix.parse_event(chr('l')),
-            ReedlineEvent::Multiple(vec![l_step()])
-        );
+        assert_eq!(helix.parse_event(chr('h')), h_step());
+        assert_eq!(helix.parse_event(chr('l')), l_step());
         let _ = helix.parse_event(chr('v'));
         assert_eq!(
             helix.parse_event(chr('h')),
@@ -1073,10 +1069,7 @@ mod test {
     fn counted_l_repeats_the_fallback_chain() {
         let mut helix = normal();
         let _ = helix.parse_event(chr('2'));
-        assert_eq!(
-            helix.parse_event(chr('l')),
-            ReedlineEvent::Multiple(vec![l_step(), l_step()])
-        );
+        assert_eq!(helix.parse_event(chr('l')), times(2, l_step()));
     }
 
     // ---- counts ----
@@ -1087,7 +1080,7 @@ mod test {
         assert_eq!(helix.parse_event(chr('3')), ReedlineEvent::None);
         assert_eq!(
             helix.parse_event(chr('w')),
-            ReedlineEvent::Edit(vec![EditCommand::Select(w()); 3])
+            times(3, ReedlineEvent::Edit(vec![EditCommand::Select(w())]))
         );
         assert_eq!(helix.count, None);
     }
@@ -1104,7 +1097,7 @@ mod test {
         assert_eq!(helix.parse_event(chr('3')), ReedlineEvent::None);
         assert_eq!(
             helix.parse_event(chr('x')),
-            ReedlineEvent::Edit(vec![EditCommand::SelectLine; 3])
+            times(3, ReedlineEvent::Edit(vec![EditCommand::SelectLine]))
         );
     }
 
@@ -1115,7 +1108,7 @@ mod test {
         let _ = helix.parse_event(chr('2'));
         assert_eq!(
             helix.parse_event(chr('w')),
-            ReedlineEvent::Edit(vec![EditCommand::Select(w()); 12])
+            times(12, ReedlineEvent::Edit(vec![EditCommand::Select(w())]))
         );
     }
 
@@ -1304,7 +1297,7 @@ mod test {
         };
         assert_eq!(
             helix.parse_event(chr('x')),
-            ReedlineEvent::Edit(vec![EditCommand::Select(target); 2])
+            times(2, ReedlineEvent::Edit(vec![EditCommand::Select(target)]))
         );
     }
 
@@ -1427,10 +1420,7 @@ mod test {
         let _ = helix.parse_event(key(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(helix.pending, None);
         // `h` is a grapheme step again, not a goto target
-        assert_eq!(
-            helix.parse_event(chr('h')),
-            ReedlineEvent::Multiple(vec![h_step()])
-        );
+        assert_eq!(helix.parse_event(chr('h')), h_step());
     }
 
     #[test]
@@ -1666,14 +1656,11 @@ mod test {
 
     #[test]
     fn count_repeats_undo() {
-        // This is the reason undo lives in the machine rather than the binding
-        // table: `dispatch` only consults the table while no count is live, so a
-        // table-bound `u` would give a working `u` and a silently dead `3u`.
         let mut helix = normal();
         let _ = helix.parse_event(chr('3'));
         assert_eq!(
             helix.parse_event(chr('u')),
-            ReedlineEvent::Edit(vec![EditCommand::Undo; 3])
+            times(3, ReedlineEvent::Edit(vec![EditCommand::Undo]))
         );
         assert_eq!(helix.count, None);
     }
