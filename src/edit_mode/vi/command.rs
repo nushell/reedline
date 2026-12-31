@@ -276,6 +276,14 @@ impl Command {
             Self::Incomplete => vec![ReedlineOption::Incomplete],
             // Runs the recorded change with its count, see `repeat_change`.
             Self::RepeatLastAction => vec![],
+            // `cip` keeps a blank line for insert mode, as `cc` does.
+            Self::ChangeTextObject { text_object }
+                if text_object.object_type == TextObjectType::Paragraph =>
+            {
+                vec![ReedlineOption::Edit(EditCommand::ChangeTextObject {
+                    text_object: *text_object,
+                })]
+            }
             Self::ChangeTextObject { text_object } => {
                 vec![ReedlineOption::Edit(EditCommand::CutTextObject {
                     text_object: *text_object,
@@ -534,6 +542,11 @@ fn char_to_text_object(c: char, scope: TextObjectScope) -> Option<TextObject> {
             scope,
             object_type: TextObjectType::Quotes(TextObjectQuote::All),
             check_next: true,
+        }),
+        'p' => Some(TextObject {
+            scope,
+            object_type: TextObjectType::Paragraph,
+            check_next: false,
         }),
         '$' => Some(TextObject {
             scope,

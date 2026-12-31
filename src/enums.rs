@@ -97,6 +97,9 @@ pub enum TextObjectType {
     Word,
     /// WORD (delimited only by whitespace)
     BigWord,
+    /// Paragraph: the lines around the cursor up to a blank one. Operates on
+    /// whole lines. On a blank line it is the run of blank lines instead.
+    Paragraph,
     /// Brackets pairs (`(`, `)`, `[`, `]`, `{`, `}`, `<`, `>`)
     Brackets(TextObjectBracket),
     /// Quotes pairs (`"`, `'`, `\``)
@@ -135,10 +138,10 @@ impl TextObjectType {
     }
 
     /// Whether the object is delimited by a pair of characters, known or
-    /// found in the buffer, as opposed to a word
+    /// found in the buffer, as opposed to a word or paragraph
     pub(crate) fn is_pair(self) -> bool {
         match self {
-            Self::Word | Self::BigWord => false,
+            Self::Word | Self::BigWord | Self::Paragraph => false,
             Self::Brackets(_) | Self::Quotes(_) | Self::Pair { .. } | Self::AnyPair => true,
         }
     }
@@ -148,6 +151,7 @@ impl TextObjectType {
         match self {
             Self::Word
             | Self::BigWord
+            | Self::Paragraph
             | Self::Brackets(TextObjectBracket::All)
             | Self::Quotes(TextObjectQuote::All)
             | Self::AnyPair => None,
@@ -908,6 +912,13 @@ pub enum EditCommand {
         text_object: TextObject,
     },
 
+    /// Cut the specified text object like [`EditCommand::CutTextObject`],
+    /// except that one blank line remains of an object made of whole lines
+    ChangeTextObject {
+        /// The text object to operate on
+        text_object: TextObject,
+    },
+
     /// Copy the specified text object
     CopyTextObject {
         /// The text object to operate on
@@ -944,6 +955,24 @@ impl EditCommand {
                 | EditCommand::Erase(_)
                 | EditCommand::CutChar
                 | EditCommand::CutCharLeft
+                | EditCommand::CutTextObject {
+                    text_object: TextObject {
+                        object_type: TextObjectType::Paragraph,
+                        ..
+                    }
+                }
+                | EditCommand::ChangeTextObject {
+                    text_object: TextObject {
+                        object_type: TextObjectType::Paragraph,
+                        ..
+                    }
+                }
+                | EditCommand::CopyTextObject {
+                    text_object: TextObject {
+                        object_type: TextObjectType::Paragraph,
+                        ..
+                    }
+                }
         )
     }
 
@@ -997,6 +1026,7 @@ impl EditCommand {
                 | EditCommand::CutLeftBefore(_)
                 | EditCommand::CutSelection { .. }
                 | EditCommand::CutTextObject { .. }
+                | EditCommand::ChangeTextObject { .. }
         )
     }
 
@@ -1109,6 +1139,7 @@ impl EditCommand {
             | EditCommand::SwitchcaseSelection
             | EditCommand::Paste
             | EditCommand::CutTextObject { .. }
+            | EditCommand::ChangeTextObject { .. }
             | EditCommand::PasteAtSelectionEdge { .. }
             | EditCommand::ReplaceSelection { .. } => EditType::EditText,
 

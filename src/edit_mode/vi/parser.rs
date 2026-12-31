@@ -357,6 +357,7 @@ fn carries_count(command: &EditCommand) -> bool {
             EditCommand::CutFromLineNonBlankStart
                 | EditCommand::CutSelection { .. }
                 | EditCommand::CutTextObject { .. }
+                | EditCommand::ChangeTextObject { .. }
         )
 }
 
@@ -454,6 +455,14 @@ mod tests {
         ReedlineEvent::Repeat {
             count: 2,
             event: Box::new(ReedlineEvent::Multiple(vec![event])),
+        }
+    }
+
+    /// The text object `<verb>ip` / `<verb>ap` builds.
+    fn paragraph(scope: TextObjectScope) -> TextObject {
+        TextObject {
+            check_next: false,
+            ..text_object(scope, TextObjectType::Paragraph)
         }
     }
 
@@ -954,6 +963,10 @@ mod tests {
     #[case(&['d', 'a', ')'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::CutTextObject { text_object: text_object(TextObjectScope::Around, TextObjectType::Brackets(TextObjectBracket::Parenthesis)) }])]))]
     #[case(&['d', 'i', 'b'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::CutTextObject { text_object: text_object(TextObjectScope::Inner, TextObjectType::Brackets(TextObjectBracket::All)) }])]))]
     #[case(&['y', 'a', 'q'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::CopyTextObject { text_object: text_object(TextObjectScope::Around, TextObjectType::Quotes(TextObjectQuote::All)) }])]))]
+    #[case(&['d', 'i', 'p'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::CutTextObject { text_object: paragraph(TextObjectScope::Inner) }])]))]
+    #[case(&['y', 'a', 'p'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::CopyTextObject { text_object: paragraph(TextObjectScope::Around) }])]))]
+    #[case(&['2', 'y', 'a', 'p'], ReedlineEvent::Multiple(vec![repeat(2, EditCommand::CopyTextObject { text_object: paragraph(TextObjectScope::Around) })]))]
+    #[case(&['c', 'i', 'p'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::ChangeTextObject { text_object: paragraph(TextObjectScope::Inner) }])]))]
     // `c` on a text object switches to Insert through `changes_mode` but,
     // unlike `c` with a motion, appends no `Repaint`. Same as `ChangeInsidePair` before it.
     #[case(&['c', 'a', '"'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::CutTextObject { text_object: text_object(TextObjectScope::Around, TextObjectType::Quotes(TextObjectQuote::DoubleQuote)) }])]))]
