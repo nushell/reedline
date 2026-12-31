@@ -332,6 +332,12 @@ fn session(seed: u64) {
             10 => {
                 let _ = painter.paint_line(&random.text());
             }
+            11 | 12 => painter.set_prompt_anchor(match random.below(3) {
+                0 => PromptAnchor::Flow,
+                1 => PromptAnchor::Row(random.number()),
+                _ => PromptAnchor::Bottom(random.number()),
+            }),
+            13 => painter.end_the_entry_below_the_output(),
             _ => {}
         }
         paint(&mut painter, &mut scene, random);

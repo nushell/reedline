@@ -18,7 +18,7 @@ pub(super) const IDLE_BEFORE_SCREEN_CHECK: Duration = Duration::from_secs(1);
 use crate::painting::frame::{
     any_may_run_over, click_offset, layout, make_room, rows_above_cursor_after_reflow, rows_drawn,
     rows_in, rows_of, write_frame, Frame, Hit, LayoutInput, Marks, MenuSlot, OnScreen, Place,
-    Position, Source,
+    Position, Room, Source,
 };
 
 use super::*;
@@ -529,6 +529,13 @@ impl Painter {
                 .saturating_add(1),
         )?;
 
+        // A block held to a row needs the row it is on now. Asked for here,
+        // since the answer can grow the height too, and the block is placed
+        // by that.
+        if self.prompt_anchor != PromptAnchor::Flow {
+            self.settle_floating_anchor();
+        }
+
         // The reconcile can also find the prompt on another row, and then
         // the full prompt start is due again. The marks take no column, so
         // the frame laid out again has the rows and the cursor of the first.
@@ -547,13 +554,11 @@ impl Painter {
         // open, so that closing it scrolls nothing: the screen moves once,
         // when the menu opens, and by no more than the taller of the two
         // frames needs. One more layout, on a paint with a menu only.
-        let room_for = match slot {
-            Some(_) => {
-                let closed = lay_out_with(&marks, height, None).viewport(height);
-                visible.max(rows_in(&closed))
-            }
+        let without_menu = match slot {
+            Some(_) => rows_in(&lay_out_with(&marks, height, None).viewport(height)),
             None => visible,
         };
+        let room_for = visible.max(without_menu);
 
         // No synchronized update of its own, as in `repaint_buffer` (#1302).
         // One `print_external_message` left open is still ended below.
@@ -578,8 +583,48 @@ impl Painter {
             PromptStartRow::Floating(below) => Some(below),
             _ => None,
         };
+        // Where a block held to a row goes: see `PromptAnchor`. One drawn
+        // from the cursor, as on a terminal that does not say where that
+        // is, stays in the flow. The paint that ends an entry goes right
+        // below the output.
+        let anchor_before = self.prompt_start_row.last_known_row();
+        let ending_entry = std::mem::take(&mut self.ending_entry);
+        let floor = match self.empty_above.take() {
+            Some(rows) => anchor_before.saturating_sub(rows),
+            None => self.floor_of(anchor_before),
+        };
+        let placement = self
+            .prompt_anchor
+            .wanted_row(without_menu.min(height), height)
+            .filter(|_| floating.is_none())
+            .map(|wanted| if ending_entry { floor } else { wanted })
+            .map(|wanted| place_block(wanted, floor, room_for.min(height), height));
+        // A scroll takes the rows of the last paint up with it. A block
+        // that lands anywhere else has moved over the screen, and the
+        // prompt is on another row than the one marked: the full prompt
+        // start is due again, on a frame laid out with it.
+        let moved = placement
+            .is_some_and(|place| place.anchor.checked_add(place.scroll) != Some(anchor_before));
+        if moved {
+            self.remark_prompt();
+            let marks_now = self.paint_marks();
+            if marks_now != marks {
+                marks = marks_now;
+                frame = lay_out(&marks, height);
+            }
+        }
+        self.placed = None;
         let painted = (|| -> Result<()> {
-            let mut room = make_room(self.prompt_start_row.last_known_row(), room_for, height);
+            let mut room = match placement {
+                Some(place) => Room {
+                    scroll: place.scroll,
+                    anchor: place.anchor,
+                },
+                None => make_room(anchor_before, room_for, height),
+            };
+            // The rows an anchored block leaves empty above it. Not kept
+            // by a paint that sends rows to scrollback, below.
+            let mut floor = placement.map(|place| place.floor);
             // The frame before this one is still what the screen shows
             // where the prompt starts on its row, moved up by what is
             // scrolled now: a scroll takes its rows along and leaves blank
@@ -657,6 +702,7 @@ impl Painter {
                     previous = None;
                 }
                 room = make_room(0, room_for, height);
+                floor = None;
             }
 
             let rows = room_for.min(height);
@@ -669,6 +715,14 @@ impl Painter {
                 // screen where it runs out of rows. That needs no count of
                 // the rows below, which is the anchor's, and scrolls by the
                 // same rows when the anchor is right.
+                // A block held above the last row leaves rows free below it.
+                // It is fed past those, down to the last row and from there
+                // by what the screen has to scroll.
+                Some(painted) if placement.is_some() && room.scroll > 0 => {
+                    let below = height.saturating_sub(painted.anchor);
+                    let last = below.saturating_add(room.scroll - 1);
+                    Some(self.feed_down_to(painted.cursor().row, last)?)
+                }
                 Some(painted) if rows > painted.room => {
                     Some(self.feed_down_to(painted.cursor().row, rows - 1)?)
                 }
@@ -681,7 +735,16 @@ impl Painter {
                     // scrolled by what the anchor says is missing.
                     None => {
                         if room.scroll > 0 {
-                            self.queue_universal_scroll(room.scroll)?;
+                            self.queue_scroll_at_the_real_bottom(room.scroll)?;
+                        }
+                        // The rows between the output and an anchored
+                        // block: a block that moved down left its old rows
+                        // there, and on a first paint they hold whatever
+                        // the host left below its cursor.
+                        for row in floor.unwrap_or(room.anchor)..room.anchor {
+                            self.stdout
+                                .queue(cursor::MoveTo(0, row))?
+                                .queue(Clear(ClearType::UntilNewLine))?;
                         }
                         None
                     }
@@ -693,6 +756,10 @@ impl Painter {
             if floating.is_none() {
                 self.prompt_start_row.mark_verified(room.anchor);
             }
+            self.placed = floor.map(|floor| Placed {
+                floor,
+                anchor: room.anchor,
+            });
 
             // The marks a row written on its own may be told again are the
             // one of the input and, once the terminal has the prompt's
@@ -855,6 +922,10 @@ impl Painter {
             PromptStartRow::FloatingStale(below) => (below, false),
             _ => return,
         };
+        // The answer has to count what is queued, as the spaces that start a
+        // prompt below output that did not end its line. Should this fail, so
+        // does the flush of the paint, which reports it.
+        let _ = self.finish_frame();
         match self.measure_cursor_position() {
             Ok(Some((_, cursor_row))) => {
                 let row = cursor_row.saturating_sub(below);
@@ -1117,6 +1188,15 @@ impl Painter {
     ) {
         let required = frame.block_rows().max(shown.end);
         self.last_required_lines = required;
+        // The last row of the block, which on the paint that ends an entry
+        // is the last one of the buffer: that paint draws no hint. A screen
+        // row, so none for a prompt drawn from the cursor.
+        self.exit_end_row = frame
+            .block_rows()
+            .saturating_sub(1)
+            .checked_sub(shown.start)
+            .and_then(|below| anchor.checked_add(below))
+            .filter(|_| self.prompt_start_row.rows_below_start().is_none());
         // Only one that is on screen: on a row shown, above the bottom.
         self.exit_right_prompt = frame.right_prompt().and_then(|right| {
             let row = right

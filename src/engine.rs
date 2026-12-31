@@ -31,7 +31,7 @@ use {
         },
         painting::{
             continue_hint_lines, escape_control, escape_control_keep_sgr, FrameClick, Painter,
-            PainterSuspendedState, PromptLines, TerminalTakenSignal, W,
+            PainterSuspendedState, PromptAnchor, PromptLines, TerminalTakenSignal, W,
         },
         prompt::{PromptEditMode, PromptHelixMode, PromptHistorySearchStatus, PromptViMode},
         result::{ReedlineError, ReedlineErrorVariants},
@@ -953,6 +953,14 @@ impl Reedline {
     #[must_use]
     pub fn with_right_prompt_margin(mut self, columns: u16) -> Self {
         self.painter.set_right_prompt_margin(columns);
+        self
+    }
+
+    /// Hold the prompt block to a row of the screen, instead of the row
+    /// right below the output before it. See [`PromptAnchor`].
+    #[must_use]
+    pub fn with_prompt_anchor(mut self, anchor: PromptAnchor) -> Self {
+        self.painter.set_prompt_anchor(anchor);
         self
     }
 
@@ -3973,6 +3981,7 @@ impl Reedline {
     /// cursor at the end. What stays in the scrollback is this paint.
     fn paint_the_line_left_behind(&mut self, prompt: &dyn Prompt) -> io::Result<()> {
         self.hide_hints = true;
+        self.painter.end_the_entry_below_the_output();
         // A buffer taller than the screen is shown down to its cursor's
         // row, and scrollback holds the rows above the screen. A cursor
         // moved up among them would leave them on the screen below their

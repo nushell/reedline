@@ -93,7 +93,7 @@ impl OnScreen<'_> {
         let drawn = offset < self.rows;
         self.frame
             .rows
-            .get(usize::from(self.top + offset))
+            .get(usize::from(self.top) + usize::from(offset))
             .filter(|_| drawn)
     }
 

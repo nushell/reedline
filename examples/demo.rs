@@ -1,9 +1,12 @@
 // Show everything reedline can draw in one program.
 // cargo run --example demo
-// cargo run --example demo -- --vi
+// cargo run --example demo -- --vi --anchor=bottom
 //
-// Flags:
+// Flags, in any order:
 //   --vi | --helix   the edit mode to start in (emacs without one)
+//   --anchor=<row>   hold the prompt to a screen row: `top`, `bottom`, a row
+//                    counted from 0, or from the last one, which is -1 (below
+//                    the output without one)
 //
 // Type `help` at the prompt for the keys and for the commands that change the
 // prompt, the status line and the footer while the demo runs.
@@ -39,7 +42,7 @@ use reedline::{
 use reedline::{Completer, CompletionResult, Span, Suggestion};
 use reedline::{CursorConfig, MenuBuilder, OutputMode};
 use reedline::{DescriptionMenu, History, HistorySessionId, IdeMenu, MouseClickMode, StatusLine};
-use reedline::{Prompt, PromptHistorySearch, PromptHistorySearchStatus};
+use reedline::{Prompt, PromptAnchor, PromptHistorySearch, PromptHistorySearchStatus};
 use reedline::{PromptEditMode, PromptHelixMode, PromptViMode};
 
 /// Words the completer offers and the highlighter colours, each with the
@@ -164,12 +167,35 @@ enum StartMode {
 /// What the command line asked for.
 struct Options {
     mode: StartMode,
+    anchor: PromptAnchor,
 }
 
-/// Reads the flags. Two mode flags or an unknown one is an error.
+/// A row to start on counted from 0, or one to end on counted from the last
+/// one, which is -1.
+fn parse_row(row: &str) -> Option<PromptAnchor> {
+    match row.strip_prefix('-') {
+        Some(from_last) => {
+            let free = from_last.parse::<u16>().ok()?.checked_sub(1)?;
+            Some(PromptAnchor::Bottom(free))
+        }
+        None => row.parse().ok().map(PromptAnchor::Row),
+    }
+}
+
+/// Reads the flags in any order. Two mode flags or an unknown one is an error.
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut mode = None;
+    let mut anchor = PromptAnchor::Flow;
     for arg in args {
+        if let Some(row) = arg.strip_prefix("--anchor=") {
+            anchor = match row {
+                "top" => PromptAnchor::Row(0),
+                "bottom" => PromptAnchor::Bottom(0),
+                row => parse_row(row)
+                    .ok_or_else(|| format!("`{row}` is no row to anchor the prompt to"))?,
+            };
+            continue;
+        }
         let requested = match arg.as_str() {
             "--vi" => StartMode::Vi,
             "--helix" => StartMode::Helix,
@@ -181,6 +207,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options, String> {
     }
     Ok(Options {
         mode: mode.unwrap_or(StartMode::Emacs),
+        anchor,
     })
 }
 
@@ -380,7 +407,7 @@ fn main() -> reedline::Result<()> {
     let options = match parse_args(std::env::args().skip(1)) {
         Ok(options) => options,
         Err(message) => {
-            eprintln!("{message}\nusage: demo [--vi | --helix]");
+            eprintln!("{message}\nusage: demo [--vi | --helix] [--anchor=top|bottom|<row>]");
             std::process::exit(2);
         }
     };
@@ -537,6 +564,7 @@ fn create_editor(
         .collect();
 
     let line_editor = Reedline::create()
+        .with_prompt_anchor(options.anchor)
         .with_history_session_id(history_session_id)
         .with_history(history)
         .with_history_exclusion_prefix(Some(" ".to_string()))
