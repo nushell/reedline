@@ -136,6 +136,11 @@ With the `system_clipboard` feature enabled, this set also carries:
 Reedline's default when no edit mode is configured. All four
 [common sets](#common-bindings), plus:
 
+`Alt` and a digit start a count for the next key: `Alt-3` and then `Ctrl-w` cuts
+three words, `Alt-1` `0` `x` types ten `x`. Digits go on with the count without
+`Alt`. It shows as `(arg: 3)` in place of the prompt indicator until then.
+Binding `Alt` and a digit takes that digit out of it.
+
 ### Movement
 
 | Key | Action |

@@ -272,6 +272,12 @@ pub trait Prompt: Send {
     fn render_prompt_right(&self) -> Cow<'_, str>;
     /// Render the prompt indicator (Last part of the prompt that changes based on the editor mode)
     fn render_prompt_indicator(&self, prompt_mode: PromptEditMode) -> Cow<'_, str>;
+
+    /// Provide the indicator to show instead while a count is typed, as
+    /// `Alt-3` in emacs mode.
+    fn render_prompt_count_indicator(&self, count: usize) -> Cow<'_, str> {
+        Cow::Owned(format!("(arg: {count}) "))
+    }
     /// Indicator to show before explicit new lines
     fn render_prompt_multiline_indicator(&self) -> Cow<'_, str>;
     /// Render the prompt indicator for `Ctrl-R` history search

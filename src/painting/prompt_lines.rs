@@ -75,6 +75,12 @@ impl<'prompt> PromptLines<'prompt> {
         }
     }
 
+    /// Draw `indicator` in place of the one of the edit mode.
+    pub(crate) fn with_indicator(mut self, indicator: Cow<'prompt, str>) -> Self {
+        self.prompt_indicator = indicator;
+        self
+    }
+
     /// Set the buffer the frame layout draws, rendered without the
     /// continuation. See [`Self::frame_buffer`].
     pub(crate) fn with_bare_buffer(

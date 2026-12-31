@@ -79,4 +79,13 @@ pub trait EditMode: Send {
     fn take_count(&mut self) -> usize {
         1
     }
+
+    /// The count typed so far, for the engine to show in place of the prompt
+    /// indicator, through
+    /// [`render_prompt_count_indicator`](crate::Prompt::render_prompt_count_indicator).
+    ///
+    /// The default shows none, and neither do vi and helix.
+    fn pending_count(&self) -> Option<usize> {
+        None
+    }
 }

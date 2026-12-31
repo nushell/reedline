@@ -299,6 +299,9 @@ pub struct Reedline {
     // while a batch runs, so that no line is left behind with it.
     pending_text: String,
     pending_key_style: Style,
+    // The count typed so far, drawn as the prompt indicator. Empty like
+    // `pending_text` while a batch runs.
+    pending_count: Option<usize>,
 
     // Maximum time to block on input before yielding control for features that
     // require periodic processing (external printer, idle callback).
@@ -689,6 +692,7 @@ impl Reedline {
             pending_keys_until: None,
             pending_text: String::new(),
             pending_key_style: Style::new().underline(),
+            pending_count: None,
             poll_interval: DEFAULT_POLL_INTERVAL,
             external_printer: None,
             idle_callback: None,
@@ -1522,6 +1526,7 @@ impl Reedline {
         self.hide_hints = false;
         self.pending_keys.take();
         self.pending_text.clear();
+        self.pending_count = self.edit_mode.pending_count();
 
         // The last command context belongs to the previous call. Only a
         // submit in this call may set it again, so a host command, Ctrl-C
@@ -1954,6 +1959,7 @@ impl Reedline {
         // that is gone.
         let mut reedline_events: Vec<ReedlineEvent> = vec![];
         let drawn_text = std::mem::take(&mut self.pending_text);
+        let drawn_count = self.pending_count.take();
         // Keys that were waiting run and are painted before what comes after
         // them, as if they had not waited: accepting a hint needs the hint for
         // the line with them in it.
@@ -2239,7 +2245,8 @@ impl Reedline {
             need_repaint = true;
         }
         self.pending_text = self.text_of_pending_keys();
-        need_repaint |= self.pending_text != drawn_text;
+        self.pending_count = self.edit_mode.pending_count();
+        need_repaint |= self.pending_text != drawn_text || self.pending_count != drawn_count;
         if need_repaint {
             // Sync the editor's edit mode before painting so the cursor is
             // normalized under the current rest policy. A mode change that
@@ -3975,6 +3982,10 @@ impl Reedline {
                 &after_cursor,
                 &hint,
             )
+        };
+        let lines = match self.pending_count {
+            Some(count) => lines.with_indicator(prompt.render_prompt_count_indicator(count)),
+            None => lines,
         };
         let lines = if hint_replaces_closers {
             // Drawn in place of the closers, as above.

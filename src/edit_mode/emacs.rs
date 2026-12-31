@@ -4,7 +4,7 @@ use crate::{
             add_common_control_bindings, add_common_edit_bindings, add_common_navigation_bindings,
             add_common_selection_bindings, edit_bind, Keybindings,
         },
-        parse_non_key_event, EditMode,
+        parse_non_key_event, push_count_digit, EditMode,
     },
     enums::{EditCommand, EventStatus, ReedlineEvent, ReedlineRawEvent},
     PromptEditMode,
@@ -117,12 +117,15 @@ pub fn default_emacs_keybindings() -> Keybindings {
 /// This parses the incoming Events like a emacs style-editor
 pub struct Emacs {
     keybindings: Keybindings,
+    /// The count typed so far, `Alt-1` `2` for 12.
+    count: Option<usize>,
 }
 
 impl Default for Emacs {
     fn default() -> Self {
         Emacs {
             keybindings: default_emacs_keybindings(),
+            count: None,
         }
     }
 }
@@ -133,6 +136,11 @@ impl EditMode for Emacs {
             Event::Key(KeyEvent {
                 code, modifiers, ..
             }) => match (modifiers, code) {
+                (_, KeyCode::Char(c)) if self.is_count_digit(modifiers, c) => {
+                    let digit = c.to_digit(10).unwrap_or_default();
+                    self.count = Some(push_count_digit(self.count, digit));
+                    ReedlineEvent::None
+                }
                 (modifier, KeyCode::Char(c)) => {
                     // Note. The modifier can also be a combination of modifiers, for
                     // example:
@@ -169,14 +177,23 @@ impl EditMode for Emacs {
                                 ReedlineEvent::None
                             }
                         })
+                        .repeated(self.take_count())
                 }
                 _ => self
                     .keybindings
                     .find_binding(modifiers, code)
-                    .unwrap_or(ReedlineEvent::None),
+                    .unwrap_or(ReedlineEvent::None)
+                    .repeated(self.take_count()),
             },
 
-            event => parse_non_key_event(event),
+            event => {
+                let event = parse_non_key_event(event);
+                // A paste or a click is not what the count was typed for.
+                if matches!(event, ReedlineEvent::Edit(_) | ReedlineEvent::Mouse { .. }) {
+                    self.count = None;
+                }
+                event
+            }
         }
     }
 
@@ -184,23 +201,55 @@ impl EditMode for Emacs {
         PromptEditMode::Emacs
     }
 
-    fn sequence_bindings(&self, _first: &KeyEvent) -> Option<&Keybindings> {
-        Some(&self.keybindings)
+    fn sequence_bindings(&self, first: &KeyEvent) -> Option<&Keybindings> {
+        // A digit goes on with a count before it starts a sequence.
+        let claimed = matches!(first.code, KeyCode::Char(c) if self.count.is_some()
+            && first.modifiers == KeyModifiers::NONE
+            && c.is_ascii_digit());
+        (!claimed).then_some(&self.keybindings)
+    }
+
+    fn take_count(&mut self) -> usize {
+        self.count.take().unwrap_or(1)
+    }
+
+    fn pending_count(&self) -> Option<usize> {
+        self.count
     }
 
     fn handle_mode_specific_event(&mut self, event: ReedlineEvent) -> EventStatus {
         // One state, so the only switch emacs accepts is into itself.
         match event {
-            ReedlineEvent::SwitchMode(PromptEditMode::Emacs) => EventStatus::Handled,
+            ReedlineEvent::SwitchMode(PromptEditMode::Emacs) => {
+                self.count = None;
+                EventStatus::Handled
+            }
             _ => EventStatus::Inapplicable,
         }
     }
 }
 
 impl Emacs {
+    /// Whether the key is part of a count: `Alt` and a digit, unless that is
+    /// bound, and then digits alone.
+    fn is_count_digit(&self, modifiers: KeyModifiers, c: char) -> bool {
+        c.is_ascii_digit()
+            && match modifiers {
+                KeyModifiers::NONE => self.count.is_some(),
+                KeyModifiers::ALT => self
+                    .keybindings
+                    .find_binding(modifiers, KeyCode::Char(c))
+                    .is_none(),
+                _ => false,
+            }
+    }
+
     /// Emacs style input parsing constructor if you want to use custom keybindings
     pub const fn new(keybindings: Keybindings) -> Self {
-        Emacs { keybindings }
+        Emacs {
+            keybindings,
+            count: None,
+        }
     }
 }
 

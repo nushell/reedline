@@ -353,3 +353,52 @@ fn without_a_timeout_a_key_waits_for_the_next() {
     type_keys(&mut rl, "j wait k", false);
     assert_eq!(rl.current_buffer_contents(), "!");
 }
+
+/// The whole first row, prompt included.
+fn row(rl: &mut Reedline) -> String {
+    rl.painter.screen_rows_for_test()[0].clone()
+}
+
+// As readline does it, except that it still cuts a word with a count of zero.
+#[rstest]
+#[case::text("A-3 x", "one two threexxx")]
+#[case::more_digits("A-1 2 x", "one two threexxxxxxxxxxxx")]
+#[case::more_digits_with_alt("A-1 A-2 x", "one two threexxxxxxxxxxxx")]
+#[case::zero("A-0 x", "one two three")]
+#[case::zero_cut("A-0 C-w", "one two three")]
+#[case::cut("A-2 C-w", "one ")]
+#[case::moves("A-3 C-b x", "one two thxree")]
+#[case::only_the_next_key("A-2 x y", "one two threexxy")]
+#[case::digit_without_a_count("3 x", "one two three3x")]
+#[case::unbound_key_drops_it("A-3 A-q x", "one two threex")]
+#[case::escape_drops_it("A-3 Esc x", "one two threex")]
+#[case::paste_drops_it("A-3 Paste x", "one two threePx")]
+#[case::sequence("A-2 j k", "one two three!!")]
+#[case::keys_of_no_sequence("A-2 j z", "one two threejjz")]
+#[case::bound_digit("A-9 x", "one two three9x")]
+fn an_emacs_count_repeats_the_next_key(
+    #[values(false, true)] at_once: bool,
+    #[case] keys: &str,
+    #[case] buffer: &str,
+) {
+    let mut rl = emacs(&[("j k", insert("!")), ("A-9", insert("9"))]);
+    rl.run_edit_commands(&[EditCommand::InsertString("one two three".into())]);
+    rl.repaint(&prompt()).unwrap();
+
+    type_keys(&mut rl, keys, at_once);
+
+    assert_eq!(rl.current_buffer_contents(), buffer);
+    assert_eq!(row(&mut rl), format!("p> {buffer}").trim_end());
+}
+
+#[test]
+fn an_emacs_count_shows_until_it_is_used() {
+    let mut rl = emacs(&[]);
+    type_keys(&mut rl, "a A-1", false);
+    assert_eq!(row(&mut rl), "p(arg: 1) a");
+    type_keys(&mut rl, "2", false);
+    assert_eq!(row(&mut rl), "p(arg: 12) a");
+    let signal = type_keys(&mut rl, "Enter", false);
+    assert!(matches!(signal, Some(Signal::Success(line)) if line == "a"));
+    assert_eq!(rl.painter.screen_history_for_test()[0].trim_end(), "p> a");
+}
