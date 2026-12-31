@@ -142,13 +142,19 @@ impl DefaultPrompt {
     }
 }
 
-fn get_working_dir() -> Result<String, std::io::Error> {
-    let cwd = env::current_dir()?;
+fn home_dir(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
     // `USERPROFILE` on Windows, `HOME` elsewhere. Avoids `env::home_dir()`,
     // which is buggy on Windows before 1.85 (above our 1.63 MSRV).
-    let home = var_os("USERPROFILE")
-        .or_else(|| var_os("HOME"))
-        .map(std::path::PathBuf::from);
+    #[cfg(windows)]
+    let home = var("USERPROFILE").or_else(|| var("HOME"));
+    #[cfg(not(windows))]
+    let home = var("HOME");
+    home.map(std::path::PathBuf::from)
+}
+
+fn get_working_dir() -> Result<String, std::io::Error> {
+    let cwd = env::current_dir()?;
+    let home = home_dir(|key| var_os(key));
     Ok(format_working_dir(&cwd, home.as_deref()))
 }
 
@@ -169,9 +175,9 @@ fn format_working_dir(cwd: &std::path::Path, home: Option<&std::path::Path>) -> 
 #[cfg(test)]
 mod tests {
     use super::{
-        format_working_dir, DefaultPrompt, DefaultPromptSegment, DEFAULT_INSERT_PROMPT_INDICATOR,
-        DEFAULT_MULTILINE_INDICATOR, DEFAULT_NORMAL_PROMPT_INDICATOR, DEFAULT_PROMPT_INDICATOR,
-        DEFAULT_SELECT_PROMPT_INDICATOR,
+        format_working_dir, home_dir, DefaultPrompt, DefaultPromptSegment,
+        DEFAULT_INSERT_PROMPT_INDICATOR, DEFAULT_MULTILINE_INDICATOR,
+        DEFAULT_NORMAL_PROMPT_INDICATOR, DEFAULT_PROMPT_INDICATOR, DEFAULT_SELECT_PROMPT_INDICATOR,
     };
     use crate::{Prompt, PromptEditMode, PromptHelixMode, PromptViMode};
     use rstest::rstest;
@@ -256,6 +262,45 @@ mod tests {
     fn missing_home_leaves_path_untouched() {
         let cwd = PathBuf::from("/var/log");
         assert_eq!(format_working_dir(&cwd, None), "/var/log");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn userprofile_does_not_shadow_home_on_non_windows() {
+        let env = |key: &str| match key {
+            "HOME" => Some(std::ffi::OsString::from("/home/alice")),
+            "USERPROFILE" => Some(std::ffi::OsString::from(r"C:\Users\alice")),
+            _ => None,
+        };
+        let home = home_dir(env);
+        assert_eq!(home.as_deref(), Some(Path::new("/home/alice")));
+        assert_eq!(
+            format_working_dir(&PathBuf::from("/home/alice/projects"), home.as_deref()),
+            "~/projects"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn userprofile_takes_precedence_over_home_on_windows() {
+        let env_both = |key: &str| match key {
+            "USERPROFILE" => Some(std::ffi::OsString::from(r"C:\Users\alice")),
+            "HOME" => Some(std::ffi::OsString::from(r"C:\home\alice")),
+            _ => None,
+        };
+        assert_eq!(
+            home_dir(env_both).as_deref(),
+            Some(Path::new(r"C:\Users\alice"))
+        );
+
+        let env_home_only = |key: &str| match key {
+            "HOME" => Some(std::ffi::OsString::from(r"C:\home\alice")),
+            _ => None,
+        };
+        assert_eq!(
+            home_dir(env_home_only).as_deref(),
+            Some(Path::new(r"C:\home\alice"))
+        );
     }
 
     #[cfg(windows)]

@@ -34,7 +34,8 @@ pub enum Signal {
     Success(String),
     /// Entry was aborted with `Ctrl+C`.
     /// Contains the buffer as it was, so the host can keep or show what was
-    /// typed. Reedline itself starts the next read with an empty buffer.
+    /// typed. Reedline itself starts the next read with an empty buffer and,
+    /// in modal edit modes (`Vi` / `Helix`), returns to insert mode.
     CtrlC(String),
     /// Abort with `Ctrl+D` signalling `EOF` or abort of a whole interactive session
     CtrlD, // End terminal session
@@ -208,9 +209,9 @@ impl Direction {
 /// boundary; see the classifier in `core_editor::word`.
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub enum WordKind {
-    /// `w`/`b`/`e` — a boundary at any character-class change.
+    /// `w`/`b`/`e`/`ge` — a boundary at any character-class change.
     Word,
-    /// `W`/`B`/`E` — a boundary only at whitespace/line-ending, so a run like
+    /// `W`/`B`/`E`/`gE` — a boundary only at whitespace/line-ending, so a run like
     /// `foo.bar` is one WORD.
     LongWord,
     /// Emacs `M-f`/`M-b` — Unicode (UAX-29) word segmentation, so e.g. `can't`
@@ -226,7 +227,7 @@ pub enum WordKind {
 pub enum WordEdge {
     /// First character of the word — `w`/`W` (forward), `b`/`B` (backward).
     Start,
-    /// Last character of the word, inclusive — `e`/`E`.
+    /// Last character of the word, inclusive — `e`/`E` (forward), `ge`/`gE` (backward).
     End,
 }
 
@@ -270,7 +271,7 @@ pub enum Granularity {
 pub enum MotionTarget {
     /// One grapheme in `direction` — `MoveLeft`/`MoveRight`.
     Grapheme(Direction),
-    /// A word edge — vi `w`/`W`/`e`/`E`/`b`/`B`.
+    /// A word edge — vi `w`/`W`/`e`/`E`/`b`/`B`/`ge`/`gE`.
     Word {
         /// Small word vs big WORD.
         kind: WordKind,
@@ -1230,6 +1231,7 @@ pub enum ReedlineEvent {
     /// Abort entry
     /// Run [`EditCommand::Clear`]
     /// Clear the current undo
+    /// Return modal edit modes (`Vi` / `Helix`) to insert mode
     /// Bubble up [`Signal::CtrlC`]
     CtrlC,
 

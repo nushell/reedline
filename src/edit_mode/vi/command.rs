@@ -310,13 +310,15 @@ impl Command {
                     granularity: Granularity::LineWise,
                 })]),
                 // Word and line-edge motions lower through one parameterized verb:
-                // cut to the motion's target (`operator_span` makes `e`/`E` inclusive).
+                // cut to the motion's target (`operator_span` makes `e`/`E`/`ge`/`gE` inclusive).
                 Motion::NextWord
                 | Motion::NextBigWord
                 | Motion::NextWordEnd
                 | Motion::NextBigWordEnd
                 | Motion::PreviousWord
                 | Motion::PreviousBigWord
+                | Motion::PreviousWordEnd
+                | Motion::PreviousBigWordEnd
                 | Motion::Start
                 | Motion::End => motion.target().map(|target| {
                     vec![ReedlineOption::Edit(EditCommand::Cut {
@@ -385,6 +387,8 @@ impl Command {
                     | Motion::NextBigWordEnd
                     | Motion::PreviousWord
                     | Motion::PreviousBigWord
+                    | Motion::PreviousWordEnd
+                    | Motion::PreviousBigWordEnd
                     | Motion::Start
                     | Motion::End => {
                         let target = match motion {
@@ -461,6 +465,8 @@ impl Command {
                 | Motion::NextBigWordEnd
                 | Motion::PreviousWord
                 | Motion::PreviousBigWord
+                | Motion::PreviousWordEnd
+                | Motion::PreviousBigWordEnd
                 | Motion::Start
                 | Motion::End => motion.target().map(|target| {
                     vec![ReedlineOption::Edit(EditCommand::Copy {

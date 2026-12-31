@@ -122,6 +122,14 @@ where
                     input.next();
                     ParseResult::Valid(Motion::FirstLine)
                 }
+                Some('e') => {
+                    input.next();
+                    ParseResult::Valid(Motion::PreviousWordEnd)
+                }
+                Some('E') => {
+                    input.next();
+                    ParseResult::Valid(Motion::PreviousBigWordEnd)
+                }
                 Some(_) => ParseResult::Invalid,
                 None => ParseResult::Incomplete,
             }
@@ -151,6 +159,8 @@ pub(super) enum Motion {
     NextBigWordEnd,
     PreviousWord,
     PreviousBigWord,
+    PreviousWordEnd,
+    PreviousBigWordEnd,
     Line,
     Start,
     NonBlankStart,
@@ -210,6 +220,13 @@ impl Motion {
                 WordEdge::Start,
                 Direction::Backward,
             )),
+            // `ge` / `gE` — end of the previous word, backward.
+            Motion::PreviousWordEnd => {
+                Some(word(WordKind::Word, WordEdge::End, Direction::Backward))
+            }
+            Motion::PreviousBigWordEnd => {
+                Some(word(WordKind::LongWord, WordEdge::End, Direction::Backward))
+            }
 
             // `0` / `$` — start / end of the current line.
             Motion::Start => Some(MotionTarget::LineEdge(Direction::Backward)),
@@ -295,6 +312,8 @@ impl Motion {
             | Motion::NextBigWordEnd
             | Motion::PreviousWord
             | Motion::PreviousBigWord
+            | Motion::PreviousWordEnd
+            | Motion::PreviousBigWordEnd
             | Motion::FirstLine
             | Motion::LastLine
             | Motion::Start

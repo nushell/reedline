@@ -20,7 +20,7 @@ unbound. A half-typed vi or helix sequence is the exception and claims the
 next character before any table, so a binding on a letter cannot take the
 argument of `f`. A key the sequence has no use for still reaches the table,
 and a binding found there fires and abandons the sequence: any non-character
-key in both, and in helix also a `Ctrl` or `Alt` chord.
+key, and any `Ctrl` or `Alt` chord.
 
 ## Common bindings
 
@@ -212,6 +212,7 @@ In visual mode a motion extends the selection instead of moving the cursor.
 | `w`, `W` | Move to the start of the next word or WORD |
 | `e`, `E` | Move to the end of the next word or WORD |
 | `b`, `B` | Move to the start of the previous word or WORD |
+| `ge`, `gE` | Move to the end of the previous word or WORD |
 | `0` | Move to the start of the line |
 | `^` | Move to the first non-blank of the line |
 | `$` | Move to the end of the line |

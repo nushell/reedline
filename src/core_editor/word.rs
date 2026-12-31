@@ -4,8 +4,8 @@
 //! Every "word" notion in the editor is built on one classifier: each character
 //! is sorted into a [`CharClass`], and a word boundary is a *transition* between
 //! classes. The flavors differ only in which transitions count:
-//! - **small word** (`w`/`b`/`e`): any class change is a boundary.
-//! - **big WORD** (`W`/`B`/`E`): only whitespace/EOL transitions count, so a run
+//! - **small word** (`w`/`b`/`e`/`ge`): any class change is a boundary.
+//! - **big WORD** (`W`/`B`/`E`/`gE`): only whitespace/EOL transitions count, so a run
 //!   of `Word` and `Punctuation` together is one WORD.
 //!
 //! Modes pick a flavor; the resolver (`locate_word`) scans with the matching
@@ -65,13 +65,15 @@ pub(crate) fn is_long_word_boundary(a: char, b: char) -> bool {
 /// Byte offset of the *bar* word boundary reached from `origin`, scanning
 /// `forward` (or backward), using `kind`'s boundary predicate and landing on
 /// `edge`. A boundary is a gap between graphemes — a `Start` is a word's first
-/// grapheme, an `End` is the gap *after* its last grapheme.
+/// grapheme, an `End` is the gap *after* its last grapheme (forward) or the
+/// start of its last grapheme (backward).
 ///
 /// This is the single resolver the 8 ad-hoc `LineBuffer::*_index` functions
 /// collapse into. The `(forward, edge)` pairs map to motions:
 /// - `(true,  Start)` → `w` / `W`   (next word's first char)
 /// - `(true,  End)`   → `M-f` / `E` (word's trailing boundary)
 /// - `(false, Start)` → `b` / `B`   (previous word's first char)
+/// - `(false, End)`   → `ge` / `gE` (previous word's last char)
 ///
 /// Pure word *structure* — caret geometry (block vs bar) lives one layer up in
 /// [`resolve_motion`](super::resolve_motion), which turns a forward word-end
@@ -264,5 +266,138 @@ mod tests {
         assert!(is_long_word_boundary('.', ' '));
         assert!(is_long_word_boundary(' ', '\n'));
         assert!(!is_long_word_boundary('a', 'b')); // same class, no boundary
+    }
+
+    #[test]
+    fn locate_word_backward_end_small_word() {
+        let ge = |buf: &str, origin: usize| {
+            locate_word(
+                buf,
+                origin,
+                WordKind::Word,
+                WordEdge::End,
+                Direction::Backward,
+            )
+        };
+
+        // "foo bar baz": f0 o1 o2 _3 b4 a5 r6 _7 b8 a9 z10
+        for (origin, expected) in [
+            (10, 6),
+            (9, 6),
+            (8, 6),
+            (7, 6),
+            (6, 2),
+            (5, 2),
+            (4, 2),
+            (3, 2),
+            (2, 0),
+            (1, 0),
+            (0, 0),
+        ] {
+            assert_eq!(ge("foo bar baz", origin), expected, "origin {origin}");
+        }
+
+        // Punctuation forms its own words (`a.b.c`, `foo...bar`, `...`).
+        for (origin, expected) in [(4, 3), (3, 2), (2, 1), (1, 0), (0, 0)] {
+            assert_eq!(ge("a.b.c", origin), expected, "a.b.c @ {origin}");
+        }
+        for (origin, expected) in [(8, 5), (6, 5), (5, 2), (4, 2), (3, 2), (2, 0), (0, 0)] {
+            assert_eq!(ge("foo...bar", origin), expected, "foo...bar @ {origin}");
+        }
+        assert_eq!(ge("...", 2), 0);
+        assert_eq!(ge("...", 1), 0);
+        assert_eq!(ge("...", 0), 0);
+
+        // Underscore is part of a word (`foo_bar.baz`).
+        assert_eq!(ge("foo_bar.baz", 10), 7);
+        assert_eq!(ge("foo_bar.baz", 8), 7);
+        assert_eq!(ge("foo_bar.baz", 7), 6);
+        assert_eq!(ge("foo_bar.baz", 6), 0);
+
+        // Leading and trailing whitespace, single-char words, empty/blank buffers.
+        for (origin, expected) in [
+            (14, 11),
+            (12, 11),
+            (11, 5),
+            (9, 5),
+            (6, 5),
+            (5, 0),
+            (3, 0),
+            (1, 0),
+            (0, 0),
+        ] {
+            assert_eq!(ge("   foo   bar   ", origin), expected, "spaces @ {origin}");
+        }
+        assert_eq!(ge("a b c", 4), 2);
+        assert_eq!(ge("a b c", 3), 2);
+        assert_eq!(ge("a b c", 2), 0);
+        assert_eq!(ge("", 0), 0);
+        assert_eq!(ge("   ", 2), 0);
+
+        // Multiline LF and CRLF: never parks on `\r` or `\n`.
+        assert_eq!(ge("foo\nbar", 6), 2);
+        assert_eq!(ge("foo\nbar", 4), 2);
+        assert_eq!(ge("ab\r\ncd", 5), 1);
+        assert_eq!(ge("ab\r\ncd", 4), 1);
+        assert_eq!(ge("ab\r\ncd", 1), 0);
+
+        // Multi-byte UTF-8, combining marks, and ZWJ emoji land on grapheme starts.
+        assert_eq!(ge("café bar", 8), 3);
+        assert_eq!(ge("café bar", 6), 3);
+        assert_eq!(ge("café bar", 3), 0);
+        assert_eq!(ge("你好 世界", 10), 3);
+        assert_eq!(ge("你好 世界", 7), 3);
+        assert_eq!(ge("你好 世界", 3), 0);
+        assert_eq!(ge("cafe\u{0301} bar", 9), 3);
+        assert_eq!(ge("cafe\u{0301} bar", 7), 3);
+        assert_eq!(ge("cafe\u{0301} bar", 3), 0);
+
+        let emoji_buf = "foo 👨‍👩‍👧 bar";
+        let emoji_start = "foo ".len();
+        let bar_start = "foo 👨‍👩‍👧 ".len();
+        assert_eq!(ge(emoji_buf, bar_start), emoji_start);
+        assert_eq!(ge(emoji_buf, emoji_start), 2);
+    }
+
+    #[test]
+    fn locate_word_backward_end_big_word() {
+        let g_big_e = |buf: &str, origin: usize| {
+            locate_word(
+                buf,
+                origin,
+                WordKind::LongWord,
+                WordEdge::End,
+                Direction::Backward,
+            )
+        };
+
+        // "foo.bar baz.qux": foo.bar = 0..7 (r@6), space@7, baz.qux = 8..15 (x@14)
+        for (origin, expected) in [(14, 6), (12, 6), (8, 6), (7, 6), (6, 0), (3, 0), (0, 0)] {
+            assert_eq!(
+                g_big_e("foo.bar baz.qux", origin),
+                expected,
+                "origin {origin}"
+            );
+        }
+
+        // Single WORD with punctuation runs all the way to 0.
+        for origin in 0..5 {
+            assert_eq!(g_big_e("a.b.c", origin), 0, "a.b.c @ {origin}");
+        }
+
+        // "foo...bar baz": foo...bar = 0..9 (r@8), space@9, baz = 10..13 (z@12)
+        assert_eq!(g_big_e("foo...bar baz", 12), 8);
+        assert_eq!(g_big_e("foo...bar baz", 10), 8);
+        assert_eq!(g_big_e("foo...bar baz", 9), 8);
+        assert_eq!(g_big_e("foo...bar baz", 8), 0);
+        assert_eq!(g_big_e("foo...bar baz", 5), 0);
+
+        // Leading/trailing whitespace and CRLF multiline.
+        assert_eq!(g_big_e("   foo   bar   ", 14), 11);
+        assert_eq!(g_big_e("   foo   bar   ", 9), 5);
+        assert_eq!(g_big_e("   foo   bar   ", 5), 0);
+        assert_eq!(g_big_e("ab.cd\r\nef.gh", 11), 4);
+        assert_eq!(g_big_e("ab.cd\r\nef.gh", 7), 4);
+        assert_eq!(g_big_e("ab.cd\r\nef.gh", 4), 0);
     }
 }
