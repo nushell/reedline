@@ -1583,6 +1583,127 @@ mod test {
         );
     }
 
+    #[test]
+    fn ge_and_big_ge_move_in_normal_and_extend_in_visual() {
+        let mut vi = Vi {
+            mode: ViMode::Normal,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            vi.parse_event(key(KeyCode::Char('g'), KeyModifiers::NONE)),
+            ReedlineEvent::None
+        );
+        assert_eq!(vi.cache, vec!['g']);
+        assert_eq!(
+            vi.parse_event(key(KeyCode::Char('e'), KeyModifiers::NONE)),
+            ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Move(
+                MotionTarget::Word {
+                    kind: WordKind::Word,
+                    edge: WordEdge::End,
+                    direction: Direction::Backward,
+                }
+            )])]),
+        );
+        assert!(vi.cache.is_empty());
+
+        assert_eq!(
+            vi.parse_event(key(KeyCode::Char('g'), KeyModifiers::NONE)),
+            ReedlineEvent::None
+        );
+        assert_eq!(
+            vi.parse_event(key(KeyCode::Char('e'), KeyModifiers::SHIFT)),
+            ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Move(
+                MotionTarget::Word {
+                    kind: WordKind::LongWord,
+                    edge: WordEdge::End,
+                    direction: Direction::Backward,
+                }
+            )])]),
+        );
+        assert!(vi.cache.is_empty());
+
+        let _ = vi.parse_event(key(KeyCode::Char('v'), KeyModifiers::NONE));
+        assert_eq!(vi.mode, ViMode::Visual);
+        assert_eq!(
+            vi.parse_event(key(KeyCode::Char('g'), KeyModifiers::NONE)),
+            ReedlineEvent::None
+        );
+        assert_eq!(
+            vi.parse_event(key(KeyCode::Char('e'), KeyModifiers::NONE)),
+            ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Extend(
+                MotionTarget::Word {
+                    kind: WordKind::Word,
+                    edge: WordEdge::End,
+                    direction: Direction::Backward,
+                }
+            )])]),
+        );
+        assert_eq!(vi.mode, ViMode::Visual);
+    }
+
+    #[test]
+    fn cge_switches_to_insert_without_duplicate_repaint() {
+        let mut vi = Vi {
+            mode: ViMode::Normal,
+            ..Default::default()
+        };
+        assert_eq!(
+            vi.parse_event(key(KeyCode::Char('c'), KeyModifiers::NONE)),
+            ReedlineEvent::None
+        );
+        assert_eq!(
+            vi.parse_event(key(KeyCode::Char('g'), KeyModifiers::NONE)),
+            ReedlineEvent::None
+        );
+        assert_eq!(
+            vi.parse_event(key(KeyCode::Char('e'), KeyModifiers::NONE)),
+            ReedlineEvent::Multiple(vec![
+                ReedlineEvent::Edit(vec![EditCommand::Cut {
+                    target: MotionTarget::Word {
+                        kind: WordKind::Word,
+                        edge: WordEdge::End,
+                        direction: Direction::Backward,
+                    },
+                    granularity: Granularity::CharWise,
+                }]),
+                ReedlineEvent::Repaint,
+            ]),
+        );
+        assert_eq!(vi.mode, ViMode::Insert);
+        assert!(vi.cache.is_empty());
+    }
+
+    #[test]
+    fn pending_g_prefix_beats_custom_e_binding() {
+        let mut normal = default_vi_normal_keybindings();
+        normal.add_binding(
+            KeyModifiers::NONE,
+            KeyCode::Char('e'),
+            ReedlineEvent::ClearScreen,
+        );
+        let mut vi = Vi {
+            normal_keybindings: normal,
+            mode: ViMode::Normal,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            vi.parse_event(key(KeyCode::Char('g'), KeyModifiers::NONE)),
+            ReedlineEvent::None
+        );
+        assert_eq!(
+            vi.parse_event(key(KeyCode::Char('e'), KeyModifiers::NONE)),
+            ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Move(
+                MotionTarget::Word {
+                    kind: WordKind::Word,
+                    edge: WordEdge::End,
+                    direction: Direction::Backward,
+                }
+            )])]),
+        );
+    }
+
     #[rstest]
     #[case::normal_delete(ViMode::Normal, 'd')]
     #[case::normal_change(ViMode::Normal, 'c')]

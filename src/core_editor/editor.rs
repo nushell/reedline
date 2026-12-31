@@ -4849,6 +4849,415 @@ mod test {
         }
     }
 
+    /// End-to-end Vi `ge` / `gE` motions, operators, counts, and visual mode.
+    mod vi_ge_motions {
+        use super::*;
+        use crate::{EditMode, ReedlineEvent, ReedlineRawEvent, Vi};
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        use pretty_assertions::assert_eq;
+
+        struct Harness {
+            editor: Editor,
+            vi: Vi,
+        }
+
+        impl Harness {
+            fn new(buffer: &str, at: usize) -> Self {
+                let mut editor = vi_editor(buffer, PromptViMode::Normal);
+                editor.move_to_position(at, false);
+                editor.commit_cursor();
+                editor.cut_buffer.set("reg", Granularity::CharWise);
+                let mut vi = Vi::default();
+                vi.handle_mode_specific_event(ReedlineEvent::SwitchMode(PromptEditMode::Vi(
+                    PromptViMode::Normal,
+                )));
+                Self { editor, vi }
+            }
+
+            fn press(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+                let key = Event::Key(KeyEvent::new(code, modifiers));
+                let event = self
+                    .vi
+                    .parse_event(ReedlineRawEvent::try_from(key).unwrap());
+                self.editor.sync_edit_mode(self.vi.edit_mode());
+                self.run(event);
+                self.editor.set_edit_mode(self.vi.edit_mode());
+            }
+
+            fn keys(&mut self, keys: &str) {
+                for c in keys.chars() {
+                    let modifiers = if c.is_ascii_uppercase() {
+                        KeyModifiers::SHIFT
+                    } else {
+                        KeyModifiers::NONE
+                    };
+                    self.press(KeyCode::Char(c), modifiers);
+                }
+            }
+
+            fn run(&mut self, event: ReedlineEvent) {
+                match event {
+                    ReedlineEvent::Edit(commands) => {
+                        for command in &commands {
+                            self.editor.run_edit_command(command);
+                        }
+                    }
+                    ReedlineEvent::Multiple(events) => {
+                        for event in events {
+                            self.run(event);
+                        }
+                    }
+                    ReedlineEvent::Esc => self.editor.clear_selection(),
+                    _ => {}
+                }
+            }
+        }
+
+        #[rstest]
+        #[case::word_end("foo bar baz", 10, "ge", 6)]
+        #[case::word_start("foo bar baz", 8, "ge", 6)]
+        #[case::space_between("foo bar baz", 7, "ge", 6)]
+        #[case::first_word("foo bar baz", 2, "ge", 0)]
+        #[case::at_zero("foo bar baz", 0, "ge", 0)]
+        #[case::counted_2ge("foo bar baz", 10, "2ge", 2)]
+        #[case::counted_3ge("foo bar baz", 10, "3ge", 0)]
+        #[case::dots_step_by_step("a.b.c", 4, "ge", 3)]
+        #[case::dots_2ge("a.b.c", 4, "2ge", 2)]
+        #[case::dots_big_word("a.b.c", 4, "gE", 0)]
+        #[case::ellipsis_word("foo...bar", 8, "ge", 5)]
+        #[case::ellipsis_2ge("foo...bar", 8, "2ge", 2)]
+        #[case::ellipsis_big_word("foo...bar baz", 12, "gE", 8)]
+        #[case::ellipsis_2g_big_e("foo...bar baz", 12, "2gE", 0)]
+        #[case::leading_whitespace("   foo   bar   ", 14, "ge", 11)]
+        #[case::leading_whitespace_first_word("   foo   bar   ", 5, "ge", 0)]
+        #[case::multiline_lf("foo\nbar", 6, "ge", 2)]
+        #[case::multiline_crlf("foo\r\nbar", 5, "ge", 2)]
+        #[case::multibyte_utf8("café bar", 8, "ge", 3)]
+        #[case::cjk("你好 世界", 10, "ge", 3)]
+        fn normal_mode_ge_and_big_ge_move_cursor(
+            #[case] buf: &str,
+            #[case] at: usize,
+            #[case] keys: &str,
+            #[case] expected_pos: usize,
+        ) {
+            let mut h = Harness::new(buf, at);
+            h.keys(keys);
+            assert_eq!(h.editor.insertion_point(), expected_pos);
+            assert_eq!(h.editor.get_buffer(), buf);
+        }
+
+        #[rstest]
+        // Single `dge` across word boundaries, whitespace, and start of buffer.
+        #[case::dge_word_end("foo bar", 6, "dge", "fo", 1, "o bar")]
+        #[case::dge_mid_word("foo bar", 5, "dge", "for", 2, "o ba")]
+        #[case::dge_word_start("foo bar", 4, "dge", "foar", 2, "o b")]
+        #[case::dge_on_space("foo bar", 3, "dge", "fobar", 2, "o ")]
+        #[case::dge_first_word_end("foo bar", 2, "dge", " bar", 0, "foo")]
+        #[case::dge_first_word_second_char("foo bar", 1, "dge", "o bar", 0, "fo")]
+        #[case::dge_at_zero_is_noop("foo bar", 0, "dge", "foo bar", 0, "reg")]
+        #[case::dge_leading_spaces("   foo", 5, "dge", "", 0, "   foo")]
+        #[case::dge_leading_spaces_first_char("   foo", 3, "dge", "oo", 0, "   f")]
+        #[case::dge_leading_spaces_on_space("   foo", 1, "dge", " foo", 0, "  ")]
+        #[case::dge_leading_spaces_at_zero("   foo", 0, "dge", "   foo", 0, "reg")]
+        // Punctuation and big WORD (`dgE`).
+        #[case::dge_dots("a.b.c", 4, "dge", "a.b", 2, ".c")]
+        #[case::dge_2_dots("a.b.c", 4, "2dge", "a.", 1, "b.c")]
+        #[case::dg_big_e_dots("a.b.c", 4, "dgE", "", 0, "a.b.c")]
+        #[case::dg_big_e_mixed("foo.bar baz", 9, "dgE", "foo.baz", 6, "r ba")]
+        #[case::dge_ellipsis("foo...bar", 8, "dge", "foo..", 4, ".bar")]
+        // Counted `dge` (`2dge`, `d2ge`, `3dge`) must not eat chars past origin.
+        #[case::two_dge_at_end("foo bar baz", 10, "2dge", "fo", 1, "o bar baz")]
+        #[case::d_two_ge_at_end("foo bar baz", 10, "d2ge", "fo", 1, "o bar baz")]
+        #[case::two_dge_word_start("foo bar baz", 8, "2dge", "foaz", 2, "o bar b")]
+        #[case::d_two_ge_word_start("foo bar baz", 8, "d2ge", "foaz", 2, "o bar b")]
+        #[case::two_dge_mid_word("foo bar baz", 9, "2dge", "foz", 2, "o bar ba")]
+        #[case::two_dge_on_space("foo bar baz", 7, "2dge", "fobaz", 2, "o bar ")]
+        #[case::three_dge_to_start("foo bar baz", 10, "3dge", "", 0, "foo bar baz")]
+        #[case::two_dge_at_zero_is_noop("foo bar baz", 0, "2dge", "foo bar baz", 0, "reg")]
+        // Multiline and empty interior line.
+        #[case::dge_multiline_start("foo\nbar", 4, "dge", "foar", 2, "o\nb")]
+        #[case::dge_multiline_mid("foo\nbar", 5, "dge", "for", 2, "o\nba")]
+        #[case::dge_empty_line_keeps_own_newline("foo\n\nbar", 4, "dge", "fo\nbar", 1, "o\n")]
+        // Multi-byte UTF-8.
+        #[case::dge_multibyte("café bar", 6, "dge", "cafar", 3, "é b")]
+        #[case::dge_multibyte_origin("foo café", 7, "dge", "fo", 1, "o café")]
+        fn dge_and_dg_big_e_delete_inclusively(
+            #[case] buf: &str,
+            #[case] at: usize,
+            #[case] keys: &str,
+            #[case] expected_buf: &str,
+            #[case] expected_pos: usize,
+            #[case] expected_reg: &str,
+        ) {
+            let mut h = Harness::new(buf, at);
+            h.keys(keys);
+            assert_eq!(h.editor.get_buffer(), expected_buf);
+            assert_eq!(h.editor.insertion_point(), expected_pos);
+            assert_eq!(h.editor.cut_buffer.get().0, expected_reg);
+            assert_eq!(h.vi.edit_mode(), PromptEditMode::Vi(PromptViMode::Normal));
+        }
+
+        #[rstest]
+        #[case::cge_mid_word("foo bar", 5, "cgeX", "foXr", 3, "o ba")]
+        #[case::cge_word_end("foo bar", 6, "cgeX", "foX", 3, "o bar")]
+        #[case::cge_multiline("foo\nbar", 5, "cgeX", "foXr", 3, "o\nba")]
+        #[case::cg_big_e("foo.bar baz", 9, "cgEX", "foo.baXz", 7, "r ba")]
+        #[case::two_cge("foo bar baz", 10, "2cgeX", "foX", 3, "o bar baz")]
+        #[case::c_two_ge("foo bar baz", 10, "c2geX", "foX", 3, "o bar baz")]
+        #[case::two_cge_mid_word("foo bar baz", 9, "2cgeX", "foXz", 3, "o bar ba")]
+        #[case::cge_at_zero_is_noop("foo bar", 0, "cge", "foo bar", 0, "reg")]
+        #[case::two_cge_at_zero_is_noop("foo bar", 0, "2cge", "foo bar", 0, "reg")]
+        fn cge_and_cg_big_e_change_inclusively_and_enter_insert(
+            #[case] buf: &str,
+            #[case] at: usize,
+            #[case] keys: &str,
+            #[case] expected_buf: &str,
+            #[case] expected_pos: usize,
+            #[case] expected_reg: &str,
+        ) {
+            let mut h = Harness::new(buf, at);
+            h.keys(keys);
+            assert_eq!(h.editor.get_buffer(), expected_buf);
+            assert_eq!(h.editor.insertion_point(), expected_pos);
+            assert_eq!(h.editor.cut_buffer.get().0, expected_reg);
+            assert_eq!(h.vi.edit_mode(), PromptEditMode::Vi(PromptViMode::Insert));
+        }
+
+        #[rstest]
+        #[case::yge_mid_word("foo bar", 5, "yge", "o ba")]
+        #[case::yge_word_end("foo bar", 6, "yge", "o bar")]
+        #[case::yge_at_zero_keeps_register("foo bar", 0, "yge", "reg")]
+        #[case::yg_big_e("foo.bar baz", 9, "ygE", "r ba")]
+        #[case::two_yge("foo bar baz", 10, "2yge", "o bar baz")]
+        #[case::y_two_ge("foo bar baz", 10, "y2ge", "o bar baz")]
+        #[case::two_yge_mid_word("foo bar baz", 9, "2yge", "o bar ba")]
+        #[case::two_yge_at_zero_keeps_register("foo bar baz", 0, "2yge", "reg")]
+        #[case::three_yge_clamps_to_start("foo bar baz", 10, "3yge", "foo bar baz")]
+        #[case::two_yg_big_e("a.b c.d e.f", 10, "2ygE", "b c.d e.f")]
+        #[case::y_two_g_big_e("a.b c.d e.f", 10, "y2gE", "b c.d e.f")]
+        #[case::two_y_two_ge("0 a b c d e", 10, "2y2ge", "a b c d e")]
+        fn yge_and_yg_big_e_yank_inclusively(
+            #[case] buf: &str,
+            #[case] at: usize,
+            #[case] keys: &str,
+            #[case] expected_reg: &str,
+        ) {
+            let mut h = Harness::new(buf, at);
+            h.keys(keys);
+            assert_eq!(h.editor.get_buffer(), buf);
+            assert_eq!(h.editor.insertion_point(), at);
+            assert_eq!(h.editor.cut_buffer.get().0, expected_reg);
+            assert_eq!(h.vi.edit_mode(), PromptEditMode::Vi(PromptViMode::Normal));
+        }
+
+        #[test]
+        fn counted_yge_preserves_undo_history_and_zero_count_is_noop() {
+            let mut h = Harness::new("foo bar baz", 10);
+            h.keys("x");
+            h.keys("u");
+            assert_eq!(h.editor.get_buffer(), "foo bar baz");
+
+            h.keys("$2yge");
+            assert_eq!(h.editor.get_buffer(), "foo bar baz");
+            assert_eq!(h.editor.insertion_point(), 10);
+            assert_eq!(h.editor.cut_buffer.get().0, "o bar baz");
+
+            // Redo must still see the undone `x` — `2yge` did not push an undo point.
+            h.editor.run_edit_command(&EditCommand::Redo);
+            assert_eq!(h.editor.get_buffer(), "foo bar ba");
+
+            let mut h2 = Harness::new("foo bar baz", 10);
+            let status = h2.editor.run_edit_command(&EditCommand::Repeat {
+                count: 0,
+                command: Box::new(EditCommand::Copy {
+                    target: MotionTarget::Word {
+                        kind: WordKind::Word,
+                        edge: WordEdge::End,
+                        direction: Direction::Backward,
+                    },
+                    granularity: Granularity::CharWise,
+                }),
+            });
+            assert_eq!(status, EditCommandStatus::Inapplicable);
+            assert_eq!(h2.editor.cut_buffer.get().0, "reg");
+        }
+
+        #[rstest]
+        #[case::vged("foo bar", 5, "vged", "for", 2, "o ba", PromptViMode::Normal)]
+        #[case::vgey("foo bar", 5, "vgey", "foo bar", 2, "o ba", PromptViMode::Normal)]
+        #[case::vgec("foo bar", 5, "vgec", "for", 2, "o ba", PromptViMode::Insert)]
+        #[case::vgec_types_in_insert(
+            "foo bar",
+            5,
+            "vgecX",
+            "foXr",
+            3,
+            "o ba",
+            PromptViMode::Insert
+        )]
+        #[case::vg_big_e_d("foo.bar baz", 9, "vgEd", "foo.baz", 6, "r ba", PromptViMode::Normal)]
+        #[case::v2ged("foo bar baz", 10, "v2ged", "fo", 1, "o bar baz", PromptViMode::Normal)]
+        // Visual direction reversal: moving forward then reversing past the
+        // anchor with `ge` flips the anchor so the starting cell stays covered.
+        #[case::vlged_reverses_across_anchor(
+            "foo bar",
+            4,
+            "vlged",
+            "foar",
+            2,
+            "o b",
+            PromptViMode::Normal
+        )]
+        #[case::vwged_reverses_across_anchor(
+            "foo bar baz",
+            7,
+            "vwged",
+            "foo babaz",
+            6,
+            "r ",
+            PromptViMode::Normal
+        )]
+        #[case::vw2ged_reverses_across_anchor(
+            "foo bar baz",
+            4,
+            "vw2ged",
+            "foar baz",
+            2,
+            "o b",
+            PromptViMode::Normal
+        )]
+        fn visual_ge_and_big_ge_cover_inclusive_range(
+            #[case] buf: &str,
+            #[case] at: usize,
+            #[case] keys: &str,
+            #[case] expected_buf: &str,
+            #[case] expected_pos: usize,
+            #[case] expected_reg: &str,
+            #[case] expected_mode: PromptViMode,
+        ) {
+            let mut h = Harness::new(buf, at);
+            h.keys(keys);
+            assert_eq!(h.editor.get_buffer(), expected_buf);
+            assert_eq!(h.editor.insertion_point(), expected_pos);
+            assert_eq!(h.editor.cut_buffer.get().0, expected_reg);
+            assert_eq!(h.vi.edit_mode(), PromptEditMode::Vi(expected_mode));
+        }
+
+        #[test]
+        fn dot_repeats_dge_and_undo_restores_counted_dge() {
+            let mut h = Harness::new("one two three", 12);
+            h.keys("dge");
+            assert_eq!(h.editor.get_buffer(), "one tw");
+            assert_eq!(h.editor.cut_buffer.get().0, "o three");
+
+            h.keys(".");
+            assert_eq!(h.editor.get_buffer(), "on");
+            assert_eq!(h.editor.cut_buffer.get().0, "e tw");
+
+            let mut h2 = Harness::new("foo bar baz", 8);
+            h2.keys("2dge");
+            assert_eq!(h2.editor.get_buffer(), "foaz");
+            h2.keys("u");
+            assert_eq!(h2.editor.get_buffer(), "foo bar baz");
+        }
+
+        #[test]
+        fn counted_dot_repeats_dge() {
+            // `2dge` followed by `.` repeats with count 2 without eating chars past origin.
+            let mut h = Harness::new("aa1 bb2 cc3 dd4 ee5", 16);
+            h.keys("2dge");
+            assert_eq!(h.editor.get_buffer(), "aa1 bb2 cce5");
+            assert_eq!(h.editor.insertion_point(), 10);
+            assert_eq!(h.editor.cut_buffer.get().0, "3 dd4 e");
+
+            h.keys(".");
+            assert_eq!(h.editor.get_buffer(), "aa5");
+            assert_eq!(h.editor.insertion_point(), 2);
+            assert_eq!(h.editor.cut_buffer.get().0, "1 bb2 cce");
+
+            // `dge` followed by `2.` overrides the recorded count to 2.
+            let mut h2 = Harness::new("aa1 bb2 cc3 dd4", 12);
+            h2.keys("dge");
+            assert_eq!(h2.editor.get_buffer(), "aa1 bb2 ccd4");
+            assert_eq!(h2.editor.insertion_point(), 10);
+            assert_eq!(h2.editor.cut_buffer.get().0, "3 d");
+
+            h2.keys("2.");
+            assert_eq!(h2.editor.get_buffer(), "aa4");
+            assert_eq!(h2.editor.insertion_point(), 2);
+            assert_eq!(h2.editor.cut_buffer.get().0, "1 bb2 ccd");
+        }
+
+        #[cfg(feature = "system_clipboard")]
+        #[rstest]
+        #[case::delete_single("foo bar", 5, "\"+dge", "for", 2, "o ba", "o ba")]
+        #[case::delete_counted("foo bar baz", 8, "\"+2dge", "foaz", 2, "o bar b", "o bar b")]
+        #[case::delete_single_noop_at_zero("foo bar", 0, "\"+dge", "foo bar", 0, "old", "reg")]
+        #[case::delete_counted_noop_at_zero(
+            "foo bar baz",
+            0,
+            "\"+2dge",
+            "foo bar baz",
+            0,
+            "old",
+            "reg"
+        )]
+        #[case::yank_single("foo bar", 5, "\"+yge", "foo bar", 5, "o ba", "o ba")]
+        #[case::yank_counted(
+            "foo bar baz",
+            10,
+            "\"+2yge",
+            "foo bar baz",
+            10,
+            "o bar baz",
+            "o bar baz"
+        )]
+        #[case::yank_motion_count(
+            "foo bar baz",
+            10,
+            "\"+y2ge",
+            "foo bar baz",
+            10,
+            "o bar baz",
+            "o bar baz"
+        )]
+        #[case::yank_counted_big_e(
+            "a.b c.d e.f",
+            10,
+            "\"+2ygE",
+            "a.b c.d e.f",
+            10,
+            "b c.d e.f",
+            "b c.d e.f"
+        )]
+        #[case::yank_counted_noop_at_zero(
+            "foo bar baz",
+            0,
+            "\"+2yge",
+            "foo bar baz",
+            0,
+            "old",
+            "reg"
+        )]
+        fn system_register_ge_operators(
+            #[case] buf: &str,
+            #[case] at: usize,
+            #[case] keys: &str,
+            #[case] expected_buf: &str,
+            #[case] expected_pos: usize,
+            #[case] expected_sys: &str,
+            #[case] expected_reg: &str,
+        ) {
+            let mut h = Harness::new(buf, at);
+            h.editor = with_local_system_clipboard(h.editor, "old");
+            h.keys(keys);
+            assert_eq!(h.editor.get_buffer(), expected_buf);
+            assert_eq!(h.editor.insertion_point(), expected_pos);
+            assert_eq!(h.editor.system_clipboard.get().0, expected_sys);
+            assert_eq!(h.editor.cut_buffer.get().0, expected_reg);
+        }
+    }
+
     /// [`EditCommand::Repeat`] on the plain cut buffer.
     mod repeat {
         use super::*;

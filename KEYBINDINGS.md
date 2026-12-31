@@ -212,6 +212,7 @@ In visual mode a motion extends the selection instead of moving the cursor.
 | `w`, `W` | Move to the start of the next word or WORD |
 | `e`, `E` | Move to the end of the next word or WORD |
 | `b`, `B` | Move to the start of the previous word or WORD |
+| `ge`, `gE` | Move to the end of the previous word or WORD |
 | `0` | Move to the start of the line |
 | `^` | Move to the first non-blank of the line |
 | `$` | Move to the end of the line |
