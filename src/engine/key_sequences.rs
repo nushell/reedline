@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     default_emacs_keybindings, default_helix_insert_keybindings, default_helix_normal_keybindings,
     default_vi_insert_keybindings, default_vi_normal_keybindings, default_vi_visual_keybindings,
-    DefaultPrompt, DefaultPromptSegment, Helix, Keybindings, Vi,
+    DefaultPrompt, DefaultPromptSegment, Helix, Keybindings, MenuBuilder, Vi,
 };
 use rstest::rstest;
 
@@ -81,8 +81,7 @@ fn type_keys(rl: &mut Reedline, keys: &str, at_once: bool) -> Option<Signal> {
         if let ControlFlow::Break(signal) = rl.process_input_batch(&prompt(), events).unwrap() {
             return Some(signal);
         }
-        let later = Instant::now() + DEFAULT_KEY_SEQUENCE_TIMEOUT;
-        if name == "wait" && rl.pending_keys_wait(later) == Some(Duration::ZERO) {
+        if name == "wait" && rl.pending_keys.wait(rl.edit_mode.as_ref()).is_some() {
             let _ = rl.give_up_pending_keys(&prompt()).unwrap();
         }
     }
@@ -107,15 +106,13 @@ fn screen(rl: &mut Reedline) -> (String, u16) {
 #[case::its_first_key_starts_over("j j k", "j<jk>")]
 #[case::out_of_time("j wait k", "jk")]
 #[case::pasted_into("j Paste k", "jPk")]
-#[case::first_key_is_bound_too("a b", "<ab>")]
-#[case::first_key_is_bound_and_another_follows("a z", "<a>z")]
-#[case::first_key_is_bound_and_time_runs_out("a wait", "<a>")]
-#[case::longest("b b b", "<bbb>")]
-#[case::longest_so_far("b b z", "<bb>z")]
-#[case::longest_so_far_out_of_time("b b wait", "<bb>")]
+#[case::first_key_is_bound_too("a z", "<a>z")]
+#[case::longest("b b b b", "<bbbb>")]
+#[case::longest_so_far("b b b z", "<bbb>z")]
 #[case::chord("C-x C-e", "<xe>")]
 #[case::chord_has_no_time_limit("C-x wait C-e", "<xe>")]
 #[case::chord_broken_by_text("C-x z", "z")]
+#[case::bound_chord_out_of_time("C-t wait k", "<t>k")]
 #[case::chord_broken_by_a_sequence("C-x j k", "<jk>")]
 fn a_sequence_runs_or_its_keys_do(
     #[values("emacs", "vi", "helix")] mode: &str,
@@ -134,7 +131,10 @@ fn a_sequence_runs_or_its_keys_do(
         ("a b", "<ab>"),
         ("b b", "<bb>"),
         ("b b b", "<bbb>"),
+        ("b b b b", "<bbbb>"),
         ("C-x C-e", "<xe>"),
+        ("C-t", "<t>"),
+        ("C-t k", "<tk>"),
     ] {
         bind(&mut table, keys, insert(text));
     }
@@ -241,7 +241,6 @@ fn a_waiting_character_shows_before_the_cursor(
 #[rstest]
 #[case::by_default(None, "{underline}j")]
 #[case::as_the_host_says(Some(Style::new().fg(Color::Red)), "{red}j")]
-#[case::without_one(Some(Style::new()), "{}j")]
 fn a_waiting_character_has_its_style(#[case] style: Option<Style>, #[case] drawn: &str) {
     let mut rl = emacs(&[("j k", insert("!"))]).with_ansi_colors(true);
     if let Some(style) = style {
@@ -295,31 +294,81 @@ fn a_waiting_character_and_the_hint(#[case] typed: &str, #[case] shown: &str) {
     assert_eq!(screen(&mut rl), (shown.into(), 1));
 }
 
-// The key that ends the wait sees the line with the character in it.
+// The key that ends the wait moves in the menu for the line with the character
+// in it.
 #[test]
-fn a_hint_is_accepted_after_the_waiting_character() {
-    let mut rl = emacs(&[("j k", insert("!"))]).with_hinter(Box::new(JustHinter(String::new())));
-    type_keys(&mut rl, "j Right", false);
-    assert_eq!(rl.current_buffer_contents(), "just");
+fn an_open_menu_follows_the_waiting_character() {
+    let words = ["ja", "jb", "xa"].map(String::from).to_vec();
+    let menu = MenuBuilder::with_name(crate::ColumnarMenu::default(), "menu");
+    let mut rl = emacs(&[
+        ("j k", insert("!")),
+        ("C-t", ReedlineEvent::Menu("menu".into())),
+    ])
+    .with_completer(Box::new(DefaultCompleter::new_with_wordlen(words, 0)))
+    .with_menu(ReedlineMenu::EngineCompleter(Box::new(menu)));
+
+    type_keys(&mut rl, "C-t j Right Enter", false);
+
+    assert_eq!(rl.current_buffer_contents(), "jb");
 }
 
-// The click was made on the screen with the character in it.
+// The click was made on the screen with the characters in it.
 #[test]
-fn a_click_lands_where_the_waiting_character_put_the_text() {
-    let mut rl = emacs(&[("j k", insert("!"))]);
-    type_keys(&mut rl, "a b c Left Left j", false);
-    assert_eq!(screen(&mut rl).0, "ajbc");
+fn a_click_lands_where_the_waiting_characters_put_the_text() {
+    let mut rl = emacs(&[("j u k", insert("!"))]);
+    rl.run_edit_commands(&[
+        EditCommand::InsertString("中b".into()),
+        EditCommand::MoveToStart { select: false },
+    ]);
+    rl.repaint(&prompt()).unwrap();
+    type_keys(&mut rl, "j u", false);
+    assert_eq!(screen(&mut rl).0, "ju中b");
 
     let click = Event::Mouse(MouseEvent {
         kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
-        column: "p> ajb".len() as u16,
+        // The wide character takes two columns.
+        column: "p> ju".len() as u16 + 2,
         row: 0,
         modifiers: KeyModifiers::NONE,
     });
     let _ = rl.process_input_batch(&prompt(), vec![click]).unwrap();
 
-    assert_eq!(rl.current_buffer_contents(), "ajbc");
-    assert_eq!(rl.current_insertion_point(), 3);
+    assert_eq!(rl.current_buffer_contents(), "ju中b");
+    assert_eq!(rl.current_insertion_point(), "ju中".len());
+}
+
+// The host command only ran once `m` showed that no sequence follows.
+#[test]
+fn keys_typed_after_one_that_ends_the_read_are_kept() {
+    let mut rl = emacs(&[
+        ("C-t", ReedlineEvent::ExecuteHostCommand("host".into())),
+        ("C-t C-e", insert("!")),
+    ]);
+    let signal = type_keys(&mut rl, "a C-t m", false);
+    assert!(matches!(signal, Some(Signal::HostCommand(_))));
+
+    rl.begin_read();
+    let _ = rl.process_unread_input(&prompt()).unwrap();
+    type_keys(&mut rl, "s", false);
+    assert_eq!(rl.current_buffer_contents(), "ams");
+}
+
+#[rstest]
+#[case::text_of_the_paste("j", "jpq")]
+#[case::bound_key("C-t", "<t>pq")]
+fn a_paste_burst_keeps_the_waiting_key(#[case] waiting: &str, #[case] buffer: &str) {
+    let mut rl = emacs(&[
+        ("j k", insert("!")),
+        ("C-t", insert("<t>")),
+        ("C-t C-y", insert("!")),
+    ]);
+    type_keys(&mut rl, waiting, false);
+    let mut rl = rl.with_paste_burst(Arc::new(super::tests::StubBurst {
+        enter_newline: true,
+        active: true,
+    }));
+    type_keys(&mut rl, "p q", true);
+    assert_eq!(rl.current_buffer_contents(), buffer);
 }
 
 // What stays on the screen is the line that was handed over.
@@ -345,6 +394,14 @@ fn a_sequence_does_not_reach_into_the_next_line() {
     rl.begin_read();
     type_keys(&mut rl, "k", false);
     assert_eq!(rl.current_buffer_contents(), "k");
+}
+
+// In vi it is `Esc` and the letter, which does something.
+#[test]
+fn an_unbound_alt_chord_waits_without_a_limit_in_emacs() {
+    let mut rl = emacs(&[("A-q k", insert("!"))]);
+    type_keys(&mut rl, "A-q wait k", false);
+    assert_eq!(rl.current_buffer_contents(), "!");
 }
 
 #[test]

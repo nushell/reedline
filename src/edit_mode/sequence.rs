@@ -1,7 +1,9 @@
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
+use std::time::{Duration, Instant};
+
 use super::{is_text_char, EditMode, KeyCombination, Keybindings};
-use crate::ReedlineEvent;
+use crate::{PromptEditMode, ReedlineEvent};
 
 /// A piece of input on its way to the edit mode.
 #[derive(Debug, Clone, PartialEq)]
@@ -18,12 +20,30 @@ pub(crate) enum Input {
 ///
 /// Works on the table the edit mode hands out, so the rules are the same in
 /// every mode.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct PendingKeys {
     keys: Vec<KeyEvent>,
+    /// How long to wait for the next key.
+    pub(crate) timeout: Option<Duration>,
+    /// Until when that is, for the keys typed so far.
+    until: Option<Instant>,
+}
+
+impl Default for PendingKeys {
+    fn default() -> Self {
+        Self {
+            keys: vec![],
+            timeout: Some(Duration::from_millis(500)),
+            until: None,
+        }
+    }
 }
 
 impl PendingKeys {
+    pub(crate) fn len(&self) -> usize {
+        self.keys.len()
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.keys.is_empty()
     }
@@ -35,6 +55,9 @@ impl PendingKeys {
         let table = mode.sequence_bindings(&first);
         self.keys.push(key);
         if table.is_some_and(|table| is_prefix(table, &self.keys)) {
+            self.until = self
+                .timeout
+                .and_then(|timeout| Instant::now().checked_add(timeout));
             return vec![];
         }
         if self.keys.len() > 1 {
@@ -81,25 +104,50 @@ impl PendingKeys {
         keys.into_iter().map(fresh).collect()
     }
 
+    /// How long to wait for the next key. `None` when nothing ends the wait
+    /// but a key.
+    pub(crate) fn wait(&self, mode: &dyn EditMode) -> Option<Duration> {
+        let until = self.until?;
+        self.gives_up(mode)
+            .then(|| until.saturating_duration_since(Instant::now()))
+    }
+
     /// Whether giving up would do anything. A lone `Ctrl-x` that is not bound
     /// itself has nothing to run, so it can wait for the rest forever.
-    pub(crate) fn gives_up(&self, mode: &dyn EditMode) -> bool {
+    fn gives_up(&self, mode: &dyn EditMode) -> bool {
         let Some(first) = self.keys.first() else {
             return false;
         };
+        let chord = KeyModifiers::CONTROL | KeyModifiers::ALT;
         let inert = match first.code {
+            // `Alt` and a character is `Esc` and the character in vi.
+            KeyCode::Char(_) if matches!(mode.edit_mode(), PromptEditMode::Vi(_)) => {
+                first.modifiers.contains(KeyModifiers::CONTROL) && !is_text_char(first.modifiers)
+            }
+            KeyCode::Char(_) => !is_text_char(first.modifiers),
             KeyCode::F(_) => true,
-            _ => first.modifiers.contains(KeyModifiers::CONTROL) && !is_text_char(first.modifiers),
+            _ => first.modifiers.intersects(chord),
         };
-        !inert
-            || mode.sequence_bindings(first).is_some_and(|table| {
-                (1..=self.keys.len()).any(|len| find(table, &self.keys[..len]).is_some())
-            })
+        !inert || self.start_is_bound(mode)
+    }
+
+    /// Whether the keys, or the first of them, are bound as they are.
+    fn start_is_bound(&self, mode: &dyn EditMode) -> bool {
+        let table = self
+            .keys
+            .first()
+            .and_then(|key| mode.sequence_bindings(key));
+        table.is_some_and(|table| {
+            (1..=self.keys.len()).any(|len| find(table, &self.keys[..len]).is_some())
+        })
     }
 
     /// The text the keys insert if the sequence is given up, for a mode that
     /// inserts text. Empty when one of them does something else.
     pub(crate) fn text(&self, mode: &dyn EditMode) -> String {
+        if self.start_is_bound(mode) {
+            return String::new();
+        }
         let inserts = |key: &KeyEvent| match key.code {
             KeyCode::Char(c) if is_text_char(key.modifiers) => {
                 let table = mode.sequence_bindings(key)?;

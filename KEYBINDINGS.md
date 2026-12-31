@@ -38,8 +38,8 @@ A binding can also be a sequence of keys, such as `Ctrl-x` and then `Ctrl-e`, or
 - When another key follows, the longest binding typed so far runs and the keys
   after it are read again. With only `j` `k` bound, `j` and then `a` types `ja`.
 - The same happens after 500 ms without a key, which
-  `Reedline::with_key_sequence_timeout` changes. A key that does nothing on its
-  own, like an unbound `Ctrl-x`, waits without a limit.
+  `Reedline::with_key_sequence_timeout` changes. A sequence that starts with a
+  key that does nothing on its own, like an unbound `Ctrl-x`, has no limit.
 - A key can both be bound itself and start a sequence. It then runs once the
   sequence is ruled out.
 - A half-typed vi or helix command keeps its next key, so `f` and then `j` still

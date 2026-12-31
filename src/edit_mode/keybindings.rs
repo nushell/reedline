@@ -727,6 +727,13 @@ mod test {
         assert_eq!(kb.iter().count(), 0);
     }
 
+    // Written before there were sequences.
+    #[test]
+    fn the_serialized_form_may_lack_sequences() {
+        let kb: Keybindings = serde_json::from_str(r#"{"bindings":{}}"#).unwrap();
+        assert_eq!(kb.iter().count(), 0);
+    }
+
     #[test]
     fn the_serialized_form_keeps_single_keys_and_sequences() {
         let mut kb = Keybindings::new();
