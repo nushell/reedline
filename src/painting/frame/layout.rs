@@ -33,16 +33,6 @@ pub(crate) struct Span {
     pub(crate) newline_shows: bool,
 }
 
-impl Span {
-    /// A run without a style.
-    pub(crate) fn plain(text: String) -> Self {
-        Self {
-            text,
-            ..Self::default()
-        }
-    }
-}
-
 /// The semantic prompt markers of one paint, as the escape sequences the
 /// terminal gets. The layout puts each in its place as a cell of no width.
 ///

@@ -8,7 +8,6 @@ mod utils;
 
 #[cfg(test)]
 pub(crate) use frame::region_map_of;
-pub(crate) use frame::Span;
 pub(crate) use painter::FrameClick;
 pub use painter::{Painter, TerminalTakenSignal};
 pub(crate) use painter::{PainterSuspendedState, W};

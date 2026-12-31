@@ -218,9 +218,9 @@ fn a_sequence_can_leave_insert_mode(#[values(false, true)] at_once: bool) {
 
 // A waiting character is on the screen, in its place, and nowhere else.
 #[rstest]
-#[case::at_the_end("a b", "abj", 2, "abjz")]
-#[case::inside_a_line("a b Left", "ajb", 1, "ajzb")]
-fn a_waiting_character_shows_at_the_cursor(
+#[case::at_the_end("a b", "abj", 3, "abjz")]
+#[case::inside_a_line("a b Left", "ajb", 2, "ajzb")]
+fn a_waiting_character_shows_before_the_cursor(
     #[case] before: &str,
     #[case] shown: &str,
     #[case] cursor: u16,
@@ -234,7 +234,28 @@ fn a_waiting_character_shows_at_the_cursor(
     assert_eq!(rl.current_buffer_contents(), "ab");
 
     type_keys(&mut rl, "z", false);
-    assert_eq!(screen(&mut rl), (after_z.into(), cursor + 2));
+    assert_eq!(screen(&mut rl), (after_z.into(), cursor + 1));
+}
+
+// Styled while it waits, by the highlighter once it is typed.
+#[rstest]
+#[case::by_default(None, "{underline}j")]
+#[case::as_the_host_says(Some(Style::new().fg(Color::Red)), "{red}j")]
+#[case::without_one(Some(Style::new()), "{}j")]
+fn a_waiting_character_has_its_style(#[case] style: Option<Style>, #[case] drawn: &str) {
+    let mut rl = emacs(&[("j k", insert("!"))]).with_ansi_colors(true);
+    if let Some(style) = style {
+        rl = rl.with_pending_key_style(style);
+    }
+    type_keys(&mut rl, "a", false);
+    let typed = format!("{}j", rl.painter.screen_styles_for_test()[0]);
+
+    type_keys(&mut rl, "j", false);
+    let waiting = rl.painter.screen_styles_for_test()[0].clone();
+    assert!(waiting.contains(drawn), "{waiting:?}");
+
+    type_keys(&mut rl, "wait", false);
+    assert_eq!(rl.painter.screen_styles_for_test()[0], typed);
 }
 
 #[test]
@@ -271,7 +292,7 @@ fn a_waiting_character_and_the_hint(#[case] typed: &str, #[case] shown: &str) {
 
     type_keys(&mut rl, typed, false);
 
-    assert_eq!(screen(&mut rl), (shown.into(), 0));
+    assert_eq!(screen(&mut rl), (shown.into(), 1));
 }
 
 // The key that ends the wait sees the line with the character in it.

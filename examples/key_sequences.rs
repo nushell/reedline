@@ -3,10 +3,14 @@
 // cargo run --example key_sequences          # emacs
 // cargo run --example key_sequences -- own   # the mode below
 //
+// Add `plain`, `dimmed`, `cyan` or `reverse` for another style of the waiting
+// `j` than the underline it has by default.
+//
 // `j` `k` clears the line, `Ctrl-x` `Ctrl-u` puts it in uppercase. A lone `j`
 // is typed after half a second.
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use nu_ansi_term::{Color, Style};
 use reedline::{
     default_emacs_keybindings, DefaultPrompt, EditCommand, EditMode, Emacs, Keybindings,
     PromptEditMode, Reedline, ReedlineEvent, ReedlineRawEvent, Signal,
@@ -75,6 +79,17 @@ fn main() -> io::Result<()> {
     let mut line_editor = Reedline::create()
         .with_edit_mode(edit_mode)
         .with_key_sequence_timeout(Some(Duration::from_millis(500)));
+
+    for arg in std::env::args() {
+        let style = match arg.as_str() {
+            "plain" => Style::new(),
+            "dimmed" => Style::new().dimmed(),
+            "cyan" => Style::new().fg(Color::Cyan),
+            "reverse" => Style::new().reverse(),
+            _ => continue,
+        };
+        line_editor = line_editor.with_pending_key_style(style);
+    }
 
     loop {
         match line_editor.read_line(&DefaultPrompt::default())? {

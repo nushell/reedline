@@ -33,7 +33,8 @@ A binding can also be a sequence of keys, such as `Ctrl-x` and then `Ctrl-e`, or
 `Keybindings::add_sequence`. A count goes to a sequence as it goes to a key.
 
 - A key that starts a sequence waits for the next one. In an insert mode a
-  waiting character already shows at the cursor.
+  waiting character already shows, underlined unless
+  `Reedline::with_pending_key_style` says otherwise.
 - When another key follows, the longest binding typed so far runs and the keys
   after it are read again. With only `j` `k` bound, `j` and then `a` types `ja`.
 - The same happens after 500 ms without a key, which

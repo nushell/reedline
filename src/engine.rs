@@ -31,7 +31,7 @@ use {
         },
         painting::{
             continue_hint_lines, escape_control, escape_control_keep_sgr, hint_after, FrameClick,
-            Painter, PainterSuspendedState, PromptLines, Span, TerminalTakenSignal, W,
+            Painter, PainterSuspendedState, PromptLines, TerminalTakenSignal, W,
         },
         prompt::{PromptEditMode, PromptHelixMode, PromptHistorySearchStatus, PromptViMode},
         result::{ReedlineError, ReedlineErrorVariants},
@@ -45,8 +45,8 @@ use {
         utils::text_manipulation,
         AbbrExpandContext, AutoPairAction, AutoPairContext, AutoPairs, Direction, EditCommand,
         ExampleHighlighter, Highlighter, Menu, MenuEvent, MotionTarget, MouseButton, Prompt,
-        PromptHistorySearch, ReedlineMenu, Signal, StatusLine, UndoBehavior, ValidationResult,
-        Validator,
+        PromptHistorySearch, ReedlineMenu, Signal, StatusLine, StyledText, UndoBehavior,
+        ValidationResult, Validator,
     },
     crossterm::{
         cursor::SetCursorStyle,
@@ -298,6 +298,7 @@ pub struct Reedline {
     // What they insert if no sequence comes of them, drawn at the cursor. Empty
     // while a batch runs, so that no line is left behind with it.
     pending_text: String,
+    pending_key_style: Style,
 
     // Maximum time to block on input before yielding control for features that
     // require periodic processing (external printer, idle callback).
@@ -687,6 +688,7 @@ impl Reedline {
             key_sequence_timeout: Some(DEFAULT_KEY_SEQUENCE_TIMEOUT),
             pending_keys_until: None,
             pending_text: String::new(),
+            pending_key_style: Style::new().underline(),
             poll_interval: DEFAULT_POLL_INTERVAL,
             external_printer: None,
             idle_callback: None,
@@ -1012,6 +1014,15 @@ impl Reedline {
     #[must_use]
     pub fn with_visual_selection_style(mut self, style: Style) -> Self {
         self.visual_selection_style = style;
+        self
+    }
+
+    /// A builder that configures the style of a character that waits for the
+    /// rest of a [sequence](crate::Keybindings::add_sequence), underlined by
+    /// default. The highlighter colors it once it is typed.
+    #[must_use]
+    pub fn with_pending_key_style(mut self, style: Style) -> Self {
+        self.pending_key_style = style;
         self
     }
 
@@ -3863,7 +3874,7 @@ impl Reedline {
             }
         }
 
-        let (before_cursor, mut after_cursor) = styled_text.render_around_insertion_point(
+        let (mut before_cursor, after_cursor) = styled_text.render_around_insertion_point(
             cursor_position_in_buffer,
             prompt,
             use_ansi_coloring,
@@ -3871,12 +3882,22 @@ impl Reedline {
         );
         // The frame layout puts the continuation in itself, so that it takes
         // no buffer index.
-        let (bare_before, mut bare_after) =
+        let (mut bare_before, bare_after) =
             styled_text.render_buffer_around(cursor_position_in_buffer, use_ansi_coloring);
 
-        // Drawn only, so that nothing else takes it for typed text. After the
-        // cursor, which then rests on it as it does in vim.
+        // Drawn only, so that nothing else takes it for typed text.
         let pending_text = self.pending_text.clone();
+        if !pending_text.is_empty() {
+            let mut pending = StyledText::new();
+            pending.push((self.pending_key_style, pending_text.clone()));
+            before_cursor.push_str(&if use_ansi_coloring {
+                pending.render_simple()
+            } else {
+                escape_control(&pending_text).into_owned()
+            });
+            let (spans, _) = pending.render_buffer_around(pending_text.len(), use_ansi_coloring);
+            bare_before.extend(spans);
+        }
 
         // With only auto-pair closers after the cursor, as in `(gs|)`, a
         // hinter that continues the text before it hints from that text and
@@ -3933,15 +3954,6 @@ impl Reedline {
             String::new()
         };
 
-        let exit_after_cursor = after_cursor.clone();
-        if hint_replaces_closers {
-            after_cursor.clear();
-            bare_after.clear();
-        }
-        if !pending_text.is_empty() {
-            after_cursor.insert_str(0, &pending_text);
-            bare_after.insert(0, Span::plain(pending_text));
-        }
         let lines = if hint_replaces_closers {
             // The exit path reprints what follows the cursor, which is still
             // the closers, not the hint drawn over them.
@@ -3950,10 +3962,10 @@ impl Reedline {
                 self.prompt_edit_mode(),
                 None,
                 &before_cursor,
-                &after_cursor,
+                "",
                 &hint,
             )
-            .with_exit_after_cursor(&exit_after_cursor)
+            .with_exit_after_cursor(&after_cursor)
         } else {
             PromptLines::new(
                 prompt,
@@ -3964,7 +3976,12 @@ impl Reedline {
                 &hint,
             )
         };
-        let lines = lines.with_bare_buffer(&bare_before, &bare_after);
+        let lines = if hint_replaces_closers {
+            // Drawn in place of the closers, as above.
+            lines.with_bare_buffer(&bare_before, &[])
+        } else {
+            lines.with_bare_buffer(&bare_before, &bare_after)
+        };
         // What an active menu is told below, the cursor and the rows it
         // has, comes from the frame this paint draws above it. Visible or
         // not yet: a menu that turns visible in its update shows its
