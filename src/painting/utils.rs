@@ -95,6 +95,22 @@ fn push_caret(out: &mut String, c: char) {
     }
 }
 
+/// The rest of a styled hint once `typed` is on the line, or `None` if the hint
+/// does not start with it. Styling before the cut is kept.
+pub(crate) fn hint_after(mut hint: String, typed: &str) -> Option<String> {
+    let mut at = 0;
+    for c in typed.chars() {
+        while let Some(len) = sgr_len(&hint[at..]) {
+            at += len;
+        }
+        if !hint[at..].starts_with(c) {
+            return None;
+        }
+        hint.remove(at);
+    }
+    Some(hint)
+}
+
 /// Length of the SGR sequence (`ESC [`, digits and `;`, then `m`) that `text`
 /// starts with, if it starts with one.
 pub(crate) fn sgr_len(text: &str) -> Option<usize> {

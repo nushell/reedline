@@ -3,6 +3,7 @@ mod cursors;
 mod emacs;
 mod helix;
 mod keybindings;
+mod sequence;
 mod vi;
 
 pub use base::EditMode;
@@ -13,6 +14,7 @@ pub use helix::{
     default_helix_select_keybindings, Helix,
 };
 pub use keybindings::{KeyCombination, Keybindings};
+pub(crate) use sequence::{Input, PendingKeys};
 pub use vi::{
     default_vi_insert_keybindings, default_vi_normal_keybindings, default_vi_visual_keybindings, Vi,
 };

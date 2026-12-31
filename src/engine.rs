@@ -20,8 +20,8 @@ use crate::{
 use {
     crate::{
         completion::{Completer, CompletionOrigin, CompletionStatus, DefaultCompleter},
-        core_editor::{EditCommandStatus, Editor, MAX_COUNT},
-        edit_mode::{EditMode, Emacs},
+        core_editor::{EditCommandStatus, Editor, RestPolicy, MAX_COUNT},
+        edit_mode::{EditMode, Emacs, Input, PendingKeys},
         enums::{EventStatus, ReedlineEvent},
         highlighter::SimpleMatchHighlighter,
         hinter::Hinter,
@@ -30,8 +30,8 @@ use {
             HistoryNavigationQuery, HistorySessionId, SearchDirection, SearchQuery,
         },
         painting::{
-            continue_hint_lines, escape_control, escape_control_keep_sgr, FrameClick, Painter,
-            PainterSuspendedState, PromptLines, TerminalTakenSignal, W,
+            continue_hint_lines, escape_control, escape_control_keep_sgr, hint_after, FrameClick,
+            Painter, PainterSuspendedState, PromptLines, Span, TerminalTakenSignal, W,
         },
         prompt::{PromptEditMode, PromptHelixMode, PromptHistorySearchStatus, PromptViMode},
         result::{ReedlineError, ReedlineErrorVariants},
@@ -50,10 +50,11 @@ use {
     },
     crossterm::{
         cursor::SetCursorStyle,
-        event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+        event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind},
         terminal, QueueableCommand,
     },
     std::{
+        collections::VecDeque,
         fs::{self, OpenOptions},
         io,
         io::Result,
@@ -63,8 +64,7 @@ use {
             atomic::{fence, AtomicBool, Ordering},
             Arc,
         },
-        time::Duration,
-        time::SystemTime,
+        time::{Duration, Instant, SystemTime},
     },
 };
 
@@ -78,6 +78,8 @@ const POLL_WAIT: Duration = Duration::from_millis(100);
 /// for features that require periodic processing (e.g., external printer,
 /// idle callback).
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Default time to wait for the next key of a bound key sequence.
+const DEFAULT_KEY_SEQUENCE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Where history navigation leaves the cursor in the entry it shows.
 #[derive(Debug, Clone, Copy)]
@@ -287,6 +289,15 @@ pub struct Reedline {
     // External repaint signal: when triggered, the prompt is re-evaluated
     // and repainted in place while `read_line()` is running.
     repaint_signal: Option<RepaintSignal>,
+
+    // The keys of a bound sequence typed so far, how long to wait for the
+    // next one, and until when that is.
+    pending_keys: PendingKeys,
+    key_sequence_timeout: Option<Duration>,
+    pending_keys_until: Option<Instant>,
+    // What they insert if no sequence comes of them, drawn at the cursor. Empty
+    // while a batch runs, so that no line is left behind with it.
+    pending_text: String,
 
     // Maximum time to block on input before yielding control for features that
     // require periodic processing (external printer, idle callback).
@@ -579,6 +590,13 @@ fn burst_char(event: &Event) -> Option<char> {
     }
 }
 
+/// Put `decided` in front of `input`, keeping its order.
+fn prepend(input: &mut VecDeque<Input>, decided: Vec<Input>) {
+    for item in decided.into_iter().rev() {
+        input.push_front(item);
+    }
+}
+
 /// A key press that stands for a newline in pasted text: a bare `Enter` (CR),
 /// or `Ctrl-J`, which is how a raw LF arrives in raw mode.
 fn is_pasted_newline(event: &Event) -> bool {
@@ -665,6 +683,10 @@ impl Reedline {
             immediately_accept: false,
             break_signal: None,
             repaint_signal: None,
+            pending_keys: PendingKeys::default(),
+            key_sequence_timeout: Some(DEFAULT_KEY_SEQUENCE_TIMEOUT),
+            pending_keys_until: None,
+            pending_text: String::new(),
             poll_interval: DEFAULT_POLL_INTERVAL,
             external_printer: None,
             idle_callback: None,
@@ -1487,6 +1509,8 @@ impl Reedline {
     /// ExternalBreak) for the painter to resume from.
     fn begin_read(&mut self) -> Option<PainterSuspendedState> {
         self.hide_hints = false;
+        self.pending_keys.take();
+        self.pending_text.clear();
 
         // The last command context belongs to the previous call. Only a
         // submit in this call may set it again, so a host command, Ctrl-C
@@ -1526,6 +1550,14 @@ impl Reedline {
 
             if let Some(ref signal) = self.break_signal {
                 if signal.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    let signal = signal.clone();
+                    // What is typed so far is part of the buffer to hand over.
+                    while !self.pending_keys.is_empty() {
+                        if let ControlFlow::Break(exit) = self.give_up_pending_keys(prompt)? {
+                            signal.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return Ok(exit);
+                        }
+                    }
                     let buffer = self.editor.get_buffer().to_string();
                     self.input_mode = InputMode::Regular;
                     self.suspended_state = Some(self.painter.state_before_suspension());
@@ -1571,8 +1603,10 @@ impl Reedline {
             let mut events: Vec<Event> = vec![];
 
             if !self.immediately_accept {
-                if needs_polling || completer_pending {
-                    if input::poll(self.poll_interval)? {
+                let polling = (needs_polling || completer_pending).then_some(self.poll_interval);
+                let sequence = self.pending_keys_wait(Instant::now());
+                if let Some(wait) = polling.into_iter().chain(sequence).min() {
+                    if input::poll(wait)? {
                         events.push(input::read()?);
                     }
                 } else {
@@ -1635,7 +1669,12 @@ impl Reedline {
             // `events` stays empty, but `process_input_batch` still pushes the
             // synthetic `Submit` and returns the buffer. Gating this call behind
             // `!immediately_accept` would spin the loop forever.
-            let batch_result = self.process_input_batch(prompt, events)?;
+            let sequence_wait = self.pending_keys_wait(Instant::now());
+            let batch_result = if events.is_empty() && sequence_wait == Some(Duration::ZERO) {
+                self.give_up_pending_keys(prompt)?
+            } else {
+                self.process_input_batch(prompt, events)?
+            };
             self.settle_paste_burst();
             if let ControlFlow::Break(signal) = batch_result {
                 return Ok(signal);
@@ -1849,21 +1888,53 @@ impl Reedline {
         prompt: &dyn Prompt,
         events: Vec<Event>,
     ) -> Result<ControlFlow<Signal>> {
-        let mut events = events.into_iter();
+        self.process_input(prompt, events.into_iter().map(Input::Fresh).collect())
+    }
+
+    fn process_input(
+        &mut self,
+        prompt: &dyn Prompt,
+        mut input: VecDeque<Input>,
+    ) -> Result<ControlFlow<Signal>> {
         loop {
-            let flow = self.process_input_until_switch(prompt, &mut events)?;
-            if flow.is_break() || events.len() == 0 {
+            let flow = self.process_input_until_switch(prompt, &mut input)?;
+            if flow.is_break() || input.is_empty() {
                 return Ok(flow);
             }
         }
     }
 
-    /// Translate and run `events` up to and including the first key bound to a
-    /// [`ReedlineEvent::SwitchMode`], leaving the rest in the iterator.
+    /// Stop waiting for the rest of a key sequence, and run what the pending
+    /// keys mean without it.
+    fn give_up_pending_keys(&mut self, prompt: &dyn Prompt) -> Result<ControlFlow<Signal>> {
+        let input = self.pending_keys.give_up(self.edit_mode.as_ref());
+        self.process_input(prompt, input.into())
+    }
+
+    /// How long the pending keys still wait for the next one. `None` when
+    /// nothing ends the wait but a key.
+    fn pending_keys_wait(&self, now: Instant) -> Option<Duration> {
+        let until = self.pending_keys_until?;
+        self.pending_keys
+            .gives_up(self.edit_mode.as_ref())
+            .then(|| until.saturating_duration_since(now))
+    }
+
+    /// The [`pending_text`](Self::pending_text) of the keys pending now. None in
+    /// a mode where a character is a command.
+    fn text_of_pending_keys(&self) -> String {
+        if self.edit_mode.edit_mode().rest_policy() != RestPolicy::Between {
+            return String::new();
+        }
+        self.pending_keys.text(self.edit_mode.as_ref())
+    }
+
+    /// Translate and run `input` up to and including the first key bound to a
+    /// [`ReedlineEvent::SwitchMode`], leaving the rest in the queue.
     fn process_input_until_switch(
         &mut self,
         prompt: &dyn Prompt,
-        events: &mut std::vec::IntoIter<Event>,
+        input: &mut VecDeque<Input>,
     ) -> Result<ControlFlow<Signal>> {
         // Convert `Event` into `ReedlineEvent`. Also, fuse consecutive
         // `ReedlineEvent::EditCommand` into one. Also, if there're multiple
@@ -1871,6 +1942,12 @@ impl Reedline {
         // the last: events after it see the screen as resized, and none is judged by a layout
         // that is gone.
         let mut reedline_events: Vec<ReedlineEvent> = vec![];
+        let drawn_text = std::mem::take(&mut self.pending_text);
+        // Keys that were waiting run and are painted before what comes after
+        // them, as if they had not waited: accepting a hint needs the hint for
+        // the line with them in it.
+        let keys_waited = !self.pending_keys.is_empty();
+        let mut sequence_completed = false;
         let mode_before = self.edit_mode.edit_mode();
         // Where in `reedline_events` the batch switches the mode, and to which.
         let mut mode_switches: Vec<(usize, PromptEditMode)> = vec![];
@@ -1898,6 +1975,8 @@ impl Reedline {
         let mut resize = None;
         if burst_batch {
             let mut coalesced = String::new();
+            // The start of the paste may look like the start of a sequence.
+            let pending = self.pending_keys.take();
             // Every Enter drained into this batch is coalesced as an embedded
             // newline, never a submit. An Enter only reaches this loop by
             // being drained while `is_burst_active` stayed latched true, which
@@ -1908,7 +1987,15 @@ impl Reedline {
             // window: the drain loop has already stopped and `settle` has
             // already run by the time it is read, so it starts the *next*
             // batch instead, where it is handled as an ordinary submit.
-            for event in events.by_ref() {
+            for input in pending.into_iter().chain(input.drain(..)) {
+                let event = match input {
+                    Input::Fresh(event) => event,
+                    Input::Single(key) => Event::Key(key),
+                    Input::Bound(event) => {
+                        reedline_events.push(event);
+                        continue;
+                    }
+                };
                 if let Some(c) = burst_char(&event) {
                     coalesced.push(c);
                     continue;
@@ -1947,74 +2034,117 @@ impl Reedline {
             self.edit_mode.set_menu_open(menu_open);
             // Where the batch's resize is among `reedline_events`, once there is one.
             let mut resize_at: Option<usize> = None;
-            for event in events.by_ref() {
-                // Reclassify a newline key (bare `Enter`, or `Ctrl-J` for a raw
-                // LF) that the oracle judges paste-embedded into a newline even
-                // when a full burst was NOT detected (a short fast paste, e.g.
-                // `aa\nbb`, whose lines never reach the burst char threshold),
-                // so it does not submit mid-paste. Only a `Press` is
-                // reclassified (the kitty enhancement also emits a Release); a
-                // Release is rejected downstream by `ReedlineRawEvent::try_from`
-                // and inserts nothing.
-                if let Some(hook) = &self.paste_burst {
-                    if is_pasted_newline(&event) && hook.enter_is_newline() {
-                        edits.push(EditCommand::InsertNewline);
-                        continue;
-                    }
-                }
-                if let Ok(event) = ReedlineRawEvent::try_from(event) {
-                    let mode = self.edit_mode.edit_mode();
-                    let event = self.edit_mode.parse_event(event);
-                    let switches_when_run = event.contains_switch_mode();
-                    let switched = self.edit_mode.edit_mode() != mode;
-                    if switched {
-                        // What was typed so far belongs to the mode being left.
-                        if !edits.is_empty() {
-                            reedline_events.push(ReedlineEvent::Edit(std::mem::take(&mut edits)));
+            while let Some(next) = input.pop_front() {
+                let mode = self.edit_mode.edit_mode();
+                let event = match next {
+                    Input::Fresh(event) => {
+                        // Reclassify a newline key (bare `Enter`, or `Ctrl-J` for a raw
+                        // LF) that the oracle judges paste-embedded into a newline even
+                        // when a full burst was NOT detected (a short fast paste, e.g.
+                        // `aa\nbb`, whose lines never reach the burst char threshold),
+                        // so it does not submit mid-paste. Only a `Press` is
+                        // reclassified (the kitty enhancement also emits a Release); a
+                        // Release is rejected downstream by `ReedlineRawEvent::try_from`
+                        // and inserts nothing.
+                        let pasted_newline = is_pasted_newline(&event)
+                            && self
+                                .paste_burst
+                                .as_ref()
+                                .is_some_and(|hook| hook.enter_is_newline());
+                        // These have no place in a sequence, so one that is
+                        // pending ends before them. A resize or a focus change
+                        // is not the user's answer to it.
+                        let ends_sequence = pasted_newline
+                            || matches!(
+                                event,
+                                Event::Paste(_)
+                                    | Event::Mouse(MouseEvent {
+                                        kind: MouseEventKind::Down(_),
+                                        ..
+                                    })
+                            );
+                        if ends_sequence && !self.pending_keys.is_empty() {
+                            input.push_front(Input::Fresh(event));
+                            let decided = self.pending_keys.give_up(self.edit_mode.as_ref());
+                            prepend(input, decided);
+                            continue;
                         }
-                        mode_switches.push((reedline_events.len(), self.edit_mode.edit_mode()));
-                    }
-                    match event {
-                        ReedlineEvent::Edit(edit) if !switched => {
-                            if self.abbreviations.is_empty() {
-                                edits.extend(edit);
-                            } else {
-                                // Flush right after `InsertChar(' ')` so space-triggered
-                                // abbreviation expansion runs at each word boundary even when
-                                // multiple keystrokes arrive in one coalesced batch.
-                                for cmd in edit {
-                                    let is_space = matches!(cmd, EditCommand::InsertChar(' '));
-                                    edits.push(cmd);
-                                    if is_space {
-                                        reedline_events
-                                            .push(ReedlineEvent::Edit(std::mem::take(&mut edits)));
-                                    }
+                        if pasted_newline {
+                            edits.push(EditCommand::InsertNewline);
+                            continue;
+                        }
+                        let Ok(event) = ReedlineRawEvent::try_from(event) else {
+                            continue;
+                        };
+                        match event.into() {
+                            Event::Key(key) => {
+                                let decided =
+                                    self.pending_keys.advance(key, self.edit_mode.as_ref());
+                                if decided.is_empty() {
+                                    self.pending_keys_until = self
+                                        .key_sequence_timeout
+                                        .and_then(|timeout| Instant::now().checked_add(timeout));
                                 }
+                                prepend(input, decided);
+                                continue;
                             }
+                            event => self.parse_event(event),
                         }
-                        ReedlineEvent::Resize(x, y) => match resize_at {
-                            // Later sizes replace the first, which keeps its place.
-                            Some(at) => reedline_events[at] = ReedlineEvent::Resize(x, y),
-                            None => {
-                                if !edits.is_empty() {
+                    }
+                    Input::Single(key) => self.parse_event(Event::Key(key)),
+                    Input::Bound(event) => {
+                        sequence_completed = true;
+                        event.repeated(self.edit_mode.take_count())
+                    }
+                };
+                let switches_when_run = event.contains_switch_mode();
+                let switched = self.edit_mode.edit_mode() != mode;
+                if switched {
+                    // What was typed so far belongs to the mode being left.
+                    if !edits.is_empty() {
+                        reedline_events.push(ReedlineEvent::Edit(std::mem::take(&mut edits)));
+                    }
+                    mode_switches.push((reedline_events.len(), self.edit_mode.edit_mode()));
+                }
+                match event {
+                    ReedlineEvent::Edit(edit) if !switched => {
+                        if self.abbreviations.is_empty() {
+                            edits.extend(edit);
+                        } else {
+                            // Flush right after `InsertChar(' ')` so space-triggered
+                            // abbreviation expansion runs at each word boundary even when
+                            // multiple keystrokes arrive in one coalesced batch.
+                            for cmd in edit {
+                                let is_space = matches!(cmd, EditCommand::InsertChar(' '));
+                                edits.push(cmd);
+                                if is_space {
                                     reedline_events
                                         .push(ReedlineEvent::Edit(std::mem::take(&mut edits)));
                                 }
-                                resize_at = Some(reedline_events.len());
-                                reedline_events.push(ReedlineEvent::Resize(x, y));
                             }
-                        },
-                        event => {
+                        }
+                    }
+                    ReedlineEvent::Resize(x, y) => match resize_at {
+                        // Later sizes replace the first, which keeps its place.
+                        Some(at) => reedline_events[at] = ReedlineEvent::Resize(x, y),
+                        None => {
                             if !edits.is_empty() {
                                 reedline_events
                                     .push(ReedlineEvent::Edit(std::mem::take(&mut edits)));
                             }
-                            reedline_events.push(event);
+                            resize_at = Some(reedline_events.len());
+                            reedline_events.push(ReedlineEvent::Resize(x, y));
                         }
+                    },
+                    event => {
+                        if !edits.is_empty() {
+                            reedline_events.push(ReedlineEvent::Edit(std::mem::take(&mut edits)));
+                        }
+                        reedline_events.push(event);
                     }
-                    if switches_when_run {
-                        break;
-                    }
+                }
+                if switches_when_run || keys_waited {
+                    break;
                 }
             }
             if !edits.is_empty() {
@@ -2047,6 +2177,11 @@ impl Reedline {
 
         // Handle reedline events.
         let mut need_repaint = false;
+        // A sequence takes its keys off the line before it runs, since it may
+        // leave the editor without another paint.
+        if sequence_completed && !drawn_text.is_empty() {
+            self.repaint(prompt)?;
+        }
         for (index, event) in reedline_events.into_iter().enumerate() {
             // Once an event has switched the mode itself, that one counts.
             if self.edit_mode.edit_mode() == mode_after {
@@ -2092,6 +2227,8 @@ impl Reedline {
         if self.editor.policy_unsettled() {
             need_repaint = true;
         }
+        self.pending_text = self.text_of_pending_keys();
+        need_repaint |= self.pending_text != drawn_text;
         if need_repaint {
             // Sync the editor's edit mode before painting so the cursor is
             // normalized under the current rest policy. A mode change that
@@ -2103,6 +2240,14 @@ impl Reedline {
             self.repaint(prompt)?;
         }
         Ok(ControlFlow::Continue(()))
+    }
+
+    /// Have the edit mode translate an event no key sequence took.
+    fn parse_event(&mut self, event: Event) -> ReedlineEvent {
+        match ReedlineRawEvent::try_from(event) {
+            Ok(event) => self.edit_mode.parse_event(event),
+            Err(()) => ReedlineEvent::None,
+        }
     }
 
     fn handle_event(&mut self, prompt: &dyn Prompt, event: ReedlineEvent) -> Result<EventStatus> {
@@ -3639,8 +3784,9 @@ impl Reedline {
 
             // The prompt passes through raw, but the search term is typed or
             // pasted, not the host's.
+            let term = format!("{substring}{}", self.pending_text);
             let prompt_history_search =
-                PromptHistorySearch::new(status, escape_control(&substring).into_owned());
+                PromptHistorySearch::new(status, escape_control(&term).into_owned());
 
             let res_string = self.history_cursor.string_at_cursor().unwrap_or_default();
 
@@ -3717,7 +3863,7 @@ impl Reedline {
             }
         }
 
-        let (before_cursor, after_cursor) = styled_text.render_around_insertion_point(
+        let (before_cursor, mut after_cursor) = styled_text.render_around_insertion_point(
             cursor_position_in_buffer,
             prompt,
             use_ansi_coloring,
@@ -3725,8 +3871,12 @@ impl Reedline {
         );
         // The frame layout puts the continuation in itself, so that it takes
         // no buffer index.
-        let (bare_before, bare_after) =
+        let (bare_before, mut bare_after) =
             styled_text.render_buffer_around(cursor_position_in_buffer, use_ansi_coloring);
+
+        // Drawn only, so that nothing else takes it for typed text. After the
+        // cursor, which then rests on it as it does in vim.
+        let pending_text = self.pending_text.clone();
 
         // With only auto-pair closers after the cursor, as in `(gs|)`, a
         // hinter that continues the text before it hints from that text and
@@ -3746,6 +3896,11 @@ impl Reedline {
                     escape_control_keep_sgr(&hint).into_owned()
                 } else {
                     escape_control(&hint).into_owned()
+                };
+                // The hint goes on where the pending text ends, or it is not
+                // a hint for this line.
+                let Some(hint) = hint_after(hint, &pending_text) else {
+                    return String::new();
                 };
                 let hint = continue_hint_lines(
                     hint,
@@ -3778,6 +3933,15 @@ impl Reedline {
             String::new()
         };
 
+        let exit_after_cursor = after_cursor.clone();
+        if hint_replaces_closers {
+            after_cursor.clear();
+            bare_after.clear();
+        }
+        if !pending_text.is_empty() {
+            after_cursor.insert_str(0, &pending_text);
+            bare_after.insert(0, Span::plain(pending_text));
+        }
         let lines = if hint_replaces_closers {
             // The exit path reprints what follows the cursor, which is still
             // the closers, not the hint drawn over them.
@@ -3786,10 +3950,10 @@ impl Reedline {
                 self.prompt_edit_mode(),
                 None,
                 &before_cursor,
-                "",
+                &after_cursor,
                 &hint,
             )
-            .with_exit_after_cursor(&after_cursor)
+            .with_exit_after_cursor(&exit_after_cursor)
         } else {
             PromptLines::new(
                 prompt,
@@ -3800,12 +3964,7 @@ impl Reedline {
                 &hint,
             )
         };
-        let lines = if hint_replaces_closers {
-            // Drawn in place of the closers, as above.
-            lines.with_bare_buffer(&bare_before, &[])
-        } else {
-            lines.with_bare_buffer(&bare_before, &bare_after)
-        };
+        let lines = lines.with_bare_buffer(&bare_before, &bare_after);
         // What an active menu is told below, the cursor and the rows it
         // has, comes from the frame this paint draws above it. Visible or
         // not yet: a menu that turns visible in its update shows its
@@ -3971,6 +4130,18 @@ impl Reedline {
     /// ```
     pub fn with_poll_interval(mut self, interval: Duration) -> Self {
         self.poll_interval = interval;
+        self
+    }
+
+    /// Set how long to wait for the next key of a bound
+    /// [sequence](crate::Keybindings::add_sequence), 500 ms by default. `None`
+    /// waits until a key decides it.
+    ///
+    /// With `j` `k` bound in an insert mode, a lone `j` becomes text after this
+    /// time. Keys that do nothing on their own, like an unbound `Ctrl-x`, wait
+    /// for the rest without a limit.
+    pub fn with_key_sequence_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.key_sequence_timeout = timeout;
         self
     }
 
@@ -4212,6 +4383,8 @@ fn closer_offsets_for_hint(
 
 #[cfg(test)]
 mod frame_tests;
+#[cfg(test)]
+mod key_sequences;
 #[cfg(test)]
 mod random_events;
 

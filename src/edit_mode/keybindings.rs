@@ -166,7 +166,10 @@ impl Keybindings {
     /// Bindings for the first keys of the sequence, or for longer ones that
     /// start with it, stay as they are. A sequence without keys is ignored.
     ///
-    /// The edit modes do not follow sequences yet, only single keys.
+    /// Keys that turn out not to complete a sequence do what they would have
+    /// done without it. See
+    /// [`with_key_sequence_timeout`](crate::Reedline::with_key_sequence_timeout)
+    /// for how long the next key may take.
     ///
     /// ```
     /// use reedline::{KeyCode, KeyModifiers, Keybindings, ReedlineEvent};

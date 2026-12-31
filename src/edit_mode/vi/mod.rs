@@ -139,6 +139,25 @@ impl EditMode for Vi {
     fn set_menu_open(&mut self, open: bool) {
         self.menu_open = open;
     }
+
+    fn sequence_bindings(&self, first: &KeyEvent) -> Option<&Keybindings> {
+        // The rule `dispatch_key` has for a single bound key: a half-typed
+        // command takes any text, a count alone only a further digit.
+        let claimed = match first.code {
+            KeyCode::Char(c) if self.mode != ViMode::Insert => match self.bare_count() {
+                Some(_) => c.is_ascii_digit() && first.modifiers == KeyModifiers::NONE,
+                None => !self.cache.is_empty() && is_text_char(first.modifiers),
+            },
+            _ => false,
+        };
+        (!claimed).then(|| self.keybindings())
+    }
+
+    fn take_count(&mut self) -> usize {
+        let count = self.bare_count().unwrap_or(1);
+        self.cache.clear();
+        count
+    }
 }
 
 /// Append `ReedlineEvent::Repaint` unless the event already ends with one,
@@ -234,8 +253,7 @@ impl Vi {
                         ReedlineEvent::None
                     }
                 } else if let Some(event) = binding {
-                    self.cache.clear();
-                    event.repeated(count.unwrap_or(1))
+                    event.repeated(self.take_count())
                 } else {
                     self.cache.clear();
                     ReedlineEvent::None
@@ -286,11 +304,7 @@ impl Vi {
                     // abandons what was half typed, as a `SwitchMode` does, so
                     // the next character is not read as a stale argument.
                     // A count alone is not abandoned, the binding takes it.
-                    Some(event) => {
-                        let count = self.bare_count().unwrap_or(1);
-                        self.cache.clear();
-                        event.repeated(count)
-                    }
+                    Some(event) => event.repeated(self.take_count()),
                     None => {
                         // Default Enter behavior when no custom binding
                         if modifiers == KeyModifiers::NONE && code == KeyCode::Enter {

@@ -235,6 +235,18 @@ impl EditMode for Helix {
     fn set_menu_open(&mut self, open: bool) {
         self.menu_open = open;
     }
+
+    fn sequence_bindings(&self, first: &KeyEvent) -> Option<&Keybindings> {
+        match self.mode {
+            HelixMode::Insert => Some(&self.insert_keybindings),
+            _ => (!self.claims(first)).then(|| self.keybindings()),
+        }
+    }
+
+    fn take_count(&mut self) -> usize {
+        let abandoned = self.pending.take().is_some();
+        self.count.take().filter(|_| !abandoned).unwrap_or(1)
+    }
 }
 
 impl Helix {
@@ -282,21 +294,19 @@ impl Helix {
         }
     }
 
-    fn dispatch(&mut self, key: KeyEvent) -> ReedlineEvent {
-        // Insert should never use this code-path.
-        debug_assert!(self.mode != HelixMode::Insert);
-
-        // The table comes first, except for a key the machine claims:
-        // - `Esc` always reaches it, otherwise modes get stranded;
-        // - a plain `1`-`9` starts or continues a count;
-        // - the digits after it go on with that count;
-        // - a pending key takes any character as its argument, so a binding
-        //   cannot steal it.
-        // Anything else would only be rejected by a pending key, so a chord
-        // bound in the table fires instead of being eaten and abandons the
-        // sequence, which is how vi treats its own `cache`. A count without a
-        // pending key goes to the binding.
-        let claimed = match key.code {
+    /// Whether the machine takes a key before the table is asked:
+    /// - `Esc` always reaches it, otherwise modes get stranded;
+    /// - a plain `1`-`9` starts or continues a count;
+    /// - the digits after it go on with that count;
+    /// - a pending key takes any character as its argument, so a binding
+    ///   cannot steal it.
+    ///
+    /// Anything else would only be rejected by a pending key, so a chord
+    /// bound in the table fires instead of being eaten and abandons the
+    /// sequence, which is how vi treats its own `cache`. A count without a
+    /// pending key goes to the binding.
+    fn claims(&self, key: &KeyEvent) -> bool {
+        match key.code {
             KeyCode::Esc => true,
             KeyCode::Char('1'..='9') if key.modifiers == KeyModifiers::NONE => true,
             KeyCode::Char('0') if key.modifiers == KeyModifiers::NONE => {
@@ -304,12 +314,16 @@ impl Helix {
             }
             KeyCode::Char(_) => self.pending.is_some() && is_text_char(key.modifiers),
             _ => false,
-        };
-        if !claimed {
+        }
+    }
+
+    fn dispatch(&mut self, key: KeyEvent) -> ReedlineEvent {
+        // Insert should never use this code-path.
+        debug_assert!(self.mode != HelixMode::Insert);
+
+        if !self.claims(&key) {
             if let Some(event) = self.keybindings().find_binding(key.modifiers, key.code) {
-                let abandoned = self.pending.take().is_some();
-                let count = self.count.take().filter(|_| !abandoned).unwrap_or(1);
-                return event.repeated(count);
+                return event.repeated(self.take_count());
             }
         }
 

@@ -8,6 +8,7 @@ mod utils;
 
 #[cfg(test)]
 pub(crate) use frame::region_map_of;
+pub(crate) use frame::Span;
 pub(crate) use painter::FrameClick;
 pub use painter::{Painter, TerminalTakenSignal};
 pub(crate) use painter::{PainterSuspendedState, W};
@@ -17,5 +18,6 @@ pub use styled_text::StyledText;
 #[cfg(test)]
 pub(crate) use test_screen::{semantic_marks, without_redraw};
 pub(crate) use utils::{
-    escape_control, escape_control_keep_sgr, estimate_single_line_wraps, line_width, sgr_len,
+    escape_control, escape_control_keep_sgr, estimate_single_line_wraps, hint_after, line_width,
+    sgr_len,
 };

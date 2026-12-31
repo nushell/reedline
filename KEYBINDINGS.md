@@ -26,6 +26,25 @@ A count waits for no argument, so it goes to a binding typed after it: `3`
 and then `Left` moves three to the left. Bindings that edit, move, or step
 through the history or a menu are repeated. Any other binding runs once.
 
+### Key sequences
+
+A binding can also be a sequence of keys, such as `Ctrl-x` and then `Ctrl-e`, or
+`j` and then `k` in an insert mode. None is bound by default; add one with
+`Keybindings::add_sequence`. A count goes to a sequence as it goes to a key.
+
+- A key that starts a sequence waits for the next one. In an insert mode a
+  waiting character already shows at the cursor.
+- When another key follows, the longest binding typed so far runs and the keys
+  after it are read again. With only `j` `k` bound, `j` and then `a` types `ja`.
+- The same happens after 500 ms without a key, which
+  `Reedline::with_key_sequence_timeout` changes. A key that does nothing on its
+  own, like an unbound `Ctrl-x`, waits without a limit.
+- A key can both be bound itself and start a sequence. It then runs once the
+  sequence is ruled out.
+- A half-typed vi or helix command keeps its next key, so `f` and then `j` still
+  finds a `j`. Between commands the sequence comes first: with `d` `x` bound,
+  `dw` still cuts a word, since `d` is read again once `w` follows.
+
 ## Common bindings
 
 Four sets are shared between modes:
