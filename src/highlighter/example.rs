@@ -34,7 +34,7 @@ impl Highlighter for ExampleHighlighter {
                 continue;
             }
             match byte {
-                b'\\' => escaped = true,
+                b'\\' if !in_single => escaped = true,
                 b'\'' if !in_double => in_single = !in_single,
                 b'"' if !in_single => in_double = !in_double,
                 _ => {}

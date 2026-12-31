@@ -7720,6 +7720,7 @@ mod tests {
     #[case("'Сегодня' gc", true)]
     #[case("'今日はいい日だ gc", false)]
     #[case("'🔥🎉 gc", false)]
+    #[case("'a\\' gc", true)]
     fn abbreviation_string_detection_with_override(
         #[case] buffer: &str,
         #[case] should_expand: bool,
