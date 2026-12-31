@@ -1,6 +1,6 @@
 use {
     super::{Menu, MenuBuilder, MenuEvent, MenuSettings},
-    crate::utils::selection::{parse_selection_char, Place, Selection},
+    crate::utils::selection::{parse_row_selection, Place, Selection},
     crate::{
         core_editor::Editor,
         menu_functions::{
@@ -426,7 +426,7 @@ impl Menu for ListMenu {
 
     fn update_values(&mut self, editor: &mut Editor, completer: &mut dyn Completer) {
         let (input, pos) = resolve_completer_input(editor, &mut self.input, &self.settings);
-        let parsed = parse_selection_char(&input, SELECTION_CHAR);
+        let parsed = parse_row_selection(&input, SELECTION_CHAR);
         self.update_row_pos(picked_row(&parsed));
 
         // If there are no row selector and the menu has an Edit event, this clears
@@ -670,7 +670,7 @@ impl Menu for ListMenu {
                 self.pages.push(Page { size, full: false });
                 // A row picked with `!n` before there was a page to find it on.
                 let (input, _) = resolve_completer_input(editor, &mut self.input, &self.settings);
-                self.update_row_pos(picked_row(&parse_selection_char(&input, SELECTION_CHAR)));
+                self.update_row_pos(picked_row(&parse_row_selection(&input, SELECTION_CHAR)));
             }
         }
     }
@@ -819,9 +819,10 @@ mod tests {
     #[rstest]
     #[case::a_number("!2", 2)]
     #[case::with_a_dash("!-2", 2)]
+    #[case::after_a_marker_that_picks_no_row("a!b !2", 2)]
     #[case::past_the_page("!9", 1)]
     #[case::past_any_number("!99999999999999999999999", 1)]
-    #[cfg_attr(feature = "bashisms", case::no_number("!!", 1))]
+    #[case::no_number("!!", 1)]
     fn a_marker_picks_the_row_it_numbers(#[case] line: &str, #[case] row: u16) {
         let mut menu = ListMenu {
             pages: vec![Page {
