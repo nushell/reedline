@@ -183,8 +183,12 @@ impl Vi {
 
                 // A pending multi-key motion (e.g. `f<char>`) must be completed
                 // before a custom keybinding can claim the next key; otherwise a
-                // binding on that second key would hijack the sequence.
-                if !self.cache.is_empty() || (binding.is_none() && is_typeable) {
+                // binding on that second key would hijack the sequence. Only
+                // text characters can continue a sequence; control chords like
+                // `Ctrl-C` still reach the keybinding table and abandon it.
+                if (!self.cache.is_empty() && is_text_char(modifier))
+                    || (binding.is_none() && is_typeable)
+                {
                     self.cache.push(if modifier == KeyModifiers::SHIFT {
                         c.to_ascii_uppercase()
                     } else {
@@ -222,8 +226,10 @@ impl Vi {
                         ReedlineEvent::None
                     }
                 } else if let Some(event) = binding {
+                    self.cache.clear();
                     event
                 } else {
+                    self.cache.clear();
                     ReedlineEvent::None
                 }
             }
@@ -1695,6 +1701,53 @@ mod test {
                     direction: Direction::Backward,
                 }
             )])]),
+        );
+    }
+
+    #[rstest]
+    #[case::normal_delete(ViMode::Normal, 'd')]
+    #[case::normal_change(ViMode::Normal, 'c')]
+    #[case::normal_find(ViMode::Normal, 'f')]
+    #[case::normal_count(ViMode::Normal, '3')]
+    #[case::visual_find(ViMode::Visual, 'f')]
+    fn ctrl_c_during_pending_sequence_fires_binding_and_clears_cache(
+        #[case] mode: ViMode,
+        #[case] prefix: char,
+    ) {
+        let mut vi = Vi {
+            mode,
+            ..Default::default()
+        };
+        assert_eq!(
+            vi.parse_event(key(KeyCode::Char(prefix), KeyModifiers::NONE)),
+            ReedlineEvent::None
+        );
+        assert!(!vi.cache.is_empty(), "setup: sequence is armed");
+
+        assert_eq!(
+            vi.parse_event(key(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            ReedlineEvent::CtrlC
+        );
+        assert!(vi.cache.is_empty());
+    }
+
+    #[test]
+    fn an_unbound_chord_abandons_a_pending_sequence() {
+        let mut vi = Vi {
+            mode: ViMode::Normal,
+            ..Default::default()
+        };
+        let _ = vi.parse_event(key(KeyCode::Char('d'), KeyModifiers::NONE));
+        let _ = vi.parse_event(key(KeyCode::Char('x'), KeyModifiers::CONTROL));
+
+        // `w` is a motion again, not the target of `d`.
+        assert_eq!(
+            vi.parse_event(key(KeyCode::Char('w'), KeyModifiers::NONE)),
+            Vi {
+                mode: ViMode::Normal,
+                ..Default::default()
+            }
+            .parse_event(key(KeyCode::Char('w'), KeyModifiers::NONE))
         );
     }
 }
