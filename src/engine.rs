@@ -33,7 +33,7 @@ use {
             continue_hint_lines, escape_control, escape_control_keep_sgr, FrameClick, Painter,
             PainterSuspendedState, PromptLines, TerminalTakenSignal, W,
         },
-        prompt::{PromptEditMode, PromptHistorySearchStatus, PromptViMode},
+        prompt::{PromptEditMode, PromptHelixMode, PromptHistorySearchStatus, PromptViMode},
         result::{ReedlineError, ReedlineErrorVariants},
         terminal_extensions::{
             bracketed_paste::BracketedPasteGuard,
@@ -3994,24 +3994,31 @@ impl Reedline {
     }
 
     /// Abandon the line for `Ctrl+C`: leave it behind as a submitted one is,
-    /// then hand it to the host and start the next read empty.
+    /// return modal edit modes (`Vi` / `Helix`) to insert mode, then hand the
+    /// buffer to the host and start the next read empty.
     fn cancel_line(&mut self, prompt: &dyn Prompt) -> io::Result<EventStatus> {
         self.paint_the_line_left_behind(prompt)?;
         let buffer = self.editor.get_buffer().to_string();
         self.run_edit_commands(&[EditCommand::Clear]);
         self.editor.reset_undo_stack();
-        if matches!(
-            self.edit_mode.edit_mode(),
-            PromptEditMode::Vi(PromptViMode::Normal | PromptViMode::Visual)
-        ) && matches!(
-            self.edit_mode
-                .handle_mode_specific_event(ReedlineEvent::SwitchMode(PromptEditMode::Vi(
-                    PromptViMode::Insert,
-                ))),
-            EventStatus::Handled
-        ) {
-            self.editor.clear_selection();
-            self.editor.set_edit_mode(self.edit_mode.edit_mode());
+        let insert_mode = match self.edit_mode.edit_mode() {
+            PromptEditMode::Vi(PromptViMode::Normal | PromptViMode::Visual) => {
+                Some(PromptEditMode::Vi(PromptViMode::Insert))
+            }
+            PromptEditMode::Helix(PromptHelixMode::Normal | PromptHelixMode::Select) => {
+                Some(PromptEditMode::Helix(PromptHelixMode::Insert))
+            }
+            _ => None,
+        };
+        if let Some(insert_mode) = insert_mode {
+            if matches!(
+                self.edit_mode
+                    .handle_mode_specific_event(ReedlineEvent::SwitchMode(insert_mode)),
+                EventStatus::Handled
+            ) {
+                self.editor.clear_selection();
+                self.editor.set_edit_mode(self.edit_mode.edit_mode());
+            }
         }
         Ok(EventStatus::Exits(Signal::CtrlC(buffer)))
     }
@@ -4135,7 +4142,7 @@ mod tests {
     use crate::terminal_extensions::semantic_prompt::PromptKind;
     use crate::{
         ColumnarMenu, CompletionOrigin, CompletionResult, DefaultPrompt, Direction, FindStop,
-        ListMenu, MenuBuilder, MotionTarget, PromptHelixMode, Span, Suggestion,
+        ListMenu, MenuBuilder, MotionTarget, Span, Suggestion,
     };
     use rstest::rstest;
     use std::borrow::Cow;
@@ -10020,20 +10027,30 @@ mod tests {
         assert_eq!(reedline.prompt_edit_mode(), PromptEditMode::Emacs);
     }
 
+    /// `Ctrl+C` in modal edit modes (`Vi` / `Helix`) leaves the next prompt in
+    /// insert mode, consistent with submitting a line with `Enter`.
     #[rstest]
-    #[case::normal(&[key(KeyCode::Esc)], PromptViMode::Normal)]
-    #[case::visual(&[key(KeyCode::Esc), ch('v')], PromptViMode::Visual)]
-    fn ctrl_c_in_vi_normal_or_visual_resets_to_insert(
+    #[case::vi_insert(false, &[], PromptEditMode::Vi(PromptViMode::Insert), PromptEditMode::Vi(PromptViMode::Insert))]
+    #[case::vi_normal(false, &[key(KeyCode::Esc)], PromptEditMode::Vi(PromptViMode::Normal), PromptEditMode::Vi(PromptViMode::Insert))]
+    #[case::vi_visual(false, &[key(KeyCode::Esc), ch('v')], PromptEditMode::Vi(PromptViMode::Visual), PromptEditMode::Vi(PromptViMode::Insert))]
+    #[case::helix_insert(true, &[], PromptEditMode::Helix(PromptHelixMode::Insert), PromptEditMode::Helix(PromptHelixMode::Insert))]
+    #[case::helix_normal(true, &[key(KeyCode::Esc)], PromptEditMode::Helix(PromptHelixMode::Normal), PromptEditMode::Helix(PromptHelixMode::Insert))]
+    #[case::helix_select(true, &[key(KeyCode::Esc), ch('v')], PromptEditMode::Helix(PromptHelixMode::Select), PromptEditMode::Helix(PromptHelixMode::Insert))]
+    fn ctrl_c_in_modal_edit_mode_resets_to_insert(
+        #[case] helix: bool,
         #[case] enter_mode: &[KeyEvent],
-        #[case] expected_mode: PromptViMode,
+        #[case] before_mode: PromptEditMode,
+        #[case] after_mode: PromptEditMode,
     ) {
-        let mut reedline = seam_engine(Box::<crate::Vi>::default());
+        let edit_mode: Box<dyn EditMode> = if helix {
+            Box::<crate::Helix>::default()
+        } else {
+            Box::<crate::Vi>::default()
+        };
+        let mut reedline = seam_engine(edit_mode);
         type_each(&mut reedline, &[ch('s'), ch('h')]);
         type_each(&mut reedline, enter_mode);
-        assert_eq!(
-            reedline.prompt_edit_mode(),
-            PromptEditMode::Vi(expected_mode)
-        );
+        assert_eq!(reedline.prompt_edit_mode(), before_mode);
 
         let signal = drive_until_signal(
             &mut reedline,
@@ -10041,10 +10058,7 @@ mod tests {
         );
         assert!(matches!(signal, Some(Signal::CtrlC(ref b)) if b == "sh"));
         assert_eq!(reedline.current_buffer_contents(), "");
-        assert_eq!(
-            reedline.prompt_edit_mode(),
-            PromptEditMode::Vi(PromptViMode::Insert)
-        );
+        assert_eq!(reedline.prompt_edit_mode(), after_mode);
         assert!(!reedline.editor.policy_unsettled());
 
         // The next prompt accepts typed characters immediately in Insert mode.
@@ -10053,21 +10067,53 @@ mod tests {
     }
 
     #[rstest]
-    #[case::delete_operator('d')]
-    #[case::change_operator('c')]
-    #[case::find_motion('f')]
-    fn ctrl_c_in_vi_normal_with_pending_sequence_resets_to_insert_and_clears_sequence(
+    #[case::vi_delete(
+        false,
+        'd',
+        PromptEditMode::Vi(PromptViMode::Normal),
+        PromptEditMode::Vi(PromptViMode::Insert)
+    )]
+    #[case::vi_change(
+        false,
+        'c',
+        PromptEditMode::Vi(PromptViMode::Normal),
+        PromptEditMode::Vi(PromptViMode::Insert)
+    )]
+    #[case::vi_find(
+        false,
+        'f',
+        PromptEditMode::Vi(PromptViMode::Normal),
+        PromptEditMode::Vi(PromptViMode::Insert)
+    )]
+    #[case::helix_goto(
+        true,
+        'g',
+        PromptEditMode::Helix(PromptHelixMode::Normal),
+        PromptEditMode::Helix(PromptHelixMode::Insert)
+    )]
+    #[case::helix_find(
+        true,
+        'f',
+        PromptEditMode::Helix(PromptHelixMode::Normal),
+        PromptEditMode::Helix(PromptHelixMode::Insert)
+    )]
+    fn ctrl_c_with_pending_sequence_resets_to_insert_and_clears_sequence(
+        #[case] helix: bool,
         #[case] pending: char,
+        #[case] before_mode: PromptEditMode,
+        #[case] after_mode: PromptEditMode,
     ) {
-        let mut reedline = seam_engine(Box::<crate::Vi>::default());
+        let edit_mode: Box<dyn EditMode> = if helix {
+            Box::<crate::Helix>::default()
+        } else {
+            Box::<crate::Vi>::default()
+        };
+        let mut reedline = seam_engine(edit_mode);
         type_each(
             &mut reedline,
             &[ch('h'), ch('i'), key(KeyCode::Esc), ch(pending)],
         );
-        assert_eq!(
-            reedline.prompt_edit_mode(),
-            PromptEditMode::Vi(PromptViMode::Normal)
-        );
+        assert_eq!(reedline.prompt_edit_mode(), before_mode);
 
         let signal = drive_until_signal(
             &mut reedline,
@@ -10075,10 +10121,7 @@ mod tests {
         );
         assert!(matches!(signal, Some(Signal::CtrlC(ref b)) if b == "hi"));
         assert_eq!(reedline.current_buffer_contents(), "");
-        assert_eq!(
-            reedline.prompt_edit_mode(),
-            PromptEditMode::Vi(PromptViMode::Insert)
-        );
+        assert_eq!(reedline.prompt_edit_mode(), after_mode);
 
         // No stale operator/motion survives into the next prompt.
         type_each(
@@ -10086,27 +10129,6 @@ mod tests {
             &[ch('a'), ch('b'), key(KeyCode::Esc), ch('w')],
         );
         assert_eq!(reedline.current_buffer_contents(), "ab");
-    }
-
-    #[test]
-    fn ctrl_c_in_vi_insert_stays_in_insert() {
-        let mut reedline = seam_engine(Box::<crate::Vi>::default());
-        type_each(&mut reedline, &[ch('s'), ch('h')]);
-        assert_eq!(
-            reedline.prompt_edit_mode(),
-            PromptEditMode::Vi(PromptViMode::Insert)
-        );
-
-        let signal = drive_until_signal(
-            &mut reedline,
-            &[KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)],
-        );
-        assert!(matches!(signal, Some(Signal::CtrlC(ref b)) if b == "sh"));
-        assert_eq!(reedline.current_buffer_contents(), "");
-        assert_eq!(
-            reedline.prompt_edit_mode(),
-            PromptEditMode::Vi(PromptViMode::Insert)
-        );
     }
 
     #[test]

@@ -34,7 +34,8 @@ pub enum Signal {
     Success(String),
     /// Entry was aborted with `Ctrl+C`.
     /// Contains the buffer as it was, so the host can keep or show what was
-    /// typed. Reedline itself starts the next read with an empty buffer.
+    /// typed. Reedline itself starts the next read with an empty buffer and,
+    /// in modal edit modes (`Vi` / `Helix`), returns to insert mode.
     CtrlC(String),
     /// Abort with `Ctrl+D` signalling `EOF` or abort of a whole interactive session
     CtrlD, // End terminal session
@@ -1230,6 +1231,7 @@ pub enum ReedlineEvent {
     /// Abort entry
     /// Run [`EditCommand::Clear`]
     /// Clear the current undo
+    /// Return modal edit modes (`Vi` / `Helix`) to insert mode
     /// Bubble up [`Signal::CtrlC`]
     CtrlC,
 
