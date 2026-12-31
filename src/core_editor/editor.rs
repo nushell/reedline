@@ -23,7 +23,7 @@ use std::ops::{DerefMut, Range};
 /// The edit modes cap a typed count at the same value. A host can build the
 /// command with any count though, and `str::repeat` panics once the length
 /// overflows.
-const MAX_COUNT: usize = u16::MAX as usize;
+pub(crate) const MAX_COUNT: usize = u16::MAX as usize;
 
 /// The most bytes the copies of one counted paste may add up to. A paste
 /// selects what it placed, so copying and pasting that again multiplies, and
@@ -4516,6 +4516,9 @@ mod test {
                             self.run(event);
                         }
                     }
+                    ReedlineEvent::Repeat { count, event } => {
+                        (0..count).for_each(|_| self.run(*event.clone()));
+                    }
                     ReedlineEvent::Esc => self.editor.clear_selection(),
                     _ => {}
                 }
@@ -4750,6 +4753,9 @@ mod test {
                     editor.run_edit_command(command);
                 }),
                 ReedlineEvent::Multiple(events) => events.into_iter().for_each(|e| run(editor, e)),
+                ReedlineEvent::Repeat { count, event } => {
+                    (0..count).for_each(|_| run(editor, *event.clone()));
+                }
                 _ => {}
             }
         }
@@ -4906,6 +4912,9 @@ mod test {
                         for event in events {
                             self.run(event);
                         }
+                    }
+                    ReedlineEvent::Repeat { count, event } => {
+                        (0..count).for_each(|_| self.run(*event.clone()));
                     }
                     ReedlineEvent::Esc => self.editor.clear_selection(),
                     _ => {}

@@ -184,6 +184,10 @@ impl EditMode for Emacs {
         PromptEditMode::Emacs
     }
 
+    fn sequence_bindings(&self, _first: &KeyEvent) -> Option<&Keybindings> {
+        Some(&self.keybindings)
+    }
+
     fn handle_mode_specific_event(&mut self, event: ReedlineEvent) -> EventStatus {
         // One state, so the only switch emacs accepts is into itself.
         match event {

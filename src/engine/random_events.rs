@@ -199,9 +199,38 @@ const MENUS: &[&str] = &[
 
 fn engine(rng: &mut Rng, mode: usize) -> Reedline {
     let (width, height) = (rng.pick(&[0, 1, 2, 5, 20, 80]), rng.pick(&[0, 1, 2, 5, 24]));
-    let vi = || Box::<crate::Vi>::default();
-    let helix = || Box::<crate::Helix>::default();
-    let emacs = || Box::<crate::Emacs>::default();
+    // Now and then sequences of a few letters each, so that random keys start,
+    // break and complete them.
+    let mut sequences: Vec<(Vec<KeyEvent>, ReedlineEvent)> = vec![];
+    if rng.one_in(2) {
+        for _ in 0..200 {
+            let keys = (0..2 + rng.below(2)).map(|_| key(rng)).collect();
+            sequences.push((keys, host_event(rng)));
+        }
+    }
+    let table = |mut table: crate::Keybindings| {
+        for (keys, event) in &sequences {
+            let keys = keys.iter().map(|key| (key.modifiers, key.code));
+            table.add_sequence(keys, event.clone());
+        }
+        table
+    };
+    let vi = || {
+        Box::new(crate::Vi::new(
+            table(crate::default_vi_insert_keybindings()),
+            table(crate::default_vi_normal_keybindings()),
+            table(crate::default_vi_visual_keybindings()),
+        ))
+    };
+    let helix = || {
+        Box::new(
+            crate::Helix::default()
+                .with_insert_keybindings(table(crate::default_helix_insert_keybindings()))
+                .with_normal_keybindings(table(crate::default_helix_normal_keybindings()))
+                .with_select_keybindings(table(crate::default_helix_select_keybindings())),
+        )
+    };
+    let emacs = || Box::new(crate::Emacs::new(table(crate::default_emacs_keybindings())));
     let rl = Reedline::create()
         .with_ansi_colors(rng.one_in(2))
         .with_mouse_click(MouseClickMode::Enabled)
@@ -456,7 +485,8 @@ fn step(rl: &mut Reedline, rng: &mut Rng, keys_only: bool, log: &mut Steps) {
             rl.run_edit_commands(&commands);
         }
         10 => {
-            log.0.push("settle, repaint".into());
+            log.0.push("settle, give up a sequence, repaint".into());
+            let _ = rl.give_up_pending_keys(&prompt);
             let _ = rl.settle_completions(&prompt);
             let _ = rl.repaint(&prompt);
             let _ = rl.print_history();

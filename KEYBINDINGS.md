@@ -22,6 +22,30 @@ argument of `f`. A key the sequence has no use for still reaches the table,
 and a binding found there fires and abandons the sequence: any non-character
 key, and any `Ctrl` or `Alt` chord.
 
+A count waits for no argument, so it goes to a binding typed after it: `3`
+and then `Left` moves three to the left. Bindings that edit, move, or step
+through the history or a menu are repeated. Any other binding runs once.
+
+### Key sequences
+
+A binding can also be a sequence of keys, such as `Ctrl-x` and then `Ctrl-e`, or
+`j` and then `k` in an insert mode. None is bound by default; add one with
+`Keybindings::add_sequence`. A count goes to a sequence as it goes to a key.
+
+- A key that starts a sequence waits for the next one. In an insert mode a
+  waiting character already shows, underlined unless
+  `Reedline::with_pending_key_style` says otherwise.
+- When another key follows, the longest binding typed so far runs and the keys
+  after it are read again. With only `j` `k` bound, `j` and then `a` types `ja`.
+- The same happens after 500 ms without a key, which
+  `Reedline::with_key_sequence_timeout` changes. A sequence that starts with a
+  key that does nothing on its own, like an unbound `Ctrl-x`, has no limit.
+- A key can both be bound itself and start a sequence. It then runs once the
+  sequence is ruled out.
+- A half-typed vi or helix command keeps its next key, so `f` and then `j` still
+  finds a `j`. Between commands the sequence comes first: with `d` `x` bound,
+  `dw` still cuts a word, since `d` is read again once `w` follows.
+
 ## Common bindings
 
 Four sets are shared between modes:
@@ -324,9 +348,8 @@ the selection instead of replacing it.
 A count prefixes any modal key but `g`. Upstream reads `3gg` as "go to line
 3", which reedline has no target for yet, so a counted `g` is rejected and
 drops both the count and the `g`: `3gh` and `3gl` act as a bare `h` and `l`,
-and the second `g` of `3gg` starts an ordinary goto. A count only multiplies
-modal keys: a bound chord typed after one fires once and drops the count, so
-`3Alt-d` is `Alt-d` once, not three times.
+and the second `g` of `3gg` starts an ordinary goto. A bound key takes
+the count too, see [above](#how-to-read-this).
 
 Descriptions follow
 [upstream's keymap](https://docs.helix-editor.com/keymap.html).
