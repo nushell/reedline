@@ -861,6 +861,12 @@ mod tests {
     #[case(&['0'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Move(MotionTarget::LineEdge(Direction::Backward))])]))]
     #[case(&['$'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Move(MotionTarget::LineEdge(Direction::Forward))])]))]
     #[case(&['g', 'g'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Move(MotionTarget::BufferEdge(Direction::Backward))])]))]
+    #[case(&['g', 'e'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Move(word(WordKind::Word, WordEdge::End, Direction::Backward))])]))]
+    #[case(&['g', 'E'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Move(word(WordKind::LongWord, WordEdge::End, Direction::Backward))])]))]
+    #[case(&['2', 'g', 'e'], ReedlineEvent::Multiple(vec![
+        ReedlineEvent::Edit(vec![EditCommand::Move(word(WordKind::Word, WordEdge::End, Direction::Backward))]),
+        ReedlineEvent::Edit(vec![EditCommand::Move(word(WordKind::Word, WordEdge::End, Direction::Backward))]),
+    ]))]
     #[case(&['G'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Move(MotionTarget::BufferEdge(Direction::Forward))])]))]
     #[case(&['i'], ReedlineEvent::Multiple(vec![ReedlineEvent::Repaint]))]
     #[case(&['a'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::MoveRight{select:false}])]))]
@@ -882,6 +888,11 @@ mod tests {
     #[case(&['d', 'e'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Cut { target: word(WordKind::Word, WordEdge::End, Direction::Forward), granularity: Granularity::CharWise }])]))]
     #[case(&['d', 'b'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Cut { target: word(WordKind::Word, WordEdge::Start, Direction::Backward), granularity: Granularity::CharWise }])]))]
     #[case(&['d', 'B'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Cut { target: word(WordKind::LongWord, WordEdge::Start, Direction::Backward), granularity: Granularity::CharWise }])]))]
+    #[case(&['d', 'g', 'e'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Cut { target: word(WordKind::Word, WordEdge::End, Direction::Backward), granularity: Granularity::CharWise }])]))]
+    #[case(&['d', 'g', 'E'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Cut { target: word(WordKind::LongWord, WordEdge::End, Direction::Backward), granularity: Granularity::CharWise }])]))]
+    #[case(&['2', 'd', 'g', 'e'], ReedlineEvent::Multiple(vec![repeat(2, EditCommand::Cut { target: word(WordKind::Word, WordEdge::End, Direction::Backward), granularity: Granularity::CharWise })]))]
+    #[case(&['d', '2', 'g', 'e'], ReedlineEvent::Multiple(vec![repeat(2, EditCommand::Cut { target: word(WordKind::Word, WordEdge::End, Direction::Backward), granularity: Granularity::CharWise })]))]
+    #[case(&['2', 'd', '3', 'g', 'E'], ReedlineEvent::Multiple(vec![repeat(6, EditCommand::Cut { target: word(WordKind::LongWord, WordEdge::End, Direction::Backward), granularity: Granularity::CharWise })]))]
     #[case(&['c', 'c'], ReedlineEvent::Multiple(vec![
         ReedlineEvent::Edit(vec![EditCommand::Change { target: MotionTarget::LineEdge(Direction::Forward), granularity: Granularity::LineWise }]),
         ReedlineEvent::Repaint,
@@ -891,6 +902,9 @@ mod tests {
     #[case(&['c', 'e'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Cut { target: word(WordKind::Word, WordEdge::End, Direction::Forward), granularity: Granularity::CharWise }]), ReedlineEvent::Repaint]))]
     #[case(&['c', 'b'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Cut { target: word(WordKind::Word, WordEdge::Start, Direction::Backward), granularity: Granularity::CharWise }]), ReedlineEvent::Repaint]))]
     #[case(&['c', 'B'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Cut { target: word(WordKind::LongWord, WordEdge::Start, Direction::Backward), granularity: Granularity::CharWise }]), ReedlineEvent::Repaint]))]
+    #[case(&['c', 'g', 'e'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Cut { target: word(WordKind::Word, WordEdge::End, Direction::Backward), granularity: Granularity::CharWise }]), ReedlineEvent::Repaint]))]
+    #[case(&['c', 'g', 'E'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Cut { target: word(WordKind::LongWord, WordEdge::End, Direction::Backward), granularity: Granularity::CharWise }]), ReedlineEvent::Repaint]))]
+    #[case(&['2', 'c', 'g', 'e'], ReedlineEvent::Multiple(vec![repeat(2, EditCommand::Cut { target: word(WordKind::Word, WordEdge::End, Direction::Backward), granularity: Granularity::CharWise }), ReedlineEvent::Repaint]))]
     #[case(&['d', 'h'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Erase(MotionTarget::Grapheme(Direction::Backward))])]))]
     #[case(&['d', 'l'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Erase(MotionTarget::Grapheme(Direction::Forward))])]))]
     #[case(&['2', 'd', 'd'], ReedlineEvent::Multiple(vec![repeat(2, EditCommand::Cut { target: MotionTarget::LineEdge(Direction::Forward), granularity: Granularity::LineWise })]))]
@@ -938,6 +952,13 @@ mod tests {
     #[case(&['y', 'j'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Copy { target: MotionTarget::Line(Direction::Forward), granularity: Granularity::LineWise }])]))]
     #[case(&['y', 'k'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Copy { target: MotionTarget::Line(Direction::Backward), granularity: Granularity::LineWise }])]))]
     #[case(&['y', '^'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::CopyFromLineNonBlankStart])]))]
+    #[case(&['y', 'g', 'e'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Copy { target: word(WordKind::Word, WordEdge::End, Direction::Backward), granularity: Granularity::CharWise }])]))]
+    #[case(&['y', 'g', 'E'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Copy { target: word(WordKind::LongWord, WordEdge::End, Direction::Backward), granularity: Granularity::CharWise }])]))]
+    #[case(&['2', 'y', 'g', 'e'], ReedlineEvent::Multiple(vec![repeat(2, EditCommand::Copy { target: word(WordKind::Word, WordEdge::End, Direction::Backward), granularity: Granularity::CharWise })]))]
+    #[case(&['y', '2', 'g', 'e'], ReedlineEvent::Multiple(vec![repeat(2, EditCommand::Copy { target: word(WordKind::Word, WordEdge::End, Direction::Backward), granularity: Granularity::CharWise })]))]
+    #[case(&['2', 'y', 'g', 'E'], ReedlineEvent::Multiple(vec![repeat(2, EditCommand::Copy { target: word(WordKind::LongWord, WordEdge::End, Direction::Backward), granularity: Granularity::CharWise })]))]
+    #[case(&['y', '2', 'g', 'E'], ReedlineEvent::Multiple(vec![repeat(2, EditCommand::Copy { target: word(WordKind::LongWord, WordEdge::End, Direction::Backward), granularity: Granularity::CharWise })]))]
+    #[case(&['2', 'y', '3', 'g', 'E'], ReedlineEvent::Multiple(vec![repeat(6, EditCommand::Copy { target: word(WordKind::LongWord, WordEdge::End, Direction::Backward), granularity: Granularity::CharWise })]))]
     #[case(&['y', 'g', 'g'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Copy { target: MotionTarget::BufferEdge(Direction::Backward), granularity: Granularity::LineWise }])]))]
     #[case(&['y', 'G'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Copy { target: MotionTarget::BufferEdge(Direction::Forward), granularity: Granularity::LineWise }])]))]
     // Text objects. `$` is the one custom pair the vi parser lets through,
@@ -958,6 +979,52 @@ mod tests {
         let output = res.to_reedline_event(&mut vi);
 
         assert_eq!(output, expected);
+    }
+
+    #[test]
+    fn test_g_prefix_motions() {
+        let bare_g = vi_parse(&['g']);
+        assert!(bare_g.is_valid());
+        assert!(!bare_g.is_complete(ViMode::Normal));
+        assert!(!bare_g.is_complete(ViMode::Visual));
+
+        let op_g = vi_parse(&['d', 'g']);
+        assert!(op_g.is_valid());
+        assert!(!op_g.is_complete(ViMode::Normal));
+
+        assert!(!vi_parse(&['g', 'x']).is_valid());
+        assert!(!vi_parse(&['d', 'g', 'x']).is_valid());
+
+        let ge = vi_parse(&['g', 'e']);
+        assert_eq!(ge.motion, ParseResult::Valid(Motion::PreviousWordEnd));
+        assert!(ge.is_valid());
+        assert!(ge.is_complete(ViMode::Normal));
+        assert!(ge.is_complete(ViMode::Visual));
+
+        let g_big_e = vi_parse(&['g', 'E']);
+        assert_eq!(
+            g_big_e.motion,
+            ParseResult::Valid(Motion::PreviousBigWordEnd)
+        );
+        assert!(g_big_e.is_valid());
+        assert!(g_big_e.is_complete(ViMode::Normal));
+        assert!(g_big_e.is_complete(ViMode::Visual));
+
+        let gg = vi_parse(&['g', 'g']);
+        assert_eq!(gg.motion, ParseResult::Valid(Motion::FirstLine));
+
+        assert_eq!(
+            vi_parse(&['c', 'g', 'e']).changes_mode(ViMode::Normal),
+            Some(ViMode::Insert)
+        );
+        assert_eq!(
+            vi_parse(&['d', 'g', 'e']).changes_mode(ViMode::Normal),
+            Some(ViMode::Normal)
+        );
+        assert_eq!(
+            vi_parse(&['y', 'g', 'e']).changes_mode(ViMode::Normal),
+            Some(ViMode::Normal)
+        );
     }
 
     #[rstest]
@@ -1028,6 +1095,8 @@ mod tests {
     #[case(&['0'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Extend(MotionTarget::LineEdge(Direction::Backward))])]))]
     #[case(&['$'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Extend(MotionTarget::LineEdge(Direction::Forward))])]))]
     #[case(&['g', 'g'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Extend(MotionTarget::BufferEdge(Direction::Backward))])]))]
+    #[case(&['g', 'e'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Extend(word(WordKind::Word, WordEdge::End, Direction::Backward))])]))]
+    #[case(&['g', 'E'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Extend(word(WordKind::LongWord, WordEdge::End, Direction::Backward))])]))]
     #[case(&['G'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Extend(MotionTarget::BufferEdge(Direction::Forward))])]))]
     #[case(&['i'], ReedlineEvent::Multiple(vec![ReedlineEvent::Repaint]))]
     #[case(&['p'], ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::PasteCutBufferAfter])]))]

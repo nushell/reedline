@@ -14,9 +14,11 @@ use crate::{
 /// - `head` — where the cursor lands (used by `Move`/`Extend`).
 /// - `op_end` — the far edge an operator consumes (used by `Cut`/`Copy`/`Erase`).
 ///
-/// They differ only for *inclusive* motions: a forward word-end (`e`) or find
-/// (`f`/`t`) lands the cursor *on* a grapheme, but an operator eats it — so
-/// `op_end` is one grapheme past `head`. For exclusive motions `op_end == head`.
+/// They differ only for forward *inclusive* motions: a forward word-end (`e`)
+/// or find (`f`/`t`) lands the cursor *on* a grapheme, but an operator eats it
+/// — so `op_end` is one grapheme past `head`. For exclusive motions and
+/// backward inclusive motions (`ge`/`gE`, whose inclusivity extends `origin`
+/// rather than `op_end`), `op_end == head`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ResolvedMotion {
     pub(crate) head: usize,
@@ -97,11 +99,30 @@ fn resolve_motion_times(
     }
 }
 
+/// Whether `target` is a backward *inclusive* motion (`ge`/`gE`).
+///
+/// For forward inclusive motions (`e`/`E`/`f`/`t`), inclusivity extends the
+/// far edge (`op_end` one grapheme past `head`). For backward inclusive motions,
+/// `head` is already the left-inclusive edge of `[start, end)`, so inclusivity
+/// extends the *origin* edge instead — covering the grapheme under the starting
+/// cursor whenever the motion moved.
+fn is_backward_inclusive(target: MotionTarget) -> bool {
+    matches!(
+        target,
+        MotionTarget::Word {
+            edge: WordEdge::End,
+            direction: Direction::Backward,
+            ..
+        }
+    )
+}
+
 /// The span an operator (`Cut`/`Copy`/`Erase`) acts over: a [`Cursor`] from
-/// `origin` to the `op_end` the motion has after `count` steps.
-/// `start()..end()` is the byte range to consume — inclusivity and direction
-/// are already baked into `op_end`, so the operator never has to reconsider
-/// them.
+/// `origin` (or one grapheme past `origin` for backward inclusive motions
+/// `ge`/`gE` when moved from a character cell) to the `op_end` the motion has
+/// after `count` steps. `start()..end()` is the byte range to consume —
+/// inclusivity and direction are already baked into the span, so the operator
+/// never has to reconsider them.
 ///
 /// Run through [`recohere`] before returning, so that range is always safe to
 /// slice with. An operator consumes it *before* the commit boundary would
@@ -115,13 +136,21 @@ pub(crate) fn operator_span(
     count: usize,
     geometry: CaretGeometry,
 ) -> Cursor {
-    recohere(
-        buf,
-        Cursor::new(
-            origin,
-            resolve_motion_times(buf, origin, target, count, geometry).op_end,
-        ),
-    )
+    let resolved = resolve_motion_times(buf, origin, target, count, geometry);
+    // A backward inclusive motion (`ge`/`gE`) includes the grapheme at `origin`
+    // whenever it moved, except on a line terminator (empty line) or at buffer
+    // end where there is no character cell under the cursor.
+    let anchor = if resolved.head < origin
+        && is_backward_inclusive(target)
+        && buf
+            .get(origin..)
+            .is_some_and(|rest| !rest.is_empty() && !rest.starts_with(['\n', '\r']))
+    {
+        next_grapheme_boundary(buf, origin)
+    } else {
+        origin
+    };
+    recohere(buf, Cursor::new(anchor, resolved.op_end))
 }
 
 /// Resolve a public [`MotionTarget`] against `buf`, relative to `origin`.
@@ -411,7 +440,10 @@ mod tests {
             CaretGeometry::Block,
         );
         assert_eq!(m, ResolvedMotion { head: 2, op_end: 3 });
-        // starts and backward motions are exclusive: op_end == head
+        // Forward starts leave op_end == head; backward word-end (`ge`) also
+        // keeps op_end == head because `head` is already the left-inclusive
+        // edge of `[start, end)` (its inclusivity is applied on `origin` by
+        // `operator_span`).
         let m = resolve_motion(
             "foo bar",
             0,
@@ -1023,5 +1055,71 @@ mod tests {
         assert_eq!((sel.anchor(), sel.head()), (2, 3));
         let sel = selection("foo bar", 3, find('z', Direction::Forward, FindStop::On));
         assert!(sel.is_empty());
+    }
+
+    // --- backward word-end (`ge` / `gE`) operator inclusivity ----------------
+
+    #[rstest]
+    #[case::word_end("foo bar", 6, WordKind::Word, 2..7)]
+    #[case::mid_word("foo bar", 5, WordKind::Word, 2..6)]
+    #[case::word_start("foo bar", 4, WordKind::Word, 2..5)]
+    #[case::on_space("foo bar", 3, WordKind::Word, 2..4)]
+    #[case::first_word_end("foo bar", 2, WordKind::Word, 0..3)]
+    #[case::first_word_second_char("foo bar", 1, WordKind::Word, 0..2)]
+    #[case::at_zero_is_empty("foo bar", 0, WordKind::Word, 0..0)]
+    #[case::empty_buffer("", 0, WordKind::Word, 0..0)]
+    #[case::dots_small_word("a.b.c", 4, WordKind::Word, 3..5)]
+    #[case::dots_big_word("a.b.c", 4, WordKind::LongWord, 0..5)]
+    #[case::multiline_word_start("foo\nbar", 4, WordKind::Word, 2..5)]
+    #[case::empty_lf_line_does_not_eat_own_newline("foo\n\nbar", 4, WordKind::Word, 2..4)]
+    #[case::empty_crlf_line_does_not_eat_own_newline("foo\r\n\r\nbar", 5, WordKind::Word, 2..5)]
+    #[case::multibyte_landing("café bar", 6, WordKind::Word, 3..7)]
+    #[case::multibyte_origin("foo café", 7, WordKind::Word, 2..9)]
+    #[case::combining_origin("foo e\u{0301}", 4, WordKind::Word, 2..7)]
+    fn operator_span_backward_word_end_is_inclusive_under_both_geometries(
+        #[case] buf: &str,
+        #[case] origin: usize,
+        #[case] kind: WordKind,
+        #[case] expected: std::ops::Range<usize>,
+    ) {
+        let target = MotionTarget::Word {
+            kind,
+            edge: WordEdge::End,
+            direction: Direction::Backward,
+        };
+        // Both `Block` (`dge`/`yge`) and `Bar` (`cge`, which runs after the
+        // mode machine switches to Vi Insert) must cover the origin grapheme.
+        for geometry in [CaretGeometry::Block, CaretGeometry::Bar] {
+            let span = operator_span(buf, origin, target, 1, geometry);
+            assert_eq!(
+                span.to_range(),
+                expected,
+                "buf={buf:?} origin={origin} {geometry:?}"
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::count_2_end("foo bar baz", 10, 2, WordKind::Word, 2..11)]
+    #[case::count_2_word_start("foo bar baz", 8, 2, WordKind::Word, 2..9)]
+    #[case::count_2_mid_word("foo bar baz", 9, 2, WordKind::Word, 2..10)]
+    #[case::count_3_to_start("foo bar baz", 10, 3, WordKind::Word, 0..11)]
+    #[case::at_zero_is_empty("foo bar baz", 0, 2, WordKind::Word, 0..0)]
+    #[case::dots_count_2("a.b.c", 4, 2, WordKind::Word, 2..5)]
+    #[case::oversized_count_clamps_to_start("foo bar", 5, u16::MAX as usize, WordKind::Word, 0..6)]
+    fn operator_span_resolves_counted_backward_word_end(
+        #[case] buf: &str,
+        #[case] origin: usize,
+        #[case] count: usize,
+        #[case] kind: WordKind,
+        #[case] expected: std::ops::Range<usize>,
+    ) {
+        let target = MotionTarget::Word {
+            kind,
+            edge: WordEdge::End,
+            direction: Direction::Backward,
+        };
+        let span = operator_span(buf, origin, target, count, CaretGeometry::Block);
+        assert_eq!(span.to_range(), expected);
     }
 }
