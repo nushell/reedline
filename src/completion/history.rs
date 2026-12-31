@@ -1,7 +1,7 @@
 use std::{collections::HashSet, ops::Deref};
 
 use crate::{
-    history::SearchQuery, utils::selection::parse_selection_char, Completer, CompletionResult,
+    history::SearchQuery, utils::selection::parse_row_selection, Completer, CompletionResult,
     History, HistoryItem, Result, Span, Suggestion,
 };
 
@@ -15,7 +15,7 @@ fn search_unique(
     completer: &HistoryCompleter,
     line: &str,
 ) -> Result<impl Iterator<Item = HistoryItem>> {
-    let parsed = parse_selection_char(line, SELECTION_CHAR);
+    let parsed = parse_row_selection(line, SELECTION_CHAR);
     let values = completer.0.search(SearchQuery::all_that_contain_rev(
         parsed.remainder.to_string(),
     ))?;
@@ -133,6 +133,8 @@ mod tests {
     #[case(vec![], "any", vec![])]
     #[case(vec!["old match","recent match","between","recent match"], "match", vec!["recent match","old match"])]
     #[case(vec!["a","b","c","a","b","c"], "", vec!["c","b","a"])]
+    #[case::row_marker(vec!["foo bar","foo"], "foo!1", vec!["foo","foo bar"])]
+    #[case::other_marker(vec!["foo!bar","foo"], "foo!bar", vec!["foo!bar"])]
     fn complete_doesnt_return_duplicates(
         #[case] history_items: Vec<&str>,
         #[case] line: &str,

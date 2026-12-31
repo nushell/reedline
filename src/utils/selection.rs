@@ -65,11 +65,38 @@ impl Pick<'_> {
 /// );
 /// ```
 pub fn parse_selection_char(buffer: &str, marker: char) -> Selection<'_> {
+    first_marked(buffer, marker, |_, _| true)
+}
+
+/// Finds the first `marker` in `buffer` that picks a row of a list: one followed by a place
+/// (`3`, `-2`) or by nothing. Any other is text to search for, whatever it picks from a history,
+/// and so is a doubled one.
+///
+/// ```
+/// use reedline::menu_functions::{parse_row_selection, Pick, Place, Selection};
+///
+/// assert_eq!(
+///     parse_row_selection("echo hi!there !2", '!'),
+///     Selection {
+///         remainder: "echo hi!there ",
+///         marked: Some(("!2", Pick::At(Place::Numbered(2)))),
+///     }
+/// );
+/// ```
+pub fn parse_row_selection(buffer: &str, marker: char) -> Selection<'_> {
+    first_marked(buffer, marker, |before, pick| {
+        pick.place().is_some() && !before.ends_with(marker)
+    })
+}
+
+/// Finds the first `marker` in `buffer` that is `wanted`, by the text before it and its pick.
+fn first_marked(buffer: &str, marker: char, wanted: impl Fn(&str, Pick) -> bool) -> Selection<'_> {
     buffer
         .match_indices(marker)
         .find_map(|(at, _)| {
             let after = at + marker.len_utf8();
-            let (len, pick) = pick_after(&buffer[after..], marker)?;
+            let (len, pick) = pick_after(&buffer[after..], marker)
+                .filter(|(_, pick)| wanted(&buffer[..at], *pick))?;
             Some(Selection {
                 remainder: &buffer[..at],
                 marked: Some((&buffer[at..after + len], pick)),

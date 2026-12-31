@@ -14,7 +14,9 @@ use crate::{
     UndoBehavior,
 };
 
-pub use crate::utils::selection::{parse_selection_char, Pick, Place, Selection};
+pub use crate::utils::selection::{
+    parse_row_selection, parse_selection_char, Pick, Place, Selection,
+};
 
 /// Appended to whatever `truncate_with_ansi` keeps, so callers must allow at
 /// least its width.
