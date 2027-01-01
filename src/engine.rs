@@ -4,6 +4,7 @@ use std::{
     mem,
     ops::ControlFlow,
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 use nu_ansi_term::{Color, Style};
@@ -74,6 +75,13 @@ use {
 // arrives. This doesn't allow for the possibility of more than 1 event
 // happening at the same time.
 const POLL_WAIT: Duration = Duration::from_millis(100);
+
+/// How long the keys typed after a completion was asked for wait for its answer. A
+/// completer that takes longer must not make the editor look frozen.
+const MAX_COMPLETION_HOLD: Duration = Duration::from_secs(1);
+
+/// How often to look for the answer while keys wait for it.
+const COMPLETION_HOLD_POLL: Duration = Duration::from_millis(5);
 /// Default maximum time Reedline will block on input before yielding control
 /// for features that require periodic processing (e.g., external printer,
 /// idle callback).
@@ -210,6 +218,8 @@ pub struct Reedline {
     persistent_menus: bool,
     // Completions owed to a menu activation the completer could not answer in time
     deferred_menu_completion: Option<DeferredMenuCompletion>,
+    // Keys typed while a completion was owed, to run once it is decided
+    held_input: Vec<Event>,
     // The line before the open menu changed it, for `MenuCancel`
     menu_origin: Option<MenuOrigin>,
     // Whether the user moved to an entry since the open menu last refiltered.
@@ -502,6 +512,8 @@ struct DeferredMenuCompletion {
     menu: String,
     /// The line this was armed on, stamped as a completer stamps its own results.
     origin: CompletionOrigin,
+    /// Until when the keys typed after it wait for the answer, `None` once they don't.
+    hold_until: Option<Instant>,
 }
 
 impl DeferredMenuCompletion {
@@ -509,6 +521,7 @@ impl DeferredMenuCompletion {
         Self {
             menu: menu.name().to_string(),
             origin: CompletionOrigin::new(editor.get_buffer(), editor.insertion_point()),
+            hold_until: Some(Instant::now() + MAX_COMPLETION_HOLD),
         }
     }
 
@@ -579,6 +592,23 @@ fn burst_char(event: &Event) -> Option<char> {
     }
 }
 
+/// A key press that gives up on a completion that isn't there yet: `Esc` or `Ctrl+C`.
+fn ends_completion_hold(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Key(KeyEvent {
+            code: KeyCode::Esc,
+            kind: KeyEventKind::Press,
+            ..
+        }) | Event::Key(KeyEvent {
+            code: KeyCode::Char('c'),
+            modifiers: KeyModifiers::CONTROL,
+            kind: KeyEventKind::Press,
+            ..
+        })
+    )
+}
+
 /// A key press that stands for a newline in pasted text: a bare `Enter` (CR),
 /// or `Ctrl-J`, which is how a raw LF arrives in raw mode.
 fn is_pasted_newline(event: &Event) -> bool {
@@ -639,6 +669,7 @@ impl Reedline {
             partial_completions: false,
             persistent_menus: false,
             deferred_menu_completion: None,
+            held_input: Vec::new(),
             menu_origin: None,
             menu_navigated: false,
             #[cfg(feature = "system_clipboard")]
@@ -1568,10 +1599,21 @@ impl Reedline {
                 self.settle_completions(prompt)?;
             }
 
-            let mut events: Vec<Event> = vec![];
+            let holding = completer_pending && self.holds_input();
+            let mut events = std::mem::take(&mut self.held_input);
+            let held = events.len();
 
             if !self.immediately_accept {
-                if needs_polling || completer_pending {
+                if holding {
+                    if Self::line_input_completed(&events) {
+                        // What follows the line is for the program it starts.
+                        std::thread::sleep(COMPLETION_HOLD_POLL);
+                    } else if input::poll(COMPLETION_HOLD_POLL)? {
+                        events.push(input::read()?);
+                    }
+                } else if held > 0 {
+                    // The held keys can run now, so there is nothing to wait for.
+                } else if needs_polling || completer_pending {
                     if input::poll(self.poll_interval)? {
                         events.push(input::read()?);
                     }
@@ -1606,7 +1648,7 @@ impl Reedline {
                 // paste lands in one batch. Fully gated on an installed hook, so
                 // the no-hook path above is byte-for-byte unchanged.
                 if let Some(hook) = self.paste_burst.clone() {
-                    for c in events.iter().filter_map(burst_char) {
+                    for c in events.iter().skip(held).filter_map(burst_char) {
                         hook.on_char(c);
                     }
                     if hook.is_burst_active() {
@@ -1635,12 +1677,54 @@ impl Reedline {
             // `events` stays empty, but `process_input_batch` still pushes the
             // synthetic `Submit` and returns the buffer. Gating this call behind
             // `!immediately_accept` would spin the loop forever.
+            let events = if holding {
+                self.hold_input(events)
+            } else {
+                events
+            };
             let batch_result = self.process_input_batch(prompt, events)?;
             self.settle_paste_burst();
             if let ControlFlow::Break(signal) = batch_result {
                 return Ok(signal);
             }
         }
+    }
+
+    /// Whether keys wait for the completion owed to the key before them, as they would
+    /// with a completer that answers at once.
+    fn holds_input(&self) -> bool {
+        let Some(deferred) = &self.deferred_menu_completion else {
+            return false;
+        };
+        deferred
+            .hold_until
+            .is_some_and(|until| Instant::now() < until)
+            && self
+                .menus
+                .iter()
+                .any(|menu| menu.is_active() && deferred.still_applies(menu, &self.editor))
+    }
+
+    /// Keep `events` until the owed completion is decided, and return those to run now.
+    ///
+    /// A resize doesn't wait, since the next paint needs it. `Esc`, `Ctrl+C` and a paste
+    /// burst end the wait, and then everything runs in the order it was typed.
+    fn hold_input(&mut self, events: Vec<Event>) -> Vec<Event> {
+        let burst = self
+            .paste_burst
+            .as_ref()
+            .is_some_and(|hook| hook.is_burst_active());
+        if burst || events.iter().any(ends_completion_hold) {
+            if let Some(deferred) = &mut self.deferred_menu_completion {
+                deferred.hold_until = None;
+            }
+            return events;
+        }
+        let (now, held) = events
+            .into_iter()
+            .partition(|event| matches!(event, Event::Resize(_, _)));
+        self.held_input = held;
+        now
     }
 
     /// Returns true if the last collected event ends a line of input and the
@@ -1843,7 +1927,8 @@ impl Reedline {
     /// Translate and run a batch of input.
     ///
     /// A [`ReedlineEvent::SwitchMode`] moves the mode only when it runs, so the
-    /// keys after one wait until then and are read in the mode it lands in.
+    /// keys after one wait until then and are read in the mode it lands in. Those after
+    /// a menu that still waits for its completions are [held](Self::hold_input).
     fn process_input_batch(
         &mut self,
         prompt: &dyn Prompt,
@@ -1855,11 +1940,16 @@ impl Reedline {
             if flow.is_break() || events.len() == 0 {
                 return Ok(flow);
             }
+            if self.holds_input() {
+                self.held_input.extend(events);
+                return Ok(flow);
+            }
         }
     }
 
     /// Translate and run `events` up to and including the first key bound to a
-    /// [`ReedlineEvent::SwitchMode`], leaving the rest in the iterator.
+    /// [`ReedlineEvent::SwitchMode`] or a [`ReedlineEvent::Menu`], leaving the rest in
+    /// the iterator.
     fn process_input_until_switch(
         &mut self,
         prompt: &dyn Prompt,
@@ -1965,7 +2055,7 @@ impl Reedline {
                 if let Ok(event) = ReedlineRawEvent::try_from(event) {
                     let mode = self.edit_mode.edit_mode();
                     let event = self.edit_mode.parse_event(event);
-                    let switches_when_run = event.contains_switch_mode();
+                    let ends_batch = event.contains_switch_mode() || event.contains_menu();
                     let switched = self.edit_mode.edit_mode() != mode;
                     if switched {
                         // What was typed so far belongs to the mode being left.
@@ -2012,7 +2102,7 @@ impl Reedline {
                             reedline_events.push(event);
                         }
                     }
-                    if switches_when_run {
+                    if ends_batch {
                         break;
                     }
                 }
@@ -8984,6 +9074,126 @@ mod tests {
         settle(&mut reedline);
 
         assert_eq!(reedline.current_buffer_contents(), "t");
+    }
+
+    /// An engine with `line` typed, over a completer that answers late with `values`.
+    fn engine_before_tab(values: &[&str], line: &str, edit_mode: Box<dyn EditMode>) -> Reedline {
+        let mut reedline = engine_awaiting(values, line, true, true).with_edit_mode(edit_mode);
+        send(&mut reedline, ReedlineEvent::Esc);
+        reedline.completer = Box::new(DeferredCompleter::pending(values));
+        reedline
+    }
+
+    /// The keys with Tab opening the completion menu, as Nushell binds it.
+    fn tab_opens_menu(mut keybindings: crate::Keybindings) -> crate::Keybindings {
+        keybindings.add_binding(
+            KeyModifiers::NONE,
+            KeyCode::Tab,
+            ReedlineEvent::UntilFound(vec![
+                ReedlineEvent::Menu("completion_menu".into()),
+                ReedlineEvent::MenuNext,
+            ]),
+        );
+        keybindings
+    }
+
+    fn emacs_with_tab() -> Box<dyn EditMode> {
+        Box::new(crate::Emacs::new(tab_opens_menu(
+            crate::default_emacs_keybindings(),
+        )))
+    }
+
+    fn vi_with_tab() -> Box<dyn EditMode> {
+        Box::new(crate::Vi::new(
+            tab_opens_menu(crate::default_vi_insert_keybindings()),
+            crate::default_vi_normal_keybindings(),
+            crate::default_vi_visual_keybindings(),
+        ))
+    }
+
+    fn typed(keys: &str) -> Vec<Event> {
+        keys.chars()
+            .map(|c| match c {
+                '\t' => KeyCode::Tab,
+                '\n' => KeyCode::Enter,
+                c => KeyCode::Char(c),
+            })
+            .map(|code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+            .collect()
+    }
+
+    fn process(reedline: &mut Reedline, events: Vec<Event>) -> ControlFlow<Signal> {
+        reedline
+            .process_input_batch(&DefaultPrompt::default(), events)
+            .unwrap()
+    }
+
+    /// Keys typed right after Tab apply to the completed line, whether they come in the
+    /// batch of the Tab or in a later one (nushell/nushell#19824).
+    #[rstest]
+    #[case::enter(&["Projects/"], "\n", "cd Projects/")]
+    #[case::text(&["Projects/"], "src\n", "cd Projects/src")]
+    #[case::first_of_several(&["Pictures/", "Projects/"], "\n\n", "cd Pictures/")]
+    fn keys_after_tab_wait_for_the_completion(
+        #[case] values: &[&str],
+        #[case] keys: &str,
+        #[case] expected: &str,
+        #[values(emacs_with_tab(), vi_with_tab())] edit_mode: Box<dyn EditMode>,
+        #[values(true, false)] same_batch: bool,
+    ) {
+        let values: Vec<_> = values.iter().map(|value| format!("cd {value}")).collect();
+        let values: Vec<_> = values.iter().map(String::as_str).collect();
+        let mut reedline = engine_before_tab(&values, "cd P", edit_mode);
+
+        if same_batch {
+            assert!(process(&mut reedline, typed(&format!("\t{keys}"))).is_continue());
+        } else {
+            assert!(process(&mut reedline, typed("\t")).is_continue());
+            assert!(reedline.holds_input());
+            assert!(reedline.hold_input(typed(keys)).is_empty());
+        }
+        assert_eq!(reedline.current_buffer_contents(), "cd P");
+
+        settle(&mut reedline);
+        assert!(!reedline.holds_input());
+        let held = mem::take(&mut reedline.held_input);
+        let ControlFlow::Break(Signal::Success(line)) = process(&mut reedline, held) else {
+            panic!("Enter should submit the line");
+        };
+        assert_eq!(line, expected);
+    }
+
+    /// A completer that doesn't answer leaves the keys as they are after a while, and
+    /// `Esc` and `Ctrl+C` don't wait at all. Neither does a resize, which ends nothing.
+    #[test]
+    fn keys_do_not_wait_forever_for_a_completion() {
+        let key = |code, modifiers| Event::Key(KeyEvent::new(code, modifiers));
+        let awaiting = || {
+            let mut reedline = engine_before_tab(&["cd Projects/"], "cd P", emacs_with_tab());
+            assert!(process(&mut reedline, typed("\tx")).is_continue());
+            assert_eq!(reedline.held_input.len(), 1);
+            reedline
+        };
+
+        for end in [
+            key(KeyCode::Esc, KeyModifiers::NONE),
+            key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ] {
+            let mut reedline = awaiting();
+            let mut events = mem::take(&mut reedline.held_input);
+            events.push(end);
+            assert_eq!(reedline.hold_input(events.clone()), events);
+            assert!(!reedline.holds_input());
+        }
+
+        let mut reedline = awaiting();
+        let resize = Event::Resize(80, 24);
+        assert_eq!(reedline.hold_input(vec![resize.clone()]), [resize]);
+        assert!(reedline.holds_input());
+
+        let deferred = reedline.deferred_menu_completion.as_mut().unwrap();
+        deferred.hold_until = Some(Instant::now());
+        assert!(!reedline.holds_input());
     }
 
     /// The other half of the same Tab: partial completions read the same empty menu the
