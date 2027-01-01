@@ -7,7 +7,7 @@ use crate::{
 };
 
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     fs::OpenOptions,
     io::{BufRead, BufReader, BufWriter, Seek, SeekFrom, Write},
     path::PathBuf,
@@ -278,6 +278,18 @@ impl History for FileBackedHistory {
     ///
     /// If file would exceed `capacity` truncates the oldest entries.
     fn sync(&mut self) -> std::io::Result<()> {
+        self.sync_without(&HashSet::new())
+    }
+
+    fn session(&self) -> Option<HistorySessionId> {
+        self.session
+    }
+}
+
+impl FileBackedHistory {
+    /// [`sync`](History::sync), which also leaves every entry of the file that is in
+    /// `deleted` out.
+    fn sync_without(&mut self, deleted: &HashSet<String>) -> std::io::Result<()> {
         if let Some(fname) = &self.file {
             // The unwritten entries
             let own_entries = self.entries.range(self.len_on_disk..);
@@ -316,6 +328,8 @@ impl History for FileBackedHistory {
                     from_file.push_back(decode_entry(stripped.unwrap_or(&line)));
                     line.clear();
                 }
+                let lines = from_file.len();
+                from_file.retain(|entry| !deleted.contains(entry));
                 if from_file.len() + own_entries.len() > self.capacity {
                     (
                         from_file.split_off(
@@ -324,7 +338,8 @@ impl History for FileBackedHistory {
                         true,
                     )
                 } else {
-                    (from_file, false)
+                    let truncate = from_file.len() < lines;
+                    (from_file, truncate)
                 }
             };
 
@@ -364,12 +379,23 @@ impl History for FileBackedHistory {
         Ok(())
     }
 
-    fn session(&self) -> Option<HistorySessionId> {
-        self.session
+    /// Deletes every entry whose command line is one of `command_lines`, from the file too.
+    ///
+    /// An entry's id changes as the file grows and other sessions write to it, so a command
+    /// line is the only safe way to name an entry that was read earlier. Other sessions
+    /// drop the entries with their next [`sync`](History::sync).
+    pub fn delete_command_lines(&mut self, command_lines: &HashSet<String>) -> Result<()> {
+        let keep = |entry: &String| !command_lines.contains(entry);
+        self.len_on_disk = self
+            .entries
+            .range(..self.len_on_disk)
+            .filter(|entry| keep(entry))
+            .count();
+        self.entries.retain(keep);
+        self.sync_without(command_lines)
+            .map_err(|err| ReedlineError(ReedlineErrorVariants::IOError(err)))
     }
-}
 
-impl FileBackedHistory {
     /// Creates a new in-memory history that remembers `n <= capacity` elements
     ///
     /// A capacity of 0 remembers nothing, which disables history.
@@ -481,6 +507,60 @@ mod tests {
     fn entries_survive_the_file_encoding(#[case] entry: &str, #[case] on_disk: &str) {
         assert_eq!(encode_entry(entry), on_disk);
         assert_eq!(decode_entry(on_disk), entry);
+    }
+
+    fn commands(history: &FileBackedHistory) -> Vec<String> {
+        let query = SearchQuery::everything(SearchDirection::Forward, None);
+        let items = history.search(query).unwrap();
+        items.into_iter().map(|item| item.command_line).collect()
+    }
+
+    /// Deleting names the command line, so neither a full history nor what another
+    /// session wrote in the meantime makes it hit a different entry.
+    #[rstest]
+    #[case::with_room(10)]
+    #[case::full(4)]
+    fn deleting_a_command_line_removes_it_everywhere(#[case] capacity: usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("history.txt");
+        std::fs::write(&file, "secret\nls\nfor<\\n>secret\nsecret").unwrap();
+        let open = || FileBackedHistory::with_file(capacity, file.clone()).unwrap();
+        let save = |history: &mut FileBackedHistory, command: &str| {
+            history
+                .save(HistoryItem::from_command_line(command))
+                .unwrap();
+        };
+        let mut other_session = open();
+        let mut history = open();
+        save(&mut other_session, "pwd");
+        other_session.sync().unwrap();
+        save(&mut history, "secret");
+
+        let deleted = ["secret", "for\nsecret", "not there"].map(String::from);
+        history.delete_command_lines(&deleted.into()).unwrap();
+
+        assert_eq!(commands(&history), ["ls", "pwd"]);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "ls\npwd\n");
+        save(&mut other_session, "cd");
+        other_session.sync().unwrap();
+        assert_eq!(commands(&other_session), ["ls", "pwd", "cd"]);
+        drop((history, other_session));
+        assert_eq!(commands(&open()), ["ls", "pwd", "cd"]);
+    }
+
+    /// Without a file, there is only the memory to delete from.
+    #[test]
+    fn deleting_a_command_line_works_in_memory() {
+        let mut history = FileBackedHistory::new(3).unwrap();
+        for command in ["one", "two", "one"] {
+            history
+                .save(HistoryItem::from_command_line(command))
+                .unwrap();
+        }
+        history
+            .delete_command_lines(&[String::from("one")].into())
+            .unwrap();
+        assert_eq!(commands(&history), ["two"]);
     }
 
     /// Ids, limits and capacities from the host may be anything, and so may
