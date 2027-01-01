@@ -400,6 +400,13 @@ fn complete_pending(pending: Pending, count: usize, key: KeyEvent) -> Outcome {
         KeyCode::Char(ch) if is_text_char(key.modifiers) => ch,
         _ => return Outcome::Reject,
     };
+    // Kitty-style terminals report a shifted letter as `Char('a')` + SHIFT,
+    // while the argument is the uppercase symbol that was actually typed.
+    let ch = if key.modifiers == KeyModifiers::SHIFT {
+        ch.to_ascii_uppercase()
+    } else {
+        ch
+    };
 
     match pending {
         Pending::Find { direction, stop } => exec(
@@ -1322,6 +1329,32 @@ mod test {
                 direction: Direction::Forward,
                 stop: FindStop::On,
             })])
+        );
+    }
+
+    #[test]
+    fn find_keeps_the_shifted_argument() {
+        // Kitty reports a shifted letter as `Char('a')` + SHIFT, so the
+        // argument is the uppercase symbol that was actually typed.
+        let mut helix = normal();
+        let _ = helix.parse_event(chr('f'));
+        assert_eq!(
+            helix.parse_event(key(KeyCode::Char('a'), KeyModifiers::SHIFT)),
+            ReedlineEvent::Edit(vec![EditCommand::Select(MotionTarget::Find {
+                ch: 'A',
+                direction: Direction::Forward,
+                stop: FindStop::On,
+            })])
+        );
+    }
+
+    #[test]
+    fn replace_keeps_the_shifted_argument() {
+        let mut helix = normal();
+        let _ = helix.parse_event(chr('r'));
+        assert_eq!(
+            helix.parse_event(key(KeyCode::Char('a'), KeyModifiers::SHIFT)),
+            ReedlineEvent::Edit(vec![EditCommand::ReplaceChar('A')])
         );
     }
 
