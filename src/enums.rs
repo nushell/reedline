@@ -1484,6 +1484,18 @@ impl ReedlineEvent {
         }
     }
 
+    /// Whether the event is or holds a [`Menu`](ReedlineEvent::Menu).
+    pub(crate) fn contains_menu(&self) -> bool {
+        match self {
+            ReedlineEvent::Menu(_) => true,
+            ReedlineEvent::Multiple(events) | ReedlineEvent::UntilFound(events) => {
+                events.iter().any(Self::contains_menu)
+            }
+            ReedlineEvent::Repeat { event, .. } => event.contains_menu(),
+            _ => false,
+        }
+    }
+
     /// The event with a count applied, which leaves one that does not
     /// [repeat](ReedlineEvent::repeats) as it is.
     pub(crate) fn repeated(self, count: usize) -> Self {
