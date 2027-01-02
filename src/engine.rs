@@ -2051,10 +2051,12 @@ impl Reedline {
             // Once an event has switched the mode itself, that one counts.
             if self.edit_mode.edit_mode() == mode_after {
                 // Settle the cursor after what ran so far, as the repaint
-                // between two batches would.
+                // between two batches would. Commands sync to `batch_mode` via
+                // `sync_editor_to_running_mode`, while pre-edit checks like
+                // `accept_history_hint` on vi `A` need the caret geometry of
+                // the mode the key was pressed in.
                 self.editor.set_edit_mode(mode.clone());
                 while let Some((_, next)) = mode_switches.next_if(|&(at, _)| at <= index) {
-                    self.editor.sync_edit_mode(next.clone());
                     mode = next;
                 }
                 self.batch_mode = Some(mode.clone());
@@ -11845,6 +11847,124 @@ mod tests {
         assert_eq!(rl.editor.get_buffer(), "abcdef");
         rl.run_edit_commands(&[EditCommand::Undo]);
         assert_eq!(rl.editor.get_buffer(), "abc");
+    }
+
+    fn vi_with_history_hint(entry: &str) -> Reedline {
+        let mut rl = seam_engine(Box::<crate::Vi>::default())
+            .with_hinter(Box::new(crate::DefaultHinter::default()));
+        rl.history
+            .save(HistoryItem::from_command_line(entry))
+            .unwrap();
+        rl
+    }
+
+    fn vi_key(c: char) -> KeyEvent {
+        let modifiers = if c.is_ascii_uppercase() {
+            KeyModifiers::SHIFT
+        } else {
+            KeyModifiers::NONE
+        };
+        KeyEvent::new(KeyCode::Char(c), modifiers)
+    }
+
+    #[rstest]
+    #[case::e('e')]
+    #[case::big_e('E')]
+    fn vi_normal_word_end_accepts_hint_token_at_end_and_moves_mid_line(#[case] motion: char) {
+        let mut rl = vi_with_history_hint("git commit -m fix");
+        type_each(&mut rl, &[ch('g'), ch('i'), ch('t'), key(KeyCode::Esc)]);
+
+        drive(&mut rl, &[vi_key(motion)]);
+        assert_eq!(rl.editor.get_buffer(), "git commit");
+        assert_eq!(
+            rl.edit_mode.edit_mode(),
+            PromptEditMode::Vi(PromptViMode::Normal)
+        );
+
+        drive(&mut rl, &[vi_key(motion)]);
+        assert_eq!(rl.editor.get_buffer(), "git commit -m");
+
+        // Mid-line, the same key moves to the word end without accepting more hint.
+        type_each(&mut rl, &[ch('0'), vi_key(motion)]);
+        assert_eq!(rl.editor.get_buffer(), "git commit -m");
+        assert_eq!(rl.editor.insertion_point(), 2);
+    }
+
+    #[test]
+    fn vi_normal_dollar_and_big_a_accept_full_hint() {
+        let mut rl = vi_with_history_hint("git commit -m fix");
+        type_each(&mut rl, &[ch('g'), ch('i'), ch('t'), key(KeyCode::Esc)]);
+        drive(&mut rl, &[ch('$')]);
+        assert_eq!(rl.editor.get_buffer(), "git commit -m fix");
+        assert_eq!(
+            rl.edit_mode.edit_mode(),
+            PromptEditMode::Vi(PromptViMode::Normal)
+        );
+
+        // `A` at buffer end accepts the hint and enters insert mode at the end.
+        let mut rl = vi_with_history_hint("git commit -m fix");
+        type_each(
+            &mut rl,
+            &[ch('g'), ch('i'), ch('t'), key(KeyCode::Esc), vi_key('A')],
+        );
+        assert_eq!(rl.editor.get_buffer(), "git commit -m fix");
+        assert_eq!(
+            rl.edit_mode.edit_mode(),
+            PromptEditMode::Vi(PromptViMode::Insert)
+        );
+        drive(&mut rl, &[ch('!')]);
+        assert_eq!(rl.editor.get_buffer(), "git commit -m fix!");
+
+        // Same for `Esc` followed by `A` in one coalesced batch.
+        let mut rl = vi_with_history_hint("git commit -m fix");
+        drive(
+            &mut rl,
+            &[ch('g'), ch('i'), ch('t'), key(KeyCode::Esc), vi_key('A')],
+        );
+        assert_eq!(rl.editor.get_buffer(), "git commit -m fix");
+        assert_eq!(
+            rl.edit_mode.edit_mode(),
+            PromptEditMode::Vi(PromptViMode::Insert)
+        );
+
+        // Mid-line `A` moves to line end and enters insert mode without taking the hint.
+        let mut rl = vi_with_history_hint("git commit -m fix");
+        type_each(
+            &mut rl,
+            &[
+                ch('g'),
+                ch('i'),
+                ch('t'),
+                key(KeyCode::Esc),
+                ch('0'),
+                vi_key('A'),
+                ch('!'),
+            ],
+        );
+        assert_eq!(rl.editor.get_buffer(), "git!");
+    }
+
+    #[test]
+    fn vi_visual_hint_keys_do_not_accept_hint() {
+        for key_ch in ['e', 'E', '$', 'A'] {
+            let mut rl = vi_with_history_hint("git commit -m fix");
+            type_each(
+                &mut rl,
+                &[
+                    ch('g'),
+                    ch('i'),
+                    ch('t'),
+                    key(KeyCode::Esc),
+                    ch('v'),
+                    vi_key(key_ch),
+                ],
+            );
+            assert_eq!(
+                rl.editor.get_buffer(),
+                "git",
+                "visual `{key_ch}` must not accept a hint"
+            );
+        }
     }
 
     #[test]

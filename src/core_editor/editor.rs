@@ -4511,7 +4511,7 @@ mod test {
                             self.editor.run_edit_command(command);
                         }
                     }
-                    ReedlineEvent::Multiple(events) => {
+                    ReedlineEvent::Multiple(events) | ReedlineEvent::UntilFound(events) => {
                         for event in events {
                             self.run(event);
                         }
@@ -4752,7 +4752,9 @@ mod test {
                 ReedlineEvent::Edit(commands) => commands.iter().for_each(|command| {
                     editor.run_edit_command(command);
                 }),
-                ReedlineEvent::Multiple(events) => events.into_iter().for_each(|e| run(editor, e)),
+                ReedlineEvent::Multiple(events) | ReedlineEvent::UntilFound(events) => {
+                    events.into_iter().for_each(|e| run(editor, e))
+                }
                 ReedlineEvent::Repeat { count, event } => {
                     (0..count).for_each(|_| run(editor, *event.clone()));
                 }
@@ -4908,7 +4910,7 @@ mod test {
                             self.editor.run_edit_command(command);
                         }
                     }
-                    ReedlineEvent::Multiple(events) => {
+                    ReedlineEvent::Multiple(events) | ReedlineEvent::UntilFound(events) => {
                         for event in events {
                             self.run(event);
                         }

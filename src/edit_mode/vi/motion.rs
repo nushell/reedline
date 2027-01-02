@@ -324,12 +324,23 @@ impl Motion {
                 let Some(target) = self.target() else {
                     return vec![];
                 };
-                let edit = if select_mode {
-                    EditCommand::Extend(target)
-                } else {
-                    EditCommand::Move(target)
+                if select_mode {
+                    return vec![ReedlineOption::Edit(EditCommand::Extend(target))];
+                }
+                let hint = match self {
+                    Motion::NextWordEnd | Motion::NextBigWordEnd => {
+                        Some(ReedlineEvent::HistoryHintWordComplete)
+                    }
+                    Motion::End => Some(ReedlineEvent::HistoryHintComplete),
+                    _ => None,
                 };
-                vec![ReedlineOption::Edit(edit)]
+                vec![match hint {
+                    Some(hint) => ReedlineOption::Event(ReedlineEvent::UntilFound(vec![
+                        hint,
+                        ReedlineEvent::Edit(vec![EditCommand::Move(target)]),
+                    ])),
+                    None => ReedlineOption::Edit(EditCommand::Move(target)),
+                }]
             }
             Motion::Line => vec![], // Placeholder as unusable standalone motion
             Motion::NonBlankStart => {

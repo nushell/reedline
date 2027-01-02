@@ -1092,13 +1092,20 @@ mod test {
     /// Entering Insert from Normal repaints at the dispatch layer, even
     /// though the parser/command layer now emits only the cursor move.
     #[rstest]
-    #[case::append('a', KeyModifiers::NONE, EditCommand::MoveRight { select: false })]
-    #[case::append_to_end('a', KeyModifiers::SHIFT, EditCommand::MoveToLineEnd { select: false })]
-    #[case::prepend_to_start('i', KeyModifiers::SHIFT, EditCommand::MoveToLineStart { select: false })]
+    #[case::append('a', KeyModifiers::NONE, ReedlineEvent::Edit(vec![EditCommand::MoveRight { select: false }]))]
+    #[case::append_to_end(
+        'a',
+        KeyModifiers::SHIFT,
+        ReedlineEvent::UntilFound(vec![
+            ReedlineEvent::HistoryHintComplete,
+            ReedlineEvent::Edit(vec![EditCommand::MoveToLineEnd { select: false }]),
+        ])
+    )]
+    #[case::prepend_to_start('i', KeyModifiers::SHIFT, ReedlineEvent::Edit(vec![EditCommand::MoveToLineStart { select: false }]))]
     fn entering_insert_repaints_after_the_cursor_move(
         #[case] c: char,
         #[case] modifiers: KeyModifiers,
-        #[case] edit: EditCommand,
+        #[case] expected: ReedlineEvent,
     ) {
         let mut vi = Vi {
             mode: ViMode::Normal,
@@ -1108,10 +1115,7 @@ mod test {
 
         assert_eq!(
             result,
-            ReedlineEvent::Multiple(vec![
-                ReedlineEvent::Edit(vec![edit]),
-                ReedlineEvent::Repaint,
-            ])
+            ReedlineEvent::Multiple(vec![expected, ReedlineEvent::Repaint])
         );
         assert!(matches!(vi.mode, ViMode::Insert));
     }
