@@ -229,8 +229,10 @@ A WORD is whitespace-delimited, a word is not.
 
 In normal mode `h`, `j`, `k` and `l` carry the same fallback chain as the
 arrow keys: an open menu takes the key first, and `l` accepts a history hint
-before it moves. In visual mode all four only extend, by grapheme or by line,
-as the arrow keys do there.
+before it moves. `e` and `E` accept one word of a history hint before moving to
+the word end, and `$` and `A` accept the full history hint before moving to the
+end of the line. In visual mode these motions only extend, as the arrow keys do
+there.
 
 #### Normal mode commands
 

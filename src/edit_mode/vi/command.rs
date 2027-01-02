@@ -221,9 +221,14 @@ impl Command {
                 granularity: Granularity::CharWise,
             })],
             Self::DeleteCharBackward => vec![ReedlineOption::Edit(EditCommand::CutCharLeft)],
-            Self::AppendToEnd => vec![ReedlineOption::Edit(EditCommand::MoveToLineEnd {
-                select: false,
-            })],
+            Self::AppendToEnd => vec![if vi_state.mode == ViMode::Visual {
+                ReedlineOption::Edit(EditCommand::MoveToLineEnd { select: false })
+            } else {
+                ReedlineOption::Event(ReedlineEvent::UntilFound(vec![
+                    ReedlineEvent::HistoryHintComplete,
+                    ReedlineEvent::Edit(vec![EditCommand::MoveToLineEnd { select: false }]),
+                ]))
+            }],
             Self::PrependToStart => vec![ReedlineOption::Edit(EditCommand::MoveToLineStart {
                 select: false,
             })],
