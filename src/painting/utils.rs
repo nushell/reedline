@@ -95,15 +95,15 @@ fn push_caret(out: &mut String, c: char) {
     }
 }
 
-/// Length of the SGR sequence (`ESC [`, digits and `;`, then `m`) that `text`
-/// starts with, if it starts with one.
+/// Length of the SGR sequence (`ESC [`, digits and `;` or `:`, then `m`) that
+/// `text` starts with, if it starts with one.
 pub(crate) fn sgr_len(text: &str) -> Option<usize> {
     sgr_len_ending(text, b"m")
 }
 
 fn sgr_len_ending(text: &str, finals: &[u8]) -> Option<usize> {
     let args = text.strip_prefix("\x1b[")?;
-    let end = args.find(|c: char| !(c.is_ascii_digit() || c == ';'))?;
+    let end = args.find(|c: char| !(c.is_ascii_digit() || matches!(c, ';' | ':')))?;
     finals
         .contains(&args.as_bytes()[end])
         .then_some(2 + end + 1)
@@ -297,6 +297,8 @@ mod test {
     #[rstest]
     #[case::sgr_kept("sir\x1b[1mlancelot\x1b[0m", "sir\x1b[1mlancelot\x1b[0m")]
     #[case::empty_sgr_kept("\x1b[m", "\x1b[m")]
+    #[case::colon_sgr_kept("\x1b[4:3mred", "\x1b[4:3mred")]
+    #[case::colon_truecolor_kept("\x1b[38:2::1:2:3mred\x1b[0m", "\x1b[38:2::1:2:3mred\x1b[0m")]
     #[case::other_csi("\x1b[2K\x1b[Gls", "^[[2K^[[Gls")]
     #[case::osc("\x1b]52;c;aGk=\x07", "^[]52;c;aGk=^G")]
     #[case::unterminated_sgr("\x1b[1", "^[[1")]
@@ -309,6 +311,7 @@ mod test {
 
     #[rstest]
     #[case::sgr_dropped("a\x1b[1mb\x1b[0m", "ab")]
+    #[case::colon_sgr_dropped("a\x1b[4:3mb\x1b[0m", "ab")]
     #[case::uppercased_sgr_dropped(">\x1b[5MX", ">X")]
     #[case::cut_sgr_shown("\x1b[1abc", "^[[1abc")]
     #[case::c1_shown("\u{9b}5M", "M-^[5M")]
@@ -318,8 +321,16 @@ mod test {
     }
 
     #[rstest]
+    #[case("\x1b[4:3m123456789", Some(6))]
+    #[case("\x1b[38:2::1:2:3m", Some(14))]
+    fn sgr_len_covers_colon_parameters(#[case] text: &str, #[case] expected: Option<usize>) {
+        assert_eq!(sgr_len(text), expected);
+    }
+
+    #[rstest]
     #[case("plain")]
     #[case("\x1b[1mbold\x1b[0m")]
+    #[case("\x1b[38:2::1:2:3m")]
     #[case("two\r\nlines")]
     fn nothing_to_escape_borrows(#[case] input: &str) {
         assert!(matches!(escape_control_keep_sgr(input), Cow::Borrowed(_)));
